@@ -61,6 +61,7 @@ fn layout_preferences_default_and_round_trip() {
         history_details_height: Some(310.0),
         history_inspector_height: Some(360.0),
         history_details_collapsed: true,
+        worktree_tree_view: true,
     };
     storage.save_layout_preferences(&preferences).unwrap();
     assert_eq!(storage.load_layout_preferences().unwrap(), preferences);
@@ -129,6 +130,7 @@ fn layout_preferences_tolerates_partial_legacy_payload() {
     assert_eq!(loaded.navigator_visible, None);
     assert_eq!(loaded.history_details_height, None);
     assert!(!loaded.history_details_collapsed);
+    assert!(!loaded.worktree_tree_view);
 }
 
 #[test]

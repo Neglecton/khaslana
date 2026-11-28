@@ -644,7 +644,7 @@ pub(crate) fn icon_button(
                 .hover(|this| this.bg(rgb(theme::STATE_HOVER)))
                 .active(|this| this.opacity(0.8))
         })
-        .when(!enabled, |this| this.cursor_not_allowed().opacity(0.55))
+        .when(!enabled, |this| this.cursor_not_allowed())
         .tooltip(move |_window, cx| tooltip_text(tooltip, cx))
         .child(toolbar_icon(
             icon_kind,
@@ -701,7 +701,7 @@ pub(crate) fn icon_command_button(
                 .hover(|this| this.bg(rgb(theme::STATE_HOVER)))
                 .active(|this| this.opacity(0.8))
         })
-        .when(!enabled, |this| this.cursor_not_allowed().opacity(0.55))
+        .when(!enabled, |this| this.cursor_not_allowed())
         .tooltip(move |_window, cx| tooltip_text(tooltip, cx))
         .on_click(cx.listener(move |this, _event, window, cx| {
             if enabled {
@@ -1290,7 +1290,7 @@ pub(crate) fn status_pill(label: &'static str, active: bool) -> impl IntoElement
             rgb(theme::BORDER_MUTED)
         })
         .bg(if active {
-            rgb(theme::STATE_SELECTION)
+            rgb(theme::PRIMARY_SUBTLE)
         } else {
             rgb(theme::WB_PANEL)
         })
@@ -1786,7 +1786,7 @@ impl RepositoryView {
         let icon_color = if enabled {
             theme::CONTENT_SECONDARY
         } else {
-            theme::CONTENT_SECONDARY
+            theme::CONTENT_TERTIARY
         };
         BaseButton::new(label)
             .disabled(!enabled)
@@ -1803,7 +1803,8 @@ impl RepositoryView {
                     .hover(|this| this.bg(rgb(theme::STATE_HOVER)))
                     .active(|this| this.opacity(0.82))
             })
-            .when(!enabled, |this| this.opacity(0.4).cursor_not_allowed())
+            .when(!enabled, |this| this.cursor_not_allowed())
+            .tooltip(move |_window, cx| tooltip_text(label, cx))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 if enabled {
                     on_click(this, window, cx);
@@ -1821,7 +1822,12 @@ impl RepositoryView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // 设计图用 trash-2 图标，DESTRUCTIVE 色
+        // 设计图用 trash-2 图标，启用态 DESTRUCTIVE 色，禁用态单层 CONTENT_TERTIARY 避免双重弱化
+        let icon_color = if enabled {
+            theme::DESTRUCTIVE
+        } else {
+            theme::CONTENT_TERTIARY
+        };
         BaseButton::new(label)
             .disabled(!enabled)
             .accessibility_label(label)
@@ -1837,14 +1843,15 @@ impl RepositoryView {
                     .hover(|this| this.bg(rgb(theme::STATE_HOVER)))
                     .active(|this| this.opacity(0.82))
             })
-            .when(!enabled, |this| this.opacity(0.4).cursor_not_allowed())
+            .when(!enabled, |this| this.cursor_not_allowed())
+            .tooltip(move |_window, cx| tooltip_text(label, cx))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 if enabled {
                     on_click(this, window, cx);
                     cx.notify();
                 }
             }))
-            .child(toolbar_icon(ToolbarIcon::Trash, theme::DESTRUCTIVE))
+            .child(toolbar_icon(ToolbarIcon::Trash, icon_color))
     }
 
     /// 变更行内图标按钮 — 设计图：20×20 圆角方块，纯图标 12px，无边框
@@ -1863,6 +1870,11 @@ impl RepositoryView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let resolved_color = if enabled {
+            icon_color
+        } else {
+            theme::CONTENT_TERTIARY
+        };
         BaseButton::new(id)
             .disabled(!enabled)
             .accessibility_label(label)
@@ -1878,14 +1890,15 @@ impl RepositoryView {
                     .hover(|this| this.bg(rgb(theme::STATE_HOVER)))
                     .active(|this| this.opacity(0.82))
             })
-            .when(!enabled, |this| this.opacity(0.4).cursor_not_allowed())
+            .when(!enabled, |this| this.cursor_not_allowed())
+            .tooltip(move |_window, cx| tooltip_text(label, cx))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 if enabled {
                     on_click(this, window, cx);
                     cx.notify();
                 }
             }))
-            .child(toolbar_icon(icon, icon_color))
+            .child(toolbar_icon(icon, resolved_color))
     }
 
     /// 次级动作按钮：白/近白薄实体 + 弱轮廓 + 接触阴影。与蓝色主按钮并列时表达

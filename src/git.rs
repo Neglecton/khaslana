@@ -1671,6 +1671,18 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.diff_for_path_with_options(repo, path, scope, full_context, false, encoding)
+    }
+
+    pub fn diff_for_path_with_options(
+        &self,
+        repo: &Repository,
+        path: &Path,
+        scope: DiffScope,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let mut options = DiffOptions::new();
         options
             .pathspec(path)
@@ -1685,6 +1697,7 @@ impl GitService {
             // 祖先目录条目所以不受影响，这也解释了为何只有深层未跟踪文件
             // 出问题。
             .recurse_untracked_dirs(true)
+            .ignore_whitespace(ignore_whitespace)
             .context_lines(diff_context_lines(full_context));
 
         let diff = match scope {
@@ -2225,7 +2238,7 @@ impl GitService {
         commit_oid: &str,
     ) -> Result<Vec<CommitFileChange>> {
         let commit = self.find_commit_by_oid(repo, commit_oid)?;
-        let diff = self.commit_diff(repo, &commit, None, false)?;
+        let diff = self.commit_diff(repo, &commit, None, false, false)?;
         let mut files = Vec::new();
         for delta in diff.deltas() {
             let Some(path) = delta
@@ -2255,8 +2268,20 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.commit_file_diff_with_options(repo, commit_oid, path, full_context, false, encoding)
+    }
+
+    pub fn commit_file_diff_with_options(
+        &self,
+        repo: &Repository,
+        commit_oid: &str,
+        path: &Path,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let commit = self.find_commit_by_oid(repo, commit_oid)?;
-        let diff = self.commit_diff(repo, &commit, Some(path), full_context)?;
+        let diff = self.commit_diff(repo, &commit, Some(path), full_context, ignore_whitespace)?;
         guard_full_file_size(repo, &diff, full_context)?;
         self.file_diff_from_diff(repo, diff, path_to_git(path), DiffScope::Staged, encoding)
     }
@@ -2277,6 +2302,7 @@ impl GitService {
         commit: &git2::Commit<'repo>,
         path: Option<&Path>,
         full_context: bool,
+        ignore_whitespace: bool,
     ) -> Result<git2::Diff<'repo>> {
         let tree = commit.tree()?;
         let parent_tree = if commit.parent_count() > 0 {
@@ -2285,7 +2311,9 @@ impl GitService {
             None
         };
         let mut options = DiffOptions::new();
-        options.context_lines(diff_context_lines(full_context));
+        options
+            .ignore_whitespace(ignore_whitespace)
+            .context_lines(diff_context_lines(full_context));
         if let Some(path) = path {
             options.pathspec(path);
         }

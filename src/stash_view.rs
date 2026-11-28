@@ -262,6 +262,7 @@ impl RepositoryView {
         };
         let encoding = self.diff_encoding_choice_for_path(&repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let cache_key = self.diff_cache_key(
             crate::DiffCacheKind::Stash {
                 stash_oid: stash_oid.clone(),
@@ -287,11 +288,12 @@ impl RepositoryView {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
                 let repo = Repository::open(repo_path)?;
-                let diff = service.stash_file_diff(
+                let diff = service.stash_file_diff_with_options(
                     &repo,
                     &stash_oid,
                     Path::new(&path),
                     full_context,
+                    ignore_whitespace,
                     encoding,
                 )?;
                 perf_log(

@@ -36,3 +36,36 @@ fn accent_selection_alpha_survives_rgba_parsing() {
         }
     }
 }
+
+/// Kit 主题桥接必须把 `accent`/`sidebar_accent` 绑定到当前强调色的 `subtle`，
+/// 而非写死的 `STATE_SELECTION`；`list_active` 必须与自绘列表的 `LIST_ROW_SELECTED_BG` 对齐。
+#[gpui::test]
+fn kit_theme_apply_syncs_accent_subtle_and_list_active(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        for (name, palette) in ui_theme::ACCENT_PRESETS {
+            for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
+                apply(cx, variant, palette);
+                let colors = Theme::global(cx).colors;
+                let expected_subtle: Hsla = match variant {
+                    ThemeVariant::Light => rgb(palette.subtle.0).into(),
+                    ThemeVariant::Dark => rgb(palette.subtle.1).into(),
+                };
+                let expected_list_active: Hsla = rgb(ui_theme::resolve_color_for_variant(
+                    ui_theme::LIST_ROW_SELECTED_BG,
+                    variant,
+                ))
+                .into();
+                assert_eq!(colors.accent, expected_subtle, "{name} ({variant:?}) accent");
+                assert_eq!(
+                    colors.sidebar_accent, expected_subtle,
+                    "{name} ({variant:?}) sidebar_accent"
+                );
+                assert_eq!(
+                    colors.list_active, expected_list_active,
+                    "{name} ({variant:?}) list_active"
+                );
+            }
+        }
+    });
+}

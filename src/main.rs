@@ -521,6 +521,7 @@ enum FieldId {
     RepoSwitcherSearch,
     CommitGraphSearch,
     CommitGraphBranchSearch,
+    WorktreeChangeFilter,
     ReflogSearch,
     RecoveryBranchName,
     SidebarLocalBranchSearch,
@@ -634,6 +635,9 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
     (FieldId::CommitGraphSearch, |view: &RepositoryView| {
         &view.commit_graph_search
     }),
+    (FieldId::WorktreeChangeFilter, |view: &RepositoryView| {
+        &view.worktree_change_filter
+    }),
     // 图谱页分支高亮下拉的菜单内搜索（打开菜单即清空并聚焦）。
     (FieldId::CommitGraphBranchSearch, |view: &RepositoryView| {
         &view.commit_graph_branch_search
@@ -721,6 +725,7 @@ pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::RepoSwitcherSearch,
     FieldId::CommitGraphSearch,
     FieldId::CommitGraphBranchSearch,
+    FieldId::WorktreeChangeFilter,
     FieldId::ReflogSearch,
     FieldId::RecoveryBranchName,
     FieldId::SidebarLocalBranchSearch,
@@ -882,6 +887,13 @@ pub(crate) enum DialogState {
         scope: DiffScope,
         target: DiscardTarget,
         paths: Vec<String>,
+    },
+    /// 丢弃未暂存 Diff 中的指定改动块或选中行确认弹窗。
+    ConfirmDiscardDiffLines {
+        path: String,
+        selection: LineSelection,
+        line_count: usize,
+        is_hunk: bool,
     },
     CredentialDetails {
         record_id: String,
@@ -1990,6 +2002,10 @@ struct RepoTabState {
     pub(crate) selected_remote: Option<String>,
     pub(crate) change_selection: ChangeSelection,
     pub(crate) change_indexes: ChangeListIndexes,
+    /// 工作区变更列表路径过滤词（每仓库独立）。
+    pub(crate) worktree_change_filter: TextFieldState,
+    /// 工作区树形目录视图下已折叠的目录键（`"{scope}:{dir}"`，默认全展开）。
+    pub(crate) worktree_collapsed_dirs: HashSet<String>,
     pub(crate) diff: Option<Arc<FileDiff>>,
     /// 工作区差异的高亮结果（紧凑与全文均计算，含语法高亮与词级差异；索引与 diff.lines 对齐）。
     pub(crate) diff_syntax: Option<Arc<SharedDiffHighlights>>,
@@ -2033,6 +2049,8 @@ struct RepoTabState {
     pub(crate) sidebar_sections: SidebarSectionState,
     // 是否以“全文视图”展示差异：开启后 diff 上下文行数拉满，展示整份文件并保留增删行高亮
     pub(crate) full_file_view: bool,
+    // 是否在差异计算时忽略空白字符变更（`git diff -w` 语义）；开启时禁用工作区部分暂存/丢弃
+    pub(crate) ignore_whitespace: bool,
     // 分支浏览模式状态
     pub(crate) browse: BrowseState,
     // 文件追溯视图状态
@@ -2055,6 +2073,9 @@ struct RepoTabState {
 impl RepoTabState {
     fn new(id: RepoTabId, repo_path: Option<PathBuf>, commit_message: TextFieldState) -> Self {
         let recovery = recovery_view::RecoveryState::new(&commit_message);
+        let mut worktree_change_filter = commit_message.empty_sibling();
+        worktree_change_filter
+            .set_placeholder_message(worktree_view::worktree_filter_placeholder_message());
         Self {
             id,
             repo_path,
@@ -2066,6 +2087,8 @@ impl RepoTabState {
             selected_remote: None,
             change_selection: ChangeSelection::default(),
             change_indexes: ChangeListIndexes::default(),
+            worktree_change_filter,
+            worktree_collapsed_dirs: HashSet::new(),
             diff: None,
             diff_syntax: None,
             diff_headers_expanded: false,
@@ -2098,6 +2121,7 @@ impl RepoTabState {
             conflict_workbench: ConflictWorkbenchState::default(),
             sidebar_sections: SidebarSectionState::default(),
             full_file_view: false,
+            ignore_whitespace: false,
             browse: BrowseState::default(),
             blame: BlameState::default(),
             busy: false,
@@ -2222,8 +2246,9 @@ pub(crate) struct DiffCacheKey {
     load_id: u64,
     encoding: DiffEncodingChoice,
     kind: DiffCacheKind,
-    // 全文视图与紧凑差异分别缓存，互不污染
+    // 全文视图与紧凑差异、忽略空白与精确空白分别缓存，互不污染
     full_file: bool,
+    ignore_whitespace: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3559,6 +3584,7 @@ fn operation_started_message(label: khaslana::ui_i18n::UiMessage) -> khaslana::u
         "operation.cherry_picked" => UiMessage::new("operation.cherry_picked.started", "正在拣选提交", "Cherry-picking commit"),
         "operation.staged_lines" => UiMessage::new("operation.staged_lines.started", "正在暂存选中改动", "Staging selected changes"),
         "operation.unstaged_lines" => UiMessage::new("operation.unstaged_lines.started", "正在取消暂存选中改动", "Unstaging selected changes"),
+        "operation.discarded_lines" => UiMessage::new("operation.discarded_lines.started", "正在丢弃选中改动", "Discarding selected changes"),
         "operation.tag_created" => UiMessage::new("operation.tag_created.started", "正在创建标签", "Creating tag"),
         "operation.tag_deleted" => UiMessage::new("operation.tag_deleted.started", "正在删除标签", "Deleting tag"),
         "operation.tag_pushed" => UiMessage::new("operation.tag_pushed.started", "正在推送标签", "Pushing tag"),
@@ -3656,6 +3682,8 @@ pub(crate) struct RepositoryView {
     pub(crate) history_details_height: Option<f32>,
     pub(crate) history_inspector_height: f32,
     pub(crate) history_details_collapsed: bool,
+    /// 工作区变更列表展示模式：true = 树形目录，false = 平铺路径（跨仓库持久化偏好）。
+    pub(crate) worktree_tree_view: bool,
     /// 历史检查器顶部窗口坐标（1px 标记 canvas 每帧记录）：首次拖拽时，
     /// 用分割条点击位置减去该坐标推导详情区实际高度并固化。
     history_details_top_hint: Arc<Cell<f32>>,
@@ -4468,6 +4496,7 @@ fn operation_refreshes_worktree_diff(message: &str) -> bool {
             | "operation.unstaged_all"
             | "operation.staged_lines"
             | "operation.unstaged_lines"
+            | "operation.discarded_lines"
     )
 }
 

@@ -119,6 +119,9 @@ pub struct LayoutPreferences {
     pub history_inspector_height: Option<f32>,
     #[serde(default)]
     pub history_details_collapsed: bool,
+    /// 工作区变更列表是否以树形目录展示（默认 false = 平铺路径）。
+    #[serde(default)]
+    pub worktree_tree_view: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

@@ -189,7 +189,8 @@ pub const CANNOT_PART_OF_A_BINARY_FILE_USE_THE_WHOLE_FILE_BUTTON: UiMessage = Ui
 pub const NO_CHANGES_IN_THIS_FILE_CAN_BE_PARTIALLY_PROCESSED_WITH_IT_MAY_BE_UNTRACKED_OR_HAVE_C: UiMessage = UiMessage::new("domain.no_changes_in_this_file_can_be_partially_processed_with_it_may_be_untracked_or_have_c", "该文件没有可部分{action}的改动（可能是未跟踪文件或内容已变化），请刷新后使用整文件按钮", "No changes in this file can be partially processed with {action} (it may be untracked or have changed); refresh and use the whole-file button");
 pub const FAILED_TO_BUILD_THE_PARTIAL_PATCH: UiMessage = UiMessage::new("domain.failed_to_build_the_partial_patch", "构造部分{action}补丁失败：{err}", "Failed to build the partial {action} patch: {err}");
 pub const CANNOT_APPLY_SELECTED_CHANGES_TO_THE_INDEX_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY: UiMessage = UiMessage::new("domain.cannot_apply_selected_changes_to_the_index_content_may_have_changed_refresh_and_retry", "所选改动无法应用到暂存区（内容可能已变化，请刷新后重试）：{err}", "Cannot apply selected changes to the index (content may have changed; refresh and retry): {err}");
-pub const THIS_HUNK_CONTAINS_A_NO_NEWLINE_AT_END_OF_FILE_MARKER_STAGE_THE_WHOLE_HUNK_INSTEAD_OF: UiMessage = UiMessage::new("domain.this_hunk_contains_a_no_newline_at_end_of_file_marker_stage_the_whole_hunk_instead_of", "该改动块包含无尾换行文件的标记，暂不支持按行部分暂存，可整块操作", "This hunk contains a no-newline-at-end-of-file marker; stage the whole hunk instead of individual lines");
+pub const CANNOT_APPLY_SELECTED_CHANGES_TO_THE_WORKDIR_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY: UiMessage = UiMessage::new("domain.cannot_apply_selected_changes_to_the_workdir_content_may_have_changed_refresh_and_retry", "所选改动无法回滚到工作区（文件可能已变化或被占用，请刷新后重试）：{err}", "Cannot revert selected changes in the working tree (file may have changed or be locked; refresh and retry): {err}");
+pub const THIS_HUNK_CONTAINS_A_NO_NEWLINE_AT_END_OF_FILE_MARKER_STAGE_THE_WHOLE_HUNK_INSTEAD_OF: UiMessage = UiMessage::new("domain.this_hunk_contains_a_no_newline_at_end_of_file_marker_stage_the_whole_hunk_instead_of", "该改动块包含无尾换行文件的标记，暂不支持按行部分操作，可整块操作", "This hunk contains a no-newline-at-end-of-file marker; act on the whole hunk instead of individual lines");
 pub const NO_CHANGED_LINES_SELECTED: UiMessage = UiMessage::new("domain.no_changed_lines_selected", "没有选中的改动行", "No changed lines selected");
 pub const STAGE: UiMessage = UiMessage::new("domain.stage", "暂存", "stage");
 pub const STAGING_SELECTED_CHANGES: UiMessage = UiMessage::new("domain.staging_selected_changes", "正在暂存选中改动", "Staging selected changes");
@@ -198,6 +199,9 @@ pub const UNSTAGE: UiMessage = UiMessage::new("domain.unstage", "取消暂存", 
 pub const UNSTAGING_SELECTED_CHANGES: UiMessage = UiMessage::new("domain.unstaging_selected_changes", "正在取消暂存选中改动", "Unstaging selected changes");
 pub const THERE_IS_NO_COMMIT_HISTORY_PARTIAL_UNSTAGING_IS_UNAVAILABLE_UNSTAGE_THE_WHOLE_FILE_IN: UiMessage = UiMessage::new("domain.there_is_no_commit_history_partial_unstaging_is_unavailable_unstage_the_whole_file_in", "暂无提交历史，不能部分取消暂存，请使用整文件取消暂存", "There is no commit history; partial unstaging is unavailable. Unstage the whole file instead");
 pub const SELECTED_CHANGES_UNSTAGED: UiMessage = UiMessage::new("domain.selected_changes_unstaged", "已取消暂存选中改动", "Selected changes unstaged");
+pub const DISCARD: UiMessage = UiMessage::new("domain.discard", "丢弃", "discard");
+pub const DISCARDING_SELECTED_CHANGES: UiMessage = UiMessage::new("domain.discarding_selected_changes", "正在丢弃选中改动", "Discarding selected changes");
+pub const SELECTED_CHANGES_DISCARDED: UiMessage = UiMessage::new("domain.selected_changes_discarded", "已丢弃选中改动", "Selected changes discarded");
 pub const THE_SELECTED_CHANGES_ALREADY_MATCH_THE_CURRENT_CONTENT_NOTHING_TO_APPLY: UiMessage = UiMessage::new("domain.the_selected_changes_already_match_the_current_content_nothing_to_apply", "所选改动与当前内容已一致，没有需要应用的变更", "The selected changes already match the current content; nothing to apply");
 pub const REBASING: UiMessage = UiMessage::new("domain.rebasing", "正在变基 {value0}", "Rebasing {value0}");
 pub const REBASE_PAUSED_WHILE_REPLAYING_COMMIT_RESOLVE_CONFLICTS_BEFORE_CONTINUING: UiMessage = UiMessage::new("domain.rebase_paused_while_replaying_commit_resolve_conflicts_before_continuing", "变基暂停：正在重放提交 {current}/{total}，请解决冲突后继续", "Rebase paused while replaying commit {current}/{total}; resolve conflicts before continuing");
@@ -888,6 +892,7 @@ pub const ALL: &[UiMessage] = &[
     NO_CHANGES_IN_THIS_FILE_CAN_BE_PARTIALLY_PROCESSED_WITH_IT_MAY_BE_UNTRACKED_OR_HAVE_C,
     FAILED_TO_BUILD_THE_PARTIAL_PATCH,
     CANNOT_APPLY_SELECTED_CHANGES_TO_THE_INDEX_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY,
+    CANNOT_APPLY_SELECTED_CHANGES_TO_THE_WORKDIR_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY,
     THIS_HUNK_CONTAINS_A_NO_NEWLINE_AT_END_OF_FILE_MARKER_STAGE_THE_WHOLE_HUNK_INSTEAD_OF,
     NO_CHANGED_LINES_SELECTED,
     STAGE,
@@ -897,6 +902,9 @@ pub const ALL: &[UiMessage] = &[
     UNSTAGING_SELECTED_CHANGES,
     THERE_IS_NO_COMMIT_HISTORY_PARTIAL_UNSTAGING_IS_UNAVAILABLE_UNSTAGE_THE_WHOLE_FILE_IN,
     SELECTED_CHANGES_UNSTAGED,
+    DISCARD,
+    DISCARDING_SELECTED_CHANGES,
+    SELECTED_CHANGES_DISCARDED,
     THE_SELECTED_CHANGES_ALREADY_MATCH_THE_CURRENT_CONTENT_NOTHING_TO_APPLY,
     REBASING,
     REBASE_PAUSED_WHILE_REPLAYING_COMMIT_RESOLVE_CONFLICTS_BEFORE_CONTINUING,

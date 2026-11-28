@@ -94,11 +94,13 @@ impl RepositoryView {
                 .mb(px(ui_theme::SPACE_2))
                 // 与合并状态条一致：圆角实体 + 留白分隔，不画贯穿底边线。
                 .rounded(px(ui_theme::RADIUS_MD))
-                .bg(rgb(ui_theme::COLOR_WARNING))
+                .border_1()
+                .border_color(rgb(ui_theme::FEEDBACK_WARNING_BORDER))
+                .bg(rgb(ui_theme::FEEDBACK_WARNING_BG))
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(rgb(ui_theme::COLOR_WARNING_FOREGROUND))
+                        .text_color(rgb(ui_theme::FEEDBACK_WARNING_TEXT))
                         .child(message),
                 )
                 .child(

@@ -121,3 +121,12 @@ fn commit_message_body_strips_duplicated_summary_line() {
         Some("different first line\nbody".to_string())
     );
 }
+
+#[test]
+fn file_filter_label_preserves_full_basename_for_layout_truncation() {
+    assert_eq!(
+        file_filter_label("src/very/deep/path/very_long_component_filename_without_manual_cutoff.rs"),
+        "very_long_component_filename_without_manual_cutoff.rs"
+    );
+    assert_eq!(file_filter_label("Cargo.toml"), "Cargo.toml");
+}

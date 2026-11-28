@@ -195,8 +195,8 @@ impl RepositoryView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            // 录制中整行高亮（Kit 分组项间距已替代旧列表分隔线）。
-                            .when(is_recording, |this| this.bg(rgb(ui_theme::STATE_SELECTION)))
+                            // 录制中整行高亮：跟随主题强调色（Kit 分组项间距已替代旧列表分隔线）。
+                            .when(is_recording, |this| this.bg(rgb(ui_theme::PRIMARY_SUBTLE)))
                             .child(
                                 div()
                                     .flex_1()
@@ -285,7 +285,11 @@ impl RepositoryView {
                                                 .border_1()
                                                 .border_color(rgb(ui_theme::BORDER_MUTED))
                                                 .rounded(px(ui_theme::RADIUS_XS))
-                                                .bg(rgb(ui_theme::SURFACE_RAISED))
+                                                .bg(rgb(if reset_enabled {
+                                                    ui_theme::SURFACE_RAISED
+                                                } else {
+                                                    ui_theme::STATE_HOVER
+                                                }))
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(if reset_enabled {
                                                     ui_theme::CONTENT_PRIMARY
@@ -297,7 +301,7 @@ impl RepositoryView {
                                                         .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
                                                 })
                                                 .when(!reset_enabled, |this| {
-                                                    this.cursor_not_allowed().opacity(0.62)
+                                                    this.cursor_not_allowed()
                                                 })
                                                 .when_some(reset_disabled_reason, |this, reason| {
                                                     this.tooltip(move |_window, cx| tooltip_text(reason, cx))
@@ -436,7 +440,11 @@ impl RepositoryView {
                                         .border_1()
                                         .border_color(rgb(ui_theme::BORDER_MUTED))
                                         .rounded(px(ui_theme::RADIUS_XS))
-                                        .bg(rgb(ui_theme::SURFACE_RAISED))
+                                        .bg(rgb(if clear_enabled {
+                                            ui_theme::SURFACE_RAISED
+                                        } else {
+                                            ui_theme::STATE_HOVER
+                                        }))
                                         .text_size(px(12.0))
                                         .text_color(rgb(if clear_enabled {
                                             ui_theme::CONTENT_PRIMARY
@@ -448,7 +456,7 @@ impl RepositoryView {
                                                 .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
                                         })
                                         .when(!clear_enabled, |this| {
-                                            this.cursor_not_allowed().opacity(0.62)
+                                            this.cursor_not_allowed()
                                         })
                                         .on_click(cx.listener({
                                             let file = file.clone();

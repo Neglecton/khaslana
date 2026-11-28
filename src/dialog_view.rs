@@ -88,6 +88,14 @@ impl RepositoryView {
             } => self
                 .render_confirm_discard_change_dialog(scope, target, paths, cx)
                 .into_any_element(),
+            DialogState::ConfirmDiscardDiffLines {
+                path,
+                selection,
+                line_count,
+                is_hunk,
+            } => self
+                .render_confirm_discard_diff_lines_dialog(path, selection, line_count, is_hunk, cx)
+                .into_any_element(),
             DialogState::CredentialDetails { record_id } => self
                 .render_credential_details_dialog(record_id, cx)
                 .into_any_element(),
@@ -1026,6 +1034,63 @@ impl RepositoryView {
                             move |this, _, _| {
                                 this.discard_change(paths.clone(), scope.clone(), target.clone())
                             }
+                        },
+                        cx,
+                    )),
+            )
+    }
+
+    fn render_confirm_discard_diff_lines_dialog(
+        &self,
+        path: String,
+        selection: LineSelection,
+        line_count: usize,
+        is_hunk: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = if is_hunk {
+            khaslana::ui_i18n::text(messages::DISCARD_HUNK_TITLE)
+        } else {
+            khaslana::ui_i18n::text(messages::DISCARD_SELECTED_LINES_TITLE)
+        };
+        let summary = khaslana::ui_i18n::format(
+            if is_hunk {
+                messages::DISCARD_HUNK_SUMMARY
+            } else {
+                messages::DISCARD_SELECTED_LINES_SUMMARY
+            },
+            &[("count", &line_count.to_string())],
+        );
+        self.dialog_panel(title, cx)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                    .child(path.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .child(summary),
+            )
+            .child(danger_callout(khaslana::ui_i18n::text(
+                messages::DISCARD_DIFF_LINES_WARNING,
+            )))
+            .child(
+                dialog_actions()
+                    .child(self.button(
+                        khaslana::ui_i18n::text(messages::CANCEL),
+                        !self.busy,
+                        |this, _, _| this.close_dialog(),
+                        cx,
+                    ))
+                    .child(self.danger_button(
+                        khaslana::ui_i18n::text(messages::CONFIRM_DISCARD),
+                        !self.busy,
+                        move |this, _, _| {
+                            this.confirm_discard_diff_lines(path.clone(), selection.clone())
                         },
                         cx,
                     )),

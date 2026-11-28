@@ -208,9 +208,9 @@ theme_tokens! {
     100: CONTENT_TERTIARY => 0x7E8491, 0x99A0AC;
     101: STATE_HOVER => 0xECEFF4, 0x2B2F39;
     102: STATE_SELECTION => 0xE8E6FB, 0x302D55;
-    // 列表次级选中行底色：中性柔和浅/深冷灰，配合左缘 2px PRIMARY 竖条，
-    // 与主导航/当前分支的 PRIMARY_SUBTLE 拉开视觉层级，避免同屏多处高彩度色块。
-    138: LIST_ROW_SELECTED_BG => 0xE9EEF6, 0x272D3A;
+    // 列表次级选中行底色：中性冷蓝灰，配合左缘 2px PRIMARY 竖条，
+    // 既与面板底色及 WB_ROW_HOVER 拉开一眼可辨的档位，又与主导航/当前分支的 PRIMARY_SUBTLE 区分层级。
+    138: LIST_ROW_SELECTED_BG => 0xDCE7F5, 0x2E3748;
     // Diff 行内词级变更底色：比整行 DIFF_*_BG 深一档，叠在增删行之上标出局部变动词。
     139: DIFF_ADDED_WORD_BG => 0xB7E4C7, 0x285E3D;
     140: DIFF_REMOVED_WORD_BG => 0xFFC9C4, 0x6E2D33;
@@ -936,6 +936,25 @@ mod tests {
             let dark = resolve_color_for_variant(token, ThemeVariant::Dark);
             assert_ne!(light, dark);
             assert!(light <= 0xFFFFFF && dark <= 0xFFFFFF);
+        }
+
+        // 列表选中态底色必须同时保证正文高可读性，并与悬停底色拉开可辨色差。
+        for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
+            let selected_bg = resolve_color_for_variant(LIST_ROW_SELECTED_BG, variant);
+            let hover_bg = resolve_color_for_variant(WB_ROW_HOVER, variant);
+            let fg = resolve_color_for_variant(CONTENT_PRIMARY, variant);
+            assert!(
+                contrast_ratio(selected_bg, fg) >= 7.0,
+                "{variant:?} 列表选中态正文对比度不足"
+            );
+            assert_ne!(selected_bg, hover_bg);
+            let dr = ((selected_bg >> 16) & 0xFF).abs_diff((hover_bg >> 16) & 0xFF);
+            let dg = ((selected_bg >> 8) & 0xFF).abs_diff((hover_bg >> 8) & 0xFF);
+            let db = (selected_bg & 0xFF).abs_diff(hover_bg & 0xFF);
+            assert!(
+                dr + dg + db >= 24,
+                "{variant:?} 列表选中态与悬停底色过于接近 (selected={selected_bg:#06x}, hover={hover_bg:#06x})"
+            );
         }
     }
 }

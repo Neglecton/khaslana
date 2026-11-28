@@ -244,3 +244,125 @@ fn commit_and_push_requires_remote_and_hides_during_merge() {
     assert!(!commit_and_push_enabled(true, true, false, true));
     assert!(!commit_and_push_enabled(true, false, true, true));
 }
+
+#[test]
+fn commit_summary_length_indicator_tracks_first_line_thresholds() {
+    assert_eq!(commit_summary_length_indicator(""), None);
+    assert_eq!(commit_summary_length_indicator("   \n  "), None);
+    assert_eq!(
+        commit_summary_length_indicator(&format!("{}\n{}", "a".repeat(50), "b".repeat(120))),
+        Some((50, CommitSummaryLengthTone::Normal))
+    );
+    assert_eq!(
+        commit_summary_length_indicator(&"中".repeat(51)),
+        Some((51, CommitSummaryLengthTone::Warning))
+    );
+    assert_eq!(
+        commit_summary_length_indicator(&"a".repeat(72)),
+        Some((72, CommitSummaryLengthTone::Warning))
+    );
+    assert_eq!(
+        commit_summary_length_indicator(&"a".repeat(73)),
+        Some((73, CommitSummaryLengthTone::OverLimit))
+    );
+}
+
+#[test]
+fn build_worktree_change_rows_supports_filtering_tree_compaction_and_collapse() {
+    use khaslana::{ChangeState, WorktreeChange};
+
+    let changes = vec![
+        WorktreeChange {
+            path: "README.md".into(),
+            staged: None,
+            unstaged: Some(ChangeState::Modified),
+        },
+        WorktreeChange {
+            path: "src/ui/components/button.rs".into(),
+            staged: None,
+            unstaged: Some(ChangeState::Modified),
+        },
+        WorktreeChange {
+            path: "src/ui/components/modal.rs".into(),
+            staged: None,
+            unstaged: Some(ChangeState::Added),
+        },
+    ];
+    let indices = vec![0, 1, 2];
+
+    // 平铺 + 路径过滤（大小写不敏感）
+    let flat_filtered = build_worktree_change_rows(
+        &changes,
+        &indices,
+        "COMPONENTS",
+        false,
+        &DiffScope::Unstaged,
+        &HashSet::new(),
+    );
+    assert_eq!(flat_filtered.matched_files, 2);
+    assert_eq!(flat_filtered.rows.len(), 2);
+
+    // 树形模式：单子目录链 src/ui/components 自动压缩为一行目录节点
+    let tree_expanded = build_worktree_change_rows(
+        &changes,
+        &indices,
+        "",
+        true,
+        &DiffScope::Unstaged,
+        &HashSet::new(),
+    );
+    assert_eq!(tree_expanded.matched_files, 3);
+    assert_eq!(
+        tree_expanded.rows,
+        vec![
+            WorktreeChangeRow::Directory {
+                path: "src/ui/components".into(),
+                label: "src/ui/components".into(),
+                depth: 0,
+                expanded: true,
+                file_count: 2,
+                file_paths: vec![
+                    "src/ui/components/button.rs".into(),
+                    "src/ui/components/modal.rs".into(),
+                ],
+            },
+            WorktreeChangeRow::File {
+                change_index: 1,
+                display_name: "button.rs".into(),
+                depth: 1,
+            },
+            WorktreeChangeRow::File {
+                change_index: 2,
+                display_name: "modal.rs".into(),
+                depth: 1,
+            },
+            WorktreeChangeRow::File {
+                change_index: 0,
+                display_name: "README.md".into(),
+                depth: 0,
+            },
+        ]
+    );
+
+    // 折叠该压缩目录后，隐藏叶子节点但保留目录文件数与快捷暂存路径列表
+    let mut collapsed = HashSet::new();
+    collapsed.insert("unstaged:src/ui/components".to_string());
+    let tree_collapsed = build_worktree_change_rows(
+        &changes,
+        &indices,
+        "",
+        true,
+        &DiffScope::Unstaged,
+        &collapsed,
+    );
+    assert_eq!(tree_collapsed.matched_files, 3);
+    assert_eq!(tree_collapsed.rows.len(), 2);
+    assert!(matches!(
+        &tree_collapsed.rows[0],
+        WorktreeChangeRow::Directory {
+            expanded: false,
+            file_count: 2,
+            ..
+        }
+    ));
+}

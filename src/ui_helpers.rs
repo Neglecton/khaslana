@@ -716,6 +716,31 @@ pub(crate) fn diff_hunk_action_button(
         .child(label)
 }
 
+/// hunk 分隔行右侧的整块丢弃按钮（紧凑危险样式，与暂存块按钮同高不撑行）。
+pub(crate) fn diff_hunk_danger_action_button(
+    hunk_index: usize,
+    label: &'static str,
+    action: impl Fn(&mut RepositoryView) + 'static,
+    cx: &mut Context<RepositoryView>,
+) -> impl IntoElement {
+    div()
+        .id(format!("diff-hunk-discard-{hunk_index}"))
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(ui_theme::RADIUS_XS))
+        .bg(rgb(ui_theme::SURFACE_SUNKEN))
+        .text_size(px(11.0))
+        .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
+        .cursor_pointer()
+        .hover(|this| this.bg(rgb(ui_theme::FEEDBACK_ERROR_BG)))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            action(this);
+            cx.notify();
+        }))
+        .child(label)
+}
+
 pub(crate) fn nav_list(
     owner: &RepositoryView,
     id: &'static str,
@@ -1056,14 +1081,14 @@ pub(crate) fn context_menu_row(
             rgb(ui_theme::CONTENT_PRIMARY)
         })
         .bg(if selected {
-            rgb(ui_theme::STATE_SELECTION)
+            rgb(ui_theme::PRIMARY_SUBTLE)
         } else {
             rgb(ui_theme::WB_PANEL)
         })
         .when(enabled, |this| {
             this.cursor_pointer()
                 .hover(|this| {
-                    this.bg(rgb(ui_theme::STATE_SELECTION))
+                    this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
                         .text_color(rgb(ui_theme::PRIMARY))
                 })
         })
@@ -1233,7 +1258,7 @@ pub(crate) fn diff_header_toggle(
         .child(
             div()
                 .flex_none()
-                .w(px(92.0))
+                .w(px(108.0))
                 .text_align(gpui::TextAlign::Right)
                 .text_color(rgb(COLOR_TEXT_FAINT))
                 .child(""),
@@ -1445,6 +1470,7 @@ pub(crate) fn diff_line(
         })
         .child(diff_lineno(old_lineno, lineno_bg))
         .child(diff_lineno(new_lineno, lineno_bg))
+        .child(diff_marker(&kind, is_hunk_header, bg))
         .child(
             div()
                 .flex_none()
@@ -1467,6 +1493,27 @@ pub(crate) fn diff_line(
                 })
                 .child(diff_styled_text(&content, syntax, word_changes, word_bg_token)),
         )
+}
+
+/// 差异行首的 `+` / `-` 标记列：开启语法高亮覆盖前景色后仍保留清晰直观的增删符号提示。
+fn diff_marker(kind: &DiffLineKind, is_hunk_header: bool, row_bg: u32) -> impl IntoElement {
+    let (symbol, color, bg) = if is_hunk_header {
+        ("", ui_theme::CONTENT_SECONDARY, ui_theme::DIFF_HUNK_BG)
+    } else {
+        match kind {
+            DiffLineKind::Added => ("+", ui_theme::DIFF_ADDED_TEXT, row_bg),
+            DiffLineKind::Removed => ("-", ui_theme::DIFF_REMOVED_TEXT, row_bg),
+            DiffLineKind::Context | DiffLineKind::Header => ("", ui_theme::CONTENT_TERTIARY, row_bg),
+        }
+    };
+    div()
+        .flex_none()
+        .w(px(16.0))
+        .text_align(gpui::TextAlign::Center)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .bg(rgb(bg))
+        .child(symbol)
 }
 
 fn diff_lineno(line: String, bg: u32) -> impl IntoElement {

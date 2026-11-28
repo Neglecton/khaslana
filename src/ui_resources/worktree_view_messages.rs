@@ -30,6 +30,16 @@ pub const COMMIT_AND_PUSH: UiMessage = UiMessage::new("views.worktree_view.commi
 pub const ABORT_MERGE: UiMessage = UiMessage::new("views.worktree_view.abort_merge", "中止合并", "Abort merge");
 pub const COMMIT_MESSAGE: UiMessage = UiMessage::new("views.worktree_view.commit_message", "提交信息", "Commit message");
 pub const AMEND_LAST_COMMIT: UiMessage = UiMessage::new("views.worktree_view.amend_last_commit", "修补上次提交", "Amend last commit");
+pub const FILTER_CHANGED_FILES_PLACEHOLDER: UiMessage = UiMessage::new("views.worktree_view.filter_changed_files_placeholder", "过滤变更路径…", "Filter changed paths…");
+pub const CLEAR_CHANGE_FILTER: UiMessage = UiMessage::new("views.worktree_view.clear_change_filter", "清除路径过滤", "Clear path filter");
+pub const VIEW_MODE_FLAT: UiMessage = UiMessage::new("views.worktree_view.view_mode_flat", "平铺", "Flat");
+pub const VIEW_MODE_TREE: UiMessage = UiMessage::new("views.worktree_view.view_mode_tree", "树形", "Tree");
+pub const SWITCH_TO_TREE_VIEW_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.switch_to_tree_view_tooltip", "切换为按目录分组的树形视图", "Switch to directory tree view");
+pub const SWITCH_TO_FLAT_VIEW_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.switch_to_flat_view_tooltip", "切换为平铺路径列表", "Switch to flat path list");
+pub const NO_MATCHING_CHANGES: UiMessage = UiMessage::new("views.worktree_view.no_matching_changes", "没有匹配过滤条件的变更", "No changes match the current filter");
+pub const STAGE_DIRECTORY: UiMessage = UiMessage::new("views.worktree_view.stage_directory", "暂存此目录下全部文件", "Stage all files in this directory");
+pub const UNSTAGE_DIRECTORY: UiMessage = UiMessage::new("views.worktree_view.unstage_directory", "取消暂存此目录下全部文件", "Unstage all files in this directory");
+pub const COMMIT_SUMMARY_LENGTH_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.commit_summary_length_tooltip", "首行当前 {count} 个字符（建议不超过 50 个字符，最长 72 个字符）", "First line is {count} characters (recommended ≤ 50, soft limit 72)");
 
 pub const DIFF_TITLE: UiMessage = UiMessage::new("views.worktree_view.diff_title", "差异：{path} ({scope})", "Diff: {path} ({scope})");
 
@@ -66,6 +76,16 @@ const ALL_MESSAGES: &[UiMessage] = &[
     ABORT_MERGE,
     COMMIT_MESSAGE,
     AMEND_LAST_COMMIT,
+    FILTER_CHANGED_FILES_PLACEHOLDER,
+    CLEAR_CHANGE_FILTER,
+    VIEW_MODE_FLAT,
+    VIEW_MODE_TREE,
+    SWITCH_TO_TREE_VIEW_TOOLTIP,
+    SWITCH_TO_FLAT_VIEW_TOOLTIP,
+    NO_MATCHING_CHANGES,
+    STAGE_DIRECTORY,
+    UNSTAGE_DIRECTORY,
+    COMMIT_SUMMARY_LENGTH_TOOLTIP,
     DIFF_TITLE,
     FULL_FILE_TITLE,
 ];

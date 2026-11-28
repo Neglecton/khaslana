@@ -64,12 +64,34 @@ fn detects_language_by_extension() {
     assert!(highlight("noext", &lines, false).is_none());
 }
 
-// 无扩展名的常见文件名按语法名兜底命中（默认语法集含 Makefile，不含 Dockerfile）。
+// 无扩展名的常见文件名按语法名兜底命中（默认语法集含 Makefile），
+// 以及现代前端/配置文件扩展名经回退表命中对应语法家族。
 #[test]
-fn detects_makefile_by_filename() {
-    let lines = vec!["all:".to_string()];
-    assert!(highlight("Makefile", &lines, false).is_some());
-    assert!(highlight("build/GNUmakefile", &lines, false).is_some());
+fn detects_makefile_and_modern_fallback_languages() {
+    let lines = vec!["const x = 1;".to_string()];
+    assert!(highlight("Makefile", &["all:".to_string()], false).is_some());
+    assert!(highlight("build/GNUmakefile", &["all:".to_string()], false).is_some());
+    for path in [
+        "src/app.ts",
+        "src/App.tsx",
+        "Cargo.toml",
+        "Cargo.lock",
+        "installer/khaslana.iss",
+        "workflow.json5",
+        "src/Page.vue",
+        "src/Widget.svelte",
+        "styles/main.scss",
+        "Dockerfile",
+        "docker/Dockerfile.prod",
+        ".env.local",
+    ] {
+        assert!(
+            highlight(path, &lines, false).is_some(),
+            "应通过原生或回退表命中语法高亮：{path}"
+        );
+    }
+    assert!(highlight("data.xyz", &lines, false).is_none());
+    assert!(highlight("noext", &lines, false).is_none());
 }
 
 // 深浅主题产出不同颜色。

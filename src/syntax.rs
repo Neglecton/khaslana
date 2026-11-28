@@ -108,12 +108,39 @@ fn load_theme(name: &str) -> Theme {
         .expect("syntect 默认主题集为空")
 }
 
+/// syntect 默认语法集未内置的常见现代语言/配置文件扩展名回退表。
+/// 仅在原生扩展名与文件名 token 均未命中时才查询，优先选最接近的语法家族。
+fn fallback_syntax_extensions(ext: Option<&str>, file_name: &str) -> &'static [&'static str] {
+    if matches!(
+        file_name,
+        "dockerfile" | "containerfile" | ".bashrc" | ".zshrc" | ".bash_profile" | ".profile"
+    ) || file_name.starts_with("dockerfile.")
+        || file_name.starts_with(".env")
+    {
+        return &["sh"];
+    }
+    if matches!(file_name, "cargo.lock" | "poetry.lock" | "uv.lock") {
+        return &["ini", "yaml"];
+    }
+    match ext {
+        Some("ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs") => &["js"],
+        Some("json5" | "jsonc" | "jsonl" | "ndjson") => &["json", "js"],
+        Some("toml" | "iss" | "ini" | "cfg" | "conf" | "properties" | "env") => &["ini", "yaml"],
+        Some("vue" | "svelte" | "astro" | "hbs" | "handlebars") => &["html"],
+        Some("scss" | "sass" | "less" | "pcss" | "styl") => &["css"],
+        Some("zsh" | "fish" | "ksh" | "ps1" | "psm1" | "psd1") => &["sh"],
+        Some("mdx") => &["md"],
+        _ => &[],
+    }
+}
+
 /// 按路径检测语言：扩展名优先，无扩展名或未命中时用文件名整体
-/// （Makefile/Dockerfile 类按语法名匹配），仍无则返回 None。
+/// （Makefile 类按语法名匹配），最后走常见现代语言回退表，仍无则返回 None。
 fn detect_syntax<'set>(path: &str, set: &'set SyntaxSet) -> Option<&'set SyntaxReference> {
     let lower = path.to_ascii_lowercase();
     let lower = lower.as_str();
-    if let Some(ext) = Path::new(lower).extension().and_then(|ext| ext.to_str()) {
+    let ext = Path::new(lower).extension().and_then(|ext| ext.to_str());
+    if let Some(ext) = ext {
         if let Some(syntax) = set.find_syntax_by_extension(ext) {
             return Some(syntax);
         }
@@ -122,7 +149,17 @@ fn detect_syntax<'set>(path: &str, set: &'set SyntaxSet) -> Option<&'set SyntaxR
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(lower);
-    set.find_syntax_by_token(file_name)
+    if let Some(syntax) = set.find_syntax_by_token(file_name) {
+        return Some(syntax);
+    }
+    for candidate in fallback_syntax_extensions(ext, file_name) {
+        if let Some(syntax) = set.find_syntax_by_extension(candidate)
+            .or_else(|| set.find_syntax_by_token(candidate))
+        {
+            return Some(syntax);
+        }
+    }
+    None
 }
 
 /// 守卫：体积或行数超限时放弃高亮。

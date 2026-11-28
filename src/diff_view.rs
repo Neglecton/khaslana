@@ -28,9 +28,14 @@ use crate::{
     DiffEncodingChoice, DiffHeaderTarget, DiffLineKind, DiffRenderRow, DiffScope,
     ENCODING_MENU_WIDTH, EncodingMenuTarget, FileDiff, MainMode, RepositoryView, ScrollbarMode,
     SharedDiffHighlights, binary_diff_placeholder, cached_widest_diff_row_index,
-    diff_encoding_label, diff_header_toggle, diff_hunk_action_button, diff_line,
-    diff_render_model_for, display_diff_line_kind, glass_menu, menu_separator,
-    scrollable_uniform_frame, ui::{self, components::panel_section_header, theme as ui_theme},
+    diff_encoding_label, diff_header_toggle, diff_hunk_action_button,
+    diff_hunk_danger_action_button, diff_line, diff_render_model_for, display_diff_line_kind,
+    glass_menu, menu_separator, scrollable_uniform_frame,
+    ui::{
+        self,
+        components::{panel_section_header, tooltip_text},
+        theme as ui_theme,
+    },
 };
 use std::sync::Arc;
 
@@ -86,6 +91,56 @@ impl RepositoryView {
                 cx.notify();
             }),
         )
+    }
+
+    /// 忽略空白变更开关，放在全文/差异按钮旁。
+    pub(crate) fn ignore_whitespace_toggle_button(
+        &self,
+        target: EncodingMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.ignore_whitespace;
+        let tip = if active {
+            khaslana::ui_i18n::text(messages::IGNORE_WHITESPACE_ON_TOOLTIP)
+        } else {
+            khaslana::ui_i18n::text(messages::IGNORE_WHITESPACE_OFF_TOOLTIP)
+        };
+        diff_header_tool_button(
+            match target {
+                EncodingMenuTarget::Worktree => "worktree-ignore-whitespace-toggle",
+                EncodingMenuTarget::History => "history-ignore-whitespace-toggle",
+                EncodingMenuTarget::Recovery => "recovery-ignore-whitespace-toggle",
+                EncodingMenuTarget::Stash => "stash-ignore-whitespace-toggle",
+                EncodingMenuTarget::Browse => "browse-ignore-whitespace-toggle",
+                EncodingMenuTarget::Blame => "blame-ignore-whitespace-toggle",
+            },
+            khaslana::ui_i18n::text(messages::IGNORE_WHITESPACE),
+            active,
+        )
+        .tooltip(move |_window, cx| tooltip_text(tip, cx))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.toggle_ignore_whitespace(cx);
+                cx.notify();
+            }),
+        )
+    }
+
+    /// 切换忽略空白变更开关并重新加载当前可见的差异。
+    /// 缓存 key 包含 `ignore_whitespace` 字段，两套结果互不污染；同时清空按行选区。
+    pub(crate) fn toggle_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.ignore_whitespace = !self.ignore_whitespace;
+        self.diff_line_selection.clear();
+        self.diff_line_selection_anchor = None;
+        self.status = if self.ignore_whitespace {
+            khaslana::ui_i18n::encode(messages::IGNORING_WHITESPACE_CHANGES, &[])
+        } else {
+            khaslana::ui_i18n::encode(messages::SHOWING_WHITESPACE_CHANGES, &[])
+        };
+        self.reload_visible_diffs_after_full_file_change();
+        cx.notify();
     }
 
     /// 切换全文视图开关并重新加载当前可见的差异。
@@ -334,11 +389,15 @@ impl RepositoryView {
         empty_message: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        // 仅工作区差异视图提供部分暂存交互（历史/恢复/贮藏/浏览只读）；Office
+        // 仅工作区差异视图提供部分暂存/丢弃交互（历史/恢复/贮藏/浏览只读）；Office
         // 文档的文本化差异是提取合成的，不能按块/按行回写（部分暂存守卫在
-        // 服务层同样拒绝），这里直接不显示按钮。
-        let partial_stage_enabled =
+        // 服务层同样拒绝）；开启「忽略空白」时差异行号与原字节可能不精确匹配，
+        // 同样禁止按块/按行暂存与丢弃。
+        let row_selectable =
             header_target == DiffHeaderTarget::Worktree && !diff.is_some_and(|d| d.is_binary);
+        let partial_stage_enabled = row_selectable && !self.ignore_whitespace;
+        let partial_discard_enabled = partial_stage_enabled
+            && diff.is_some_and(|d| d.scope == DiffScope::Unstaged && !d.untracked);
         match row {
             DiffRenderRow::HeaderToggle => {
                 let summary = if headers_expanded {
@@ -402,6 +461,17 @@ impl RepositoryView {
                                     .right_1()
                                     .flex()
                                     .items_center()
+                                    .gap_1()
+                                    .when(partial_discard_enabled, |this| {
+                                        this.child(diff_hunk_danger_action_button(
+                                            hunk_index,
+                                            khaslana::ui_i18n::text(messages::DISCARD_HUNK),
+                                            move |this| {
+                                                this.open_discard_hunk_confirm_dialog(hunk_index);
+                                            },
+                                            cx,
+                                        ))
+                                    })
                                     .child(diff_hunk_action_button(
                                         hunk_index,
                                         label,
@@ -423,7 +493,7 @@ impl RepositoryView {
                     syntax_spans,
                     word_changes,
                 );
-                if !partial_stage_enabled {
+                if !row_selectable {
                     return row_element.into_any_element();
                 }
                 let selectable = matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed);
@@ -513,12 +583,13 @@ impl RepositoryView {
             .flex()
             .items_center()
             .gap_2()
-            // 二进制文件没有全文/编码差异可言，隐藏这两个工具按钮
+            // 二进制文件没有全文/空白/编码差异可言，隐藏这些工具按钮
             .when(!diff.is_some_and(|diff| diff.is_binary), |this| {
                 this.child(self.full_file_toggle_button(target, cx))
+                    .child(self.ignore_whitespace_toggle_button(target, cx))
                     .child(self.encoding_button(diff, target, cx))
             })
-            // 按行选择非空时的部分暂存入口（仅工作区差异视图）。
+            // 按行选择非空时的部分暂存 / 丢弃 / 复制入口（仅工作区差异视图）。
             .when(
                 target == EncodingMenuTarget::Worktree && !self.diff_line_selection.is_empty(),
                 |this| {
@@ -528,17 +599,56 @@ impl RepositoryView {
                         .as_ref()
                         .map(|diff| diff.scope == DiffScope::Unstaged)
                         .unwrap_or(true);
+                    let can_partial = !self.ignore_whitespace;
+                    let can_discard = can_partial
+                        && self
+                            .diff
+                            .as_ref()
+                            .is_some_and(|diff| {
+                                diff.scope == DiffScope::Unstaged
+                                    && !diff.is_binary
+                                    && !diff.untracked
+                            });
                     let label = if is_stage {
                         khaslana::ui_i18n::format(messages::STAGE_SELECTED_LINES_COUNT, &[("count", &(count).to_string())])
                     } else {
                         khaslana::ui_i18n::format(messages::UNSTAGE_SELECTED_LINES_COUNT, &[("count", &(count).to_string())])
                     };
-                    this.child(
-                        diff_header_tool_button("stage-selected-diff-lines-button", label, true)
+                    this.when(can_partial, |this| {
+                        this.child(
+                            diff_header_tool_button("stage-selected-diff-lines-button", label, true)
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.apply_selected_partial_stage();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(can_discard, |this| {
+                        let discard_label = khaslana::ui_i18n::format(
+                            messages::DISCARD_SELECTED_LINES_COUNT,
+                            &[("count", &(count).to_string())],
+                        );
+                        this.child(
+                            diff_header_danger_tool_button(
+                                "discard-selected-diff-lines-button",
+                                discard_label,
+                            )
                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.apply_selected_partial_stage();
+                                this.open_discard_selected_lines_confirm_dialog();
                                 cx.notify();
                             })),
+                        )
+                    })
+                    .child(
+                        diff_header_tool_button(
+                            "copy-selected-diff-lines-button",
+                            khaslana::ui_i18n::text(messages::COPY_SELECTED_LINES),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.copy_selected_diff_lines(cx);
+                            cx.notify();
+                        })),
                     )
                 },
             )
@@ -639,6 +749,26 @@ fn diff_header_tool_button(
         .text_size(px(11.0))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
+        .child(label.into())
+}
+
+/// 差异区标题栏的危险操作紧凑工具按钮（如「丢弃选中行(N)」）。
+fn diff_header_danger_tool_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(ui_theme::RADIUS_XS))
+        .bg(rgb(ui_theme::STATE_HOVER))
+        .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
+        .text_size(px(11.0))
+        .cursor_pointer()
+        .hover(|this| this.bg(rgb(ui_theme::FEEDBACK_ERROR_BG)))
         .child(label.into())
 }
 

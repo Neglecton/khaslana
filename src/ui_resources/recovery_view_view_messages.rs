@@ -110,6 +110,8 @@ pub const DIFF: UiMessage = UiMessage::new("views.recovery_view.view.diff", "差
 pub const FULL_FILE: UiMessage = UiMessage::new("views.recovery_view.view.full_file", "全文", "Full file");
 pub const SHOW_DIFFERENCES_AND_SURROUNDING_CONTEXT: UiMessage = UiMessage::new("views.recovery_view.view.show_differences_and_surrounding_context", "显示差异与相邻上下文", "Show differences and surrounding context");
 pub const SHOW_FULL_FILE_CONTEXT: UiMessage = UiMessage::new("views.recovery_view.view.show_full_file_context", "显示完整文件上下文", "Show full file context");
+pub const IGNORE_WHITESPACE: UiMessage = UiMessage::new("views.recovery_view.view.ignore_whitespace", "忽略空白", "Ignore whitespace");
+pub const IGNORE_WHITESPACE_TOOLTIP: UiMessage = UiMessage::new("views.recovery_view.view.ignore_whitespace_tooltip", "忽略缩进与空白字符变更", "Ignore whitespace and indentation changes");
 pub const COMMIT_DIFF: UiMessage = UiMessage::new("views.recovery_view.view.commit_diff", "提交差异", "Commit diff");
 pub const LOADING_COMMIT_DIFFERENCES: UiMessage = UiMessage::new("views.recovery_view.view.loading_commit_differences", "提交差异加载中…", "Loading commit differences…");
 pub const SELECT_A_COMMIT_FILE_TO_VIEW_ITS_DIFFERENCES: UiMessage = UiMessage::new("views.recovery_view.view.select_a_commit_file_to_view_its_differences", "选择一个提交文件查看差异", "Select a commit file to view its differences");
@@ -250,6 +252,8 @@ const ALL_MESSAGES: &[UiMessage] = &[
     FULL_FILE,
     SHOW_DIFFERENCES_AND_SURROUNDING_CONTEXT,
     SHOW_FULL_FILE_CONTEXT,
+    IGNORE_WHITESPACE,
+    IGNORE_WHITESPACE_TOOLTIP,
     COMMIT_DIFF,
     LOADING_COMMIT_DIFFERENCES,
     SELECT_A_COMMIT_FILE_TO_VIEW_ITS_DIFFERENCES,

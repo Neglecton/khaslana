@@ -734,15 +734,9 @@ pub(crate) fn history_file_filter_chip(
         .child(div().flex_none().child("×"))
 }
 
-/// 过滤 chip 的短标签：优先 basename，过长时截断加省略号。
+/// 过滤 chip 的短标签：保留完整 basename，由外层 `max_w + truncate()` 按可用宽度省略。
 fn file_filter_label(path: &str) -> String {
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    if basename.chars().count() > 20 {
-        let truncated: String = basename.chars().take(18).collect();
-        format!("{truncated}…")
-    } else {
-        basename.to_string()
-    }
+    path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 /// 作者展示文本：`名 <邮箱>`，无邮箱时仅名称。主历史页详情区与图谱页详情卡共用。

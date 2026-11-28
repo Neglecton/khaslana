@@ -432,17 +432,19 @@ impl RepositoryView {
         self.reset_uniform_scroll("recovery-diff-scroll");
         let encoding = self.diff_encoding_choice_for_path(&key.repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let service = self.service_for_tab(key.tab_id);
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = run_read(|| {
                 let repo = Repository::open(&key.repo_path)?;
                 verify_identity(&service, &repo, &snapshot.identity)?;
-                service.commit_file_diff(
+                service.commit_file_diff_with_options(
                     &repo,
                     &oid,
                     std::path::Path::new(&path),
                     full_context,
+                    ignore_whitespace,
                     encoding,
                 )
             });

@@ -705,7 +705,7 @@ impl RepositoryView {
             .items_start()
             .gap_2()
             .h(px(BROWSE_ROW_HEIGHT))
-            .when(selected, |this| this.bg(rgb(ui_theme::STATE_SELECTION)))
+            .when(selected, |this| this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG)))
             .child(
                 div()
                     .flex_none()
