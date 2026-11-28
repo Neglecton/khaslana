@@ -51,11 +51,10 @@ fn kit_theme_apply_syncs_accent_subtle_and_list_active(cx: &mut gpui::TestAppCon
                     ThemeVariant::Light => rgb(palette.subtle.0).into(),
                     ThemeVariant::Dark => rgb(palette.subtle.1).into(),
                 };
-                let expected_list_active: Hsla = rgb(ui_theme::resolve_color_for_variant(
-                    ui_theme::LIST_ROW_SELECTED_BG,
-                    variant,
-                ))
-                .into();
+                let expected_list_active: Hsla = match variant {
+                    ThemeVariant::Light => rgb(palette.list_selected.0).into(),
+                    ThemeVariant::Dark => rgb(palette.list_selected.1).into(),
+                };
                 assert_eq!(colors.accent, expected_subtle, "{name} ({variant:?}) accent");
                 assert_eq!(
                     colors.sidebar_accent, expected_subtle,

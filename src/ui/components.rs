@@ -1005,7 +1005,7 @@ const fn list_row_visual_rule(selected: bool) -> ListRowVisualRule {
     }
 }
 
-/// 平面列表行：默认无完整边框/阴影，选中态使用中性淡底和左侧 2px 主题色指示条，
+/// 平面列表行：默认无完整边框/阴影，选中态使用跟随当前主题色的低饱和柔底与左侧 2px 主题色指示条，
 /// 与主导航/当前分支的 PRIMARY_SUBTLE 主激活态区分视觉层级。
 pub(crate) fn list_row_surface(id: String, selected: bool) -> Stateful<Div> {
     let rule = list_row_visual_rule(selected);

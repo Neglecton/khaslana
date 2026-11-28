@@ -95,7 +95,7 @@ pub(crate) fn apply(cx: &mut App, variant: ThemeVariant, accent: &AccentPalette)
     // 列表与菜单行
     colors.list = color(ui_theme::WB_PANEL);
     colors.list_hover = color(ui_theme::WB_ROW_HOVER);
-    colors.list_active = color(ui_theme::LIST_ROW_SELECTED_BG);
+    colors.list_active = accent_color(accent.list_selected);
     colors.list_active_border = accent_color(accent.focused_border);
     colors.list_head = color(ui_theme::SURFACE_SUNKEN);
 
