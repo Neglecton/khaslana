@@ -7,13 +7,30 @@ fn flat_list_row_rule_only_marks_selected_rows() {
     assert!(!idle.shows_selection_indicator);
 
     let selected = list_row_visual_rule(true);
-    assert_eq!(selected.background, theme::PRIMARY_SUBTLE);
+    assert_eq!(selected.background, theme::LIST_ROW_SELECTED_BG);
     assert!(selected.shows_selection_indicator);
 }
 
-/// 提交条的主次动作必须是两种可辨认的语义（最新 Pencil 稿第五版）：
-/// 「提交到 &lt;分支&gt;」是浅色薄实体 + 弱轮廓，带接触阴影；
-/// 「提交并推送」是蓝色实面主按钮。两者底色与轮廓都不能相同。
+#[test]
+fn segmented_button_palette_keeps_disabled_readable_and_selected_accent_aware() {
+    let selected = segmented_button_palette(true, true);
+    assert_eq!(selected.bg, theme::PRIMARY_SUBTLE);
+    assert_eq!(selected.fg, theme::PRIMARY);
+    assert_eq!(selected.border, theme::PRIMARY);
+
+    let idle = segmented_button_palette(false, true);
+    assert_eq!(idle.bg, theme::WB_PANEL);
+    assert_eq!(idle.fg, theme::CONTENT_SECONDARY);
+
+    let disabled = segmented_button_palette(false, false);
+    assert_eq!(disabled.bg, theme::STATE_HOVER);
+    assert_eq!(disabled.fg, theme::CONTENT_TERTIARY);
+    assert_ne!(disabled.fg, theme::BORDER_MUTED);
+}
+
+/// 提交条的主次动作必须是两种可辨认的语义：
+/// 次级「提交」是浅色薄实体 + 弱轮廓，带接触阴影；
+/// 主动作「提交并推送」是实面主按钮。两者底色与轮廓都不能相同。
 #[test]
 fn commit_action_buttons_separate_secondary_from_primary() {
     let secondary = app_button_palette(ButtonTone::Secondary, true);
@@ -22,8 +39,8 @@ fn commit_action_buttons_separate_secondary_from_primary() {
     assert_eq!(secondary.bg, theme::WB_PANEL);
     assert_eq!(secondary.border, theme::BORDER_MUTED);
     assert_eq!(secondary.fg, theme::CONTENT_PRIMARY);
-    assert_eq!(primary.bg, theme::PRIMARY);
-    assert_eq!(primary.fg, theme::PRIMARY_FOREGROUND);
+    assert_eq!(primary.bg, theme::PRIMARY_BUTTON_BG);
+    assert_eq!(primary.fg, theme::PRIMARY_BUTTON_FOREGROUND);
     assert_ne!(secondary.bg, primary.bg);
     // 主次都表达「抬起的实体」，但次级不使用品牌色。
     assert!(secondary.contact_shadow);

@@ -26,6 +26,8 @@ pub(crate) enum ToolbarIcon {
     Check,
     ArrowUp,
     Wrench,
+    ListFlat,
+    ListTree,
 }
 
 impl ToolbarIcon {
@@ -53,6 +55,8 @@ impl ToolbarIcon {
             Self::Check => "icons/check.svg",
             Self::ArrowUp => "icons/arrow-up.svg",
             Self::Wrench => "icons/wrench.svg",
+            Self::ListFlat => "icons/list-flat.svg",
+            Self::ListTree => "icons/list-tree.svg",
         }
     }
 }

@@ -196,6 +196,18 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.stash_file_diff_with_options(repo, stash_oid, path, full_context, false, encoding)
+    }
+
+    pub fn stash_file_diff_with_options(
+        &self,
+        repo: &Repository,
+        stash_oid: &str,
+        path: &Path,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let stash_commit = self.find_commit_by_oid(repo, stash_oid)?;
         if let Some(diff) =
             self.stash_untracked_diff_for_path(repo, &stash_commit, path, full_context)?
@@ -217,6 +229,7 @@ impl GitService {
         let stash_tree = stash_commit.tree()?;
         let mut options = DiffOptions::new();
         options
+            .ignore_whitespace(ignore_whitespace)
             .context_lines(super::diff_context_lines(full_context))
             .pathspec(path);
         let diff =

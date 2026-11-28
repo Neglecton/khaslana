@@ -5,6 +5,18 @@ mod messages;
 
 use crate::*;
 
+/// 主题切换时清掉旧主题语法高亮，保留与主题无关的词级差异，避免重算期间词级背景闪烁。
+fn drop_syntax_keep_word_changes(slot: &mut Option<Arc<SharedDiffHighlights>>) {
+    *slot = slot.as_ref().and_then(|highlights| {
+        highlights.word_changes.clone().map(|word_changes| {
+            Arc::new(SharedDiffHighlights {
+                syntax: None,
+                word_changes: Some(word_changes),
+            })
+        })
+    });
+}
+
 impl RepositoryView {
     pub(crate) fn toggle_encoding_menu(&mut self, target: EncodingMenuTarget) {
         if self.encoding_menu_closed_by_capture == Some(target) {
@@ -607,6 +619,7 @@ impl RepositoryView {
             encoding: self.diff_encoding_choice_for_path(repo_path),
             kind,
             full_file: self.full_file_view,
+            ignore_whitespace: self.ignore_whitespace,
         }
     }
 
@@ -1031,6 +1044,7 @@ impl RepositoryView {
         let commit_oid = target.commit_oid.clone();
         let encoding = self.diff_encoding_choice_for_path(&repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let mode = self.browse.view_mode;
         let compare_file = self.browse.selected_compare_file.clone();
         let old_path = compare_file
@@ -1077,12 +1091,13 @@ impl RepositoryView {
                         })
                     }
                     BrowseViewMode::Diff => {
-                        let diff = service.browse_file_diff_for_compare(
+                        let diff = service.browse_file_diff_for_compare_with_options(
                             &repo,
                             &commit_oid,
                             &path,
                             old_path.as_deref(),
                             full_context,
+                            ignore_whitespace,
                             encoding,
                         )?;
                         Ok(UiEvent::BrowseFileDiffLoaded {
@@ -1306,11 +1321,11 @@ impl RepositoryView {
 
     // ===== 语法高亮调度（统一后台补算 + Arc 身份守卫） =====
 
-    /// 为当前活动 tab 的某个槽位调度后台语法高亮。
+    /// 为当前活动 tab 的某个槽位调度后台语法高亮（差异槽位同步计算行内词级差异）。
     ///
     /// 调度只发生在「内容落位」之后（各加载事件处理分支 / 缓存命中路径），
     /// 计算是纯 CPU 任务（不碰 git），结果经 `SyntaxHighlighted` 回填；
-    /// diff 槽位仅在全文模式且非二进制时调度（紧凑差异块不高亮）。
+    /// 紧凑与全文差异在非二进制时均会调度。
     pub(crate) fn schedule_syntax_highlight(&mut self, slot: SyntaxSlot) {
         let Some(tab_id) = self.active_tab_id() else {
             return;
@@ -1328,7 +1343,7 @@ impl RepositoryView {
             return;
         };
         if let SyntaxSource::Diff(diff) = &source
-            && (!self.full_file_view || diff.is_binary)
+            && diff.is_binary
         {
             return;
         }
@@ -1341,14 +1356,16 @@ impl RepositoryView {
         let dark = ui::theme::active_variant().is_dark();
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
-            let spans = match &source {
-                SyntaxSource::Diff(diff) => khaslana::syntax::highlight_diff_lines(diff, dark),
-                SyntaxSource::Blame(view) => {
-                    khaslana::syntax::highlight(&view.path, &view.lines, dark)
-                }
-                SyntaxSource::Content(content) => {
-                    khaslana::syntax::highlight(&content.path, &content.lines, dark)
-                }
+            let payload = match &source {
+                SyntaxSource::Diff(diff) => SyntaxHighlightPayload::Diff(
+                    khaslana::syntax::DiffHighlights::compute(diff, dark).map(Arc::new),
+                ),
+                SyntaxSource::Blame(view) => SyntaxHighlightPayload::Syntax(
+                    khaslana::syntax::highlight(&view.path, &view.lines, dark).map(Arc::new),
+                ),
+                SyntaxSource::Content(content) => SyntaxHighlightPayload::Syntax(
+                    khaslana::syntax::highlight(&content.path, &content.lines, dark).map(Arc::new),
+                ),
             };
             send_ui_event(
                 &tx,
@@ -1357,7 +1374,7 @@ impl RepositoryView {
                     slot,
                     anchor,
                     anchor_len,
-                    spans: spans.map(Arc::new),
+                    payload,
                 },
             );
         });
@@ -1442,11 +1459,13 @@ impl RepositoryView {
             .collect();
         for (tab_id, slots) in slots_by_tab {
             self.with_tab_context(tab_id, |this| {
-                this.diff_syntax = None;
-                this.history_diff_syntax = None;
-                this.recovery.preview.diff_syntax = None;
-                this.stash_preview.diff_syntax = None;
-                this.browse.diff_syntax = None;
+                // Diff 词级差异与主题无关：切主题时仅清除旧主题语法高亮、保留 word_changes，
+                // 等后台新语法结果回填时整体替换，避免切主题期间词级背景闪烁。
+                drop_syntax_keep_word_changes(&mut this.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.history_diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.recovery.preview.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.stash_preview.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.browse.diff_syntax);
                 this.browse.content_syntax = None;
                 this.blame.syntax = None;
                 this.conflict_workbench.syntax.clear();
@@ -1772,6 +1791,7 @@ impl RepositoryView {
         };
         let encoding = self.diff_encoding_choice_for_path(&repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let cache_key = self.diff_cache_key(
             DiffCacheKind::History {
                 commit_oid: commit_oid.clone(),
@@ -1797,11 +1817,12 @@ impl RepositoryView {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
                 let repo = Repository::open(repo_path)?;
-                let diff = service.commit_file_diff(
+                let diff = service.commit_file_diff_with_options(
                     &repo,
                     &commit_oid,
                     Path::new(&path),
                     full_context,
+                    ignore_whitespace,
                     encoding,
                 )?;
                 perf_log(
@@ -2150,6 +2171,7 @@ impl RepositoryView {
         };
         let encoding = self.diff_encoding_choice_for_path(&repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let cache_key = self.diff_cache_key(
             DiffCacheKind::Worktree {
                 scope: scope.clone(),
@@ -2175,7 +2197,14 @@ impl RepositoryView {
             let started = Instant::now();
             let repo = Repository::open(repo_path)?;
             let diff = service
-                .diff_for_path(&repo, Path::new(&path), scope, full_context, encoding)
+                .diff_for_path_with_options(
+                    &repo,
+                    Path::new(&path),
+                    scope,
+                    full_context,
+                    ignore_whitespace,
+                    encoding,
+                )
                 .map_err(|err| {
                     if is_conflicted_path && !err.is_message("domain.full_file_too_large") {
                         khaslana::GitError::Message(
@@ -2298,6 +2327,13 @@ impl RepositoryView {
     /// 执行部分暂存/取消暂存：按当前差异的 scope 决定方向
     ///（未暂存 → 暂存选中改动；已暂存 → 取消暂存选中改动）。
     fn apply_partial_stage(&mut self, selection: LineSelection) {
+        if self.ignore_whitespace {
+            self.last_error = Some(khaslana::ui_i18n::encode(
+                messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
+                &[],
+            ));
+            return;
+        }
         let Some(diff) = self.diff.clone() else {
             return;
         };
@@ -2340,6 +2376,110 @@ impl RepositoryView {
             return;
         };
         self.apply_partial_stage(selection);
+    }
+
+    /// hunk 头危险按钮：弹出确认弹窗以丢弃整块未暂存改动。
+    pub(crate) fn open_discard_hunk_confirm_dialog(&mut self, hunk_index: usize) {
+        if self.ignore_whitespace {
+            self.last_error = Some(khaslana::ui_i18n::encode(
+                messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
+                &[],
+            ));
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.scope != DiffScope::Unstaged || diff.is_binary || diff.untracked {
+            return;
+        }
+        let Some(selection) = self.diff_hunk_selection(hunk_index) else {
+            self.last_error = Some(khaslana::ui_i18n::encode(
+                messages::THIS_HUNK_HAS_NO_CHANGES_TO_DISCARD,
+                &[],
+            ));
+            return;
+        };
+        let line_count = selection.len();
+        let path = diff.path.clone();
+        self.close_popups();
+        self.active_dialog = Some(DialogState::ConfirmDiscardDiffLines {
+            path,
+            selection,
+            line_count,
+            is_hunk: true,
+        });
+        self.last_error = None;
+    }
+
+    /// 差异标题栏危险按钮：弹出确认弹窗以丢弃当前选中的未暂存改动行。
+    pub(crate) fn open_discard_selected_lines_confirm_dialog(&mut self) {
+        if self.ignore_whitespace {
+            self.last_error = Some(khaslana::ui_i18n::encode(
+                messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
+                &[],
+            ));
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.scope != DiffScope::Unstaged || diff.is_binary || diff.untracked {
+            return;
+        }
+        let Some(selection) = self.selected_diff_lines_selection() else {
+            self.last_error = Some(khaslana::ui_i18n::encode(
+                messages::CLICK_LINES_IN_THE_DIFF_TO_SELECT_CHANGES_TO_DISCARD,
+                &[],
+            ));
+            return;
+        };
+        let line_count = selection.len();
+        let path = diff.path.clone();
+        self.close_popups();
+        self.active_dialog = Some(DialogState::ConfirmDiscardDiffLines {
+            path,
+            selection,
+            line_count,
+            is_hunk: false,
+        });
+        self.last_error = None;
+    }
+
+    /// 确认丢弃未暂存 Diff 中的指定块/行。
+    pub(crate) fn confirm_discard_diff_lines(&mut self, path: String, selection: LineSelection) {
+        self.active_dialog = None;
+        self.diff_line_selection.clear();
+        self.diff_line_selection_anchor = None;
+        self.with_repo(
+            crate::operation_ui_resources::DISCARDED_LINES,
+            move |service, repo| service.discard_unstaged_lines(repo, Path::new(&path), &selection),
+        );
+    }
+
+    /// 复制工作区差异中选中的行内容到剪贴板（按原始行顺序拼接，不含行号与 +/- 前缀）。
+    pub(crate) fn copy_selected_diff_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        let lines: Vec<&str> = self
+            .diff_line_selection
+            .iter()
+            .filter_map(|&index| diff.lines.get(index))
+            .map(|line| line.content.as_str())
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let count = lines.len();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+        self.notify_success(
+            khaslana::ui_i18n::format(
+                messages::COPIED_DIFF_LINES_COUNT,
+                &[("count", &count.to_string())],
+            ),
+            cx,
+        );
     }
 
     pub(crate) fn use_credentials(&mut self) {

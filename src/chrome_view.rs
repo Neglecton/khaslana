@@ -1057,7 +1057,7 @@ impl RepositoryView {
                     .hover(|this| this.bg(rgb(theme::WB_ROW_HOVER)))
                     .active(|this| this.opacity(0.8))
             })
-            .when(!enabled, |this| this.cursor_not_allowed().opacity(0.5))
+            .when(!enabled, |this| this.cursor_not_allowed())
             .when_some(tooltip_label, |this, text| {
                 this.tooltip(move |_window, cx| crate::ui::components::tooltip_text(text, cx))
             })

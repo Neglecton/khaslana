@@ -1,8 +1,9 @@
 //! 本视图独立的语义消息资源；用户数据仅通过具名参数传入。
 use khaslana::ui_i18n::UiMessage;
 
-pub const COMMIT_TO_TRUNCATED: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated", "提交到 {truncated}…", "Commit to {truncated}…");
-pub const COMMIT_TO_TRUNCATED_2: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated_2", "提交到 {truncated}", "Commit to {truncated}");
+pub const COMMIT: UiMessage = UiMessage::new("views.worktree_view.commit", "提交", "Commit");
+pub const COMMIT_TO_BRANCH: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated_2", "提交到 {truncated}", "Commit to {truncated}");
+pub const CURRENT_BRANCH_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.current_branch_tooltip", "当前分支：{branch}", "Current branch: {branch}");
 pub const CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT: UiMessage = UiMessage::new("views.worktree_view.conflict_count_conflict_files_remain_resolve_them_in_the_conflict", "存在 {conflict_count} 个冲突文件，请在冲突工作台中处理", "{conflict_count} conflict files remain. Resolve them in the conflict workbench.");
 pub const COMMIT_TO_CURRENT_BRANCH: UiMessage = UiMessage::new("views.worktree_view.commit_to_current_branch", "提交到当前分支", "Commit to current branch");
 pub const LOADING_UNSTAGED_CHANGES: UiMessage = UiMessage::new("views.worktree_view.loading_unstaged_changes", "修改区加载中...", "Loading unstaged changes…");
@@ -29,6 +30,16 @@ pub const COMMIT_AND_PUSH: UiMessage = UiMessage::new("views.worktree_view.commi
 pub const ABORT_MERGE: UiMessage = UiMessage::new("views.worktree_view.abort_merge", "中止合并", "Abort merge");
 pub const COMMIT_MESSAGE: UiMessage = UiMessage::new("views.worktree_view.commit_message", "提交信息", "Commit message");
 pub const AMEND_LAST_COMMIT: UiMessage = UiMessage::new("views.worktree_view.amend_last_commit", "修补上次提交", "Amend last commit");
+pub const FILTER_CHANGED_FILES_PLACEHOLDER: UiMessage = UiMessage::new("views.worktree_view.filter_changed_files_placeholder", "过滤变更路径…", "Filter changed paths…");
+pub const CLEAR_CHANGE_FILTER: UiMessage = UiMessage::new("views.worktree_view.clear_change_filter", "清除路径过滤", "Clear path filter");
+pub const VIEW_MODE_FLAT: UiMessage = UiMessage::new("views.worktree_view.view_mode_flat", "平铺", "Flat");
+pub const VIEW_MODE_TREE: UiMessage = UiMessage::new("views.worktree_view.view_mode_tree", "树形", "Tree");
+pub const SWITCH_TO_TREE_VIEW_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.switch_to_tree_view_tooltip", "切换为按目录分组的树形视图", "Switch to directory tree view");
+pub const SWITCH_TO_FLAT_VIEW_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.switch_to_flat_view_tooltip", "切换为平铺路径列表", "Switch to flat path list");
+pub const NO_MATCHING_CHANGES: UiMessage = UiMessage::new("views.worktree_view.no_matching_changes", "没有匹配过滤条件的变更", "No changes match the current filter");
+pub const STAGE_DIRECTORY: UiMessage = UiMessage::new("views.worktree_view.stage_directory", "暂存此目录下全部文件", "Stage all files in this directory");
+pub const UNSTAGE_DIRECTORY: UiMessage = UiMessage::new("views.worktree_view.unstage_directory", "取消暂存此目录下全部文件", "Unstage all files in this directory");
+pub const COMMIT_SUMMARY_LENGTH_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.commit_summary_length_tooltip", "首行当前 {count} 个字符（建议不超过 50 个字符，最长 72 个字符）", "First line is {count} characters (recommended ≤ 50, soft limit 72)");
 
 pub const DIFF_TITLE: UiMessage = UiMessage::new("views.worktree_view.diff_title", "差异：{path} ({scope})", "Diff: {path} ({scope})");
 
@@ -36,8 +47,9 @@ pub const FULL_FILE_TITLE: UiMessage = UiMessage::new("views.worktree_view.full_
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
-    COMMIT_TO_TRUNCATED,
-    COMMIT_TO_TRUNCATED_2,
+    COMMIT,
+    COMMIT_TO_BRANCH,
+    CURRENT_BRANCH_TOOLTIP,
     CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT,
     COMMIT_TO_CURRENT_BRANCH,
     LOADING_UNSTAGED_CHANGES,
@@ -64,6 +76,16 @@ const ALL_MESSAGES: &[UiMessage] = &[
     ABORT_MERGE,
     COMMIT_MESSAGE,
     AMEND_LAST_COMMIT,
+    FILTER_CHANGED_FILES_PLACEHOLDER,
+    CLEAR_CHANGE_FILTER,
+    VIEW_MODE_FLAT,
+    VIEW_MODE_TREE,
+    SWITCH_TO_TREE_VIEW_TOOLTIP,
+    SWITCH_TO_FLAT_VIEW_TOOLTIP,
+    NO_MATCHING_CHANGES,
+    STAGE_DIRECTORY,
+    UNSTAGE_DIRECTORY,
+    COMMIT_SUMMARY_LENGTH_TOOLTIP,
     DIFF_TITLE,
     FULL_FILE_TITLE,
 ];

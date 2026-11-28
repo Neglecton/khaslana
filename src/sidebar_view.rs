@@ -1079,15 +1079,12 @@ impl RepositoryView {
         let ahead = branch.ahead.unwrap_or(0);
         let behind = branch.behind.unwrap_or(0);
 
-        // 设计图：
-        // 活跃分支：bg $--sidebar-accent, 左侧 HEAD 圆点 6×6 $--primary,
-        //   名称 fontWeight 600 $--sidebar-primary-foreground, upstream 小字 $--muted-foreground
-        // 非活跃分支：bg 透明, 左侧空 24px, 名称 normal weight $--sidebar-accent-foreground
-        // 远端分支：名称 $--muted-foreground
+        // 当前 HEAD 分支作为主活跃项保留 PRIMARY_SUBTLE；普通选中分支降为中性次级选中底，
+        // 与左侧 2px PRIMARY 边框搭配，避免与当前分支混淆或满屏同色块。
         let row_bg = if is_current {
             ui_theme::PRIMARY_SUBTLE
         } else if selected {
-            ui_theme::PRIMARY_SUBTLE
+            ui_theme::LIST_ROW_SELECTED_BG
         } else {
             ui_theme::SURFACE_BASE
         };
@@ -1148,6 +1145,8 @@ impl RepositoryView {
             .hover(move |this| {
                 if is_current {
                     this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
+                } else if selected {
+                    this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG))
                 } else {
                     this.bg(rgb(ui_theme::STATE_HOVER))
                 }

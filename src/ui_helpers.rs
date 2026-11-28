@@ -6,6 +6,7 @@ mod messages;
 
 
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
@@ -715,6 +716,31 @@ pub(crate) fn diff_hunk_action_button(
         .child(label)
 }
 
+/// hunk 分隔行右侧的整块丢弃按钮（紧凑危险样式，与暂存块按钮同高不撑行）。
+pub(crate) fn diff_hunk_danger_action_button(
+    hunk_index: usize,
+    label: &'static str,
+    action: impl Fn(&mut RepositoryView) + 'static,
+    cx: &mut Context<RepositoryView>,
+) -> impl IntoElement {
+    div()
+        .id(format!("diff-hunk-discard-{hunk_index}"))
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(ui_theme::RADIUS_XS))
+        .bg(rgb(ui_theme::SURFACE_SUNKEN))
+        .text_size(px(11.0))
+        .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
+        .cursor_pointer()
+        .hover(|this| this.bg(rgb(ui_theme::FEEDBACK_ERROR_BG)))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            action(this);
+            cx.notify();
+        }))
+        .child(label)
+}
+
 pub(crate) fn nav_list(
     owner: &RepositoryView,
     id: &'static str,
@@ -1055,14 +1081,14 @@ pub(crate) fn context_menu_row(
             rgb(ui_theme::CONTENT_PRIMARY)
         })
         .bg(if selected {
-            rgb(ui_theme::STATE_SELECTION)
+            rgb(ui_theme::PRIMARY_SUBTLE)
         } else {
             rgb(ui_theme::WB_PANEL)
         })
         .when(enabled, |this| {
             this.cursor_pointer()
                 .hover(|this| {
-                    this.bg(rgb(ui_theme::STATE_SELECTION))
+                    this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
                         .text_color(rgb(ui_theme::PRIMARY))
                 })
         })
@@ -1232,12 +1258,155 @@ pub(crate) fn diff_header_toggle(
         .child(
             div()
                 .flex_none()
-                .w(px(92.0))
+                .w(px(108.0))
                 .text_align(gpui::TextAlign::Right)
                 .text_color(rgb(COLOR_TEXT_FAINT))
                 .child(""),
         )
         .child(label)
+}
+
+/// 归并后的单段行内高亮：既可只带语法前景，也可只带词级背景，或两者叠加。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiffHighlightRun {
+    pub range: Range<usize>,
+    pub fg_rgb: Option<u32>,
+    pub word_highlight: bool,
+}
+
+/// 扫描线归并语法前景 span 与词级差异背景区间，产出满足 GPUI `StyledText::with_highlights`
+/// 契约（严格升序、互不重叠、落在 UTF-8 字符边界内）的高亮分段列表。
+pub(crate) fn merge_diff_highlight_runs(
+    line: &str,
+    syntax: Option<&[SyntaxSpan]>,
+    word_changes: Option<&[Range<usize>]>,
+) -> Vec<DiffHighlightRun> {
+    let line_len = line.len();
+    let syntax = syntax.unwrap_or(&[]);
+    let words = word_changes.unwrap_or(&[]);
+    if line_len == 0 || (syntax.is_empty() && words.is_empty()) {
+        return Vec::new();
+    }
+
+    let mut clean_syntax: Vec<SyntaxSpan> = syntax
+        .iter()
+        .filter_map(|span| {
+            let start = span.start.min(line_len);
+            let end = span.end.min(line_len);
+            (start < end && line.is_char_boundary(start) && line.is_char_boundary(end)).then_some(
+                SyntaxSpan {
+                    start,
+                    end,
+                    color: span.color,
+                },
+            )
+        })
+        .collect();
+    clean_syntax.sort_by_key(|span| (span.start, span.end));
+
+    let mut clean_words: Vec<Range<usize>> = words
+        .iter()
+        .filter_map(|range| {
+            let start = range.start.min(line_len);
+            let end = range.end.min(line_len);
+            (start < end && line.is_char_boundary(start) && line.is_char_boundary(end))
+                .then_some(start..end)
+        })
+        .collect();
+    clean_words.sort_by_key(|range| (range.start, range.end));
+
+    let mut boundaries = Vec::with_capacity((clean_syntax.len() + clean_words.len()) * 2);
+    for span in &clean_syntax {
+        boundaries.push(span.start);
+        boundaries.push(span.end);
+    }
+    for range in &clean_words {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut runs: Vec<DiffHighlightRun> = Vec::with_capacity(boundaries.len());
+    let mut si = 0usize;
+    let mut wi = 0usize;
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        while si < clean_syntax.len() && clean_syntax[si].end <= start {
+            si += 1;
+        }
+        let fg_rgb = clean_syntax
+            .get(si)
+            .filter(|span| span.start <= start && span.end >= end)
+            .map(|span| span.color);
+
+        while wi < clean_words.len() && clean_words[wi].end <= start {
+            wi += 1;
+        }
+        let word_highlight = clean_words
+            .get(wi)
+            .is_some_and(|range| range.start <= start && range.end >= end);
+
+        if fg_rgb.is_none() && !word_highlight {
+            continue;
+        }
+        if let Some(last) = runs.last_mut()
+            && last.range.end == start
+            && last.fg_rgb == fg_rgb
+            && last.word_highlight == word_highlight
+        {
+            last.range.end = end;
+        } else {
+            runs.push(DiffHighlightRun {
+                range: start..end,
+                fg_rgb,
+                word_highlight,
+            });
+        }
+    }
+    runs
+}
+
+/// 差异行富文本：同时叠加 syntect 语法前景色与行内词级差异背景色；
+/// 两者皆空时直接回退普通文本，保持与原有渲染路径一致的开销与测量行为。
+pub(crate) fn diff_styled_text(
+    line: &str,
+    syntax: Option<&[SyntaxSpan]>,
+    word_changes: Option<&[Range<usize>]>,
+    word_bg_token: Option<u32>,
+) -> gpui::AnyElement {
+    let active_words = word_bg_token.and(word_changes).filter(|w| !w.is_empty());
+    let active_syntax = syntax.filter(|s| !s.is_empty());
+    if active_syntax.is_none() && active_words.is_none() {
+        return div().child(line.to_string()).into_any_element();
+    }
+    let runs = merge_diff_highlight_runs(line, active_syntax, active_words);
+    if runs.is_empty() {
+        return div().child(line.to_string()).into_any_element();
+    }
+    let word_bg_color = word_bg_token.map(rgb);
+    StyledText::new(line.to_string())
+        .with_highlights(runs.into_iter().map(|run| {
+            (
+                run.range,
+                HighlightStyle {
+                    color: run.fg_rgb.map(|color| gpui::rgb(color).into()),
+                    background_color: run
+                        .word_highlight
+                        .then_some(word_bg_color)
+                        .flatten()
+                        .map(Into::into),
+                    ..Default::default()
+                },
+            )
+        }))
+        .into_any_element()
 }
 
 pub(crate) fn diff_line(
@@ -1246,14 +1415,23 @@ pub(crate) fn diff_line(
     new_lineno: Option<u32>,
     content: String,
     syntax: Option<&[SyntaxSpan]>,
+    word_changes: Option<&[Range<usize>]>,
 ) -> impl IntoElement {
-    let (bg, fg) = match kind {
-        DiffLineKind::Added => (ui_theme::DIFF_ADDED_BG, ui_theme::DIFF_ADDED_TEXT),
-        DiffLineKind::Removed => (ui_theme::DIFF_REMOVED_BG, ui_theme::DIFF_REMOVED_TEXT),
-        DiffLineKind::Header => (ui_theme::DIFF_HEADER_BG, ui_theme::DIFF_HEADER_TEXT),
+    let (bg, fg, word_bg_token) = match kind {
+        DiffLineKind::Added => (
+            ui_theme::DIFF_ADDED_BG,
+            ui_theme::DIFF_ADDED_TEXT,
+            Some(ui_theme::DIFF_ADDED_WORD_BG),
+        ),
+        DiffLineKind::Removed => (
+            ui_theme::DIFF_REMOVED_BG,
+            ui_theme::DIFF_REMOVED_TEXT,
+            Some(ui_theme::DIFF_REMOVED_WORD_BG),
+        ),
+        DiffLineKind::Header => (ui_theme::DIFF_HEADER_BG, ui_theme::DIFF_HEADER_TEXT, None),
         // 上下文行与差异正文区同底色（`WB_DIFF_SURFACE`），代码区保持平整、
         // 不随面板悬浮感分色；行号列同理，否则 gutter 会出现一条色带。
-        DiffLineKind::Context => (ui_theme::WB_DIFF_SURFACE, ui_theme::CONTENT_PRIMARY),
+        DiffLineKind::Context => (ui_theme::WB_DIFF_SURFACE, ui_theme::CONTENT_PRIMARY, None),
     };
     let is_hunk_header = kind == DiffLineKind::Header && content.starts_with("@@");
     let old_lineno = old_lineno.map(|line| line.to_string()).unwrap_or_default();
@@ -1264,9 +1442,10 @@ pub(crate) fn diff_line(
     } else {
         ui_theme::WB_DIFF_SURFACE
     };
-    // 语法高亮只作用于正文行：文本色来自语法 span，行背景仍按 kind 表达
-    // 增删语义（GitHub 式）；hunk 头/文件头不受影响。
+    // 语法高亮与词级背景只作用于正文行：文本色来自语法 span，行内变动词用高饱和底色突出，
+    // 整行背景仍按 kind 表达增删语义（GitHub 式）；hunk 头/文件头不受影响。
     let syntax = if is_hunk_header { None } else { syntax };
+    let word_changes = if is_hunk_header { None } else { word_changes };
 
     div()
         .flex()
@@ -1291,6 +1470,7 @@ pub(crate) fn diff_line(
         })
         .child(diff_lineno(old_lineno, lineno_bg))
         .child(diff_lineno(new_lineno, lineno_bg))
+        .child(diff_marker(&kind, is_hunk_header, bg))
         .child(
             div()
                 .flex_none()
@@ -1311,8 +1491,29 @@ pub(crate) fn diff_line(
                         this
                     }
                 })
-                .child(syntax_styled_text(&content, syntax)),
+                .child(diff_styled_text(&content, syntax, word_changes, word_bg_token)),
         )
+}
+
+/// 差异行首的 `+` / `-` 标记列：开启语法高亮覆盖前景色后仍保留清晰直观的增删符号提示。
+fn diff_marker(kind: &DiffLineKind, is_hunk_header: bool, row_bg: u32) -> impl IntoElement {
+    let (symbol, color, bg) = if is_hunk_header {
+        ("", ui_theme::CONTENT_SECONDARY, ui_theme::DIFF_HUNK_BG)
+    } else {
+        match kind {
+            DiffLineKind::Added => ("+", ui_theme::DIFF_ADDED_TEXT, row_bg),
+            DiffLineKind::Removed => ("-", ui_theme::DIFF_REMOVED_TEXT, row_bg),
+            DiffLineKind::Context | DiffLineKind::Header => ("", ui_theme::CONTENT_TERTIARY, row_bg),
+        }
+    };
+    div()
+        .flex_none()
+        .w(px(16.0))
+        .text_align(gpui::TextAlign::Center)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .bg(rgb(bg))
+        .child(symbol)
 }
 
 fn diff_lineno(line: String, bg: u32) -> impl IntoElement {

@@ -165,11 +165,13 @@ impl RepositoryView {
                 // 页面容器透明后，状态条是浮在环境底色上的独立实体：
                 // 用圆角 + 留白与下方分栏分隔，不再画贯穿的底边线。
                 .rounded(px(ui_theme::RADIUS_MD))
-                .bg(rgb(ui_theme::COLOR_WARNING))
+                .border_1()
+                .border_color(rgb(ui_theme::FEEDBACK_WARNING_BORDER))
+                .bg(rgb(ui_theme::FEEDBACK_WARNING_BG))
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(rgb(ui_theme::COLOR_WARNING_FOREGROUND))
+                        .text_color(rgb(ui_theme::FEEDBACK_WARNING_TEXT))
                         .child(message),
                 )
                 .child(self.primary_button(
@@ -196,7 +198,7 @@ impl RepositoryView {
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(ui_theme::COLOR_ERROR_FOREGROUND))
+                    .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
                     .child(khaslana::ui_i18n::text(messages::ALL_CHANGES_FROM_THIS_MERGE_INCLUDING_COMPLETED_CONFLICT_RESOLUTIONS_WILL)),
             )
             .child(

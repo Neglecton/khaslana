@@ -133,6 +133,7 @@ impl RepositoryView {
                 })
                 .unwrap_or(DEFAULT_HISTORY_INSPECTOR_HEIGHT),
             history_details_collapsed: layout_preferences.history_details_collapsed,
+            worktree_tree_view: layout_preferences.worktree_tree_view,
             history_details_top_hint: Arc::new(Cell::new(0.0)),
             browse_tree_width: layout_preferences
                 .browse_tree_width
@@ -886,6 +887,7 @@ impl RepositoryView {
             history_details_height: self.history_details_height,
             history_inspector_height: Some(self.history_inspector_height),
             history_details_collapsed: self.history_details_collapsed,
+            worktree_tree_view: self.worktree_tree_view,
         };
         if let Err(err) = self.storage.save_layout_preferences(&preferences) {
             tracing::warn!("layout preferences write skipped: {err}");
@@ -1815,6 +1817,7 @@ impl RepositoryView {
             FieldId::CodePaletteSearch => &mut self.code_palette_search,
             FieldId::CommitGraphSearch => &mut self.commit_graph_search,
             FieldId::CommitGraphBranchSearch => &mut self.commit_graph_branch_search,
+            FieldId::WorktreeChangeFilter => &mut self.worktree_change_filter,
             FieldId::ReflogSearch => &mut self.recovery.search,
             FieldId::RecoveryBranchName => &mut self.recovery.branch_name,
             FieldId::SidebarLocalBranchSearch => &mut self.sidebar_local_branch_search,

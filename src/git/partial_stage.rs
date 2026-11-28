@@ -377,7 +377,12 @@ impl GitService {
         };
 
         // 阶段二：from_buffer 返回 Diff<'static>（不借 repo），apply 后快照。
-        self.apply_partial_patch(repo, &patch, crate::ui_i18n::text(domain_ui_resources::STAGE))?;
+        self.apply_partial_patch_to(
+            repo,
+            &patch,
+            ApplyLocation::Index,
+            crate::ui_i18n::text(domain_ui_resources::STAGE),
+        )?;
 
         self.progress.emit(crate::types::OperationEvent::Finished(
             crate::ui_i18n::text(domain_ui_resources::SELECTED_CHANGES_STAGED).into(),
@@ -413,10 +418,54 @@ impl GitService {
         };
 
         // 阶段二：反向 patch 应用到 index 后快照。
-        self.apply_partial_patch(repo, &patch, crate::ui_i18n::text(domain_ui_resources::UNSTAGE))?;
+        self.apply_partial_patch_to(
+            repo,
+            &patch,
+            ApplyLocation::Index,
+            crate::ui_i18n::text(domain_ui_resources::UNSTAGE),
+        )?;
 
         self.progress.emit(crate::types::OperationEvent::Finished(
             crate::ui_i18n::text(domain_ui_resources::SELECTED_CHANGES_UNSTAGED).into(),
+        ));
+        self.snapshot_after_operation(repo)
+    }
+
+    /// 丢弃未暂存 diff 中选中的改动行或整个 hunk（`git checkout -p` 语义，反向 patch 写入工作区）。
+    ///
+    /// 仅修改已有追踪文件的内容，不影响暂存区内容；未跟踪/整文件增删重命名/二进制/冲突文件
+    /// 均由守卫拦截并提示使用整文件操作。
+    pub fn discard_unstaged_lines(
+        &self,
+        repo: &mut Repository,
+        path: &Path,
+        selection: &LineSelection,
+    ) -> Result<RepositorySnapshot> {
+        if selection.is_empty() {
+            return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                domain_ui_resources::NO_CHANGED_LINES_SELECTED,
+                &[],
+            )));
+        }
+        let action = crate::ui_i18n::text(domain_ui_resources::DISCARD);
+        self.ensure_path_not_conflicted_with_action(repo, path, action)?;
+        self.progress.emit(crate::types::OperationEvent::Started(
+            crate::ui_i18n::text(domain_ui_resources::DISCARDING_SELECTED_CHANGES).into(),
+        ));
+
+        // 阶段一：对 index -> workdir 的未暂存差异构造反向 patch（preimage 为当前 workdir）。
+        let patch = {
+            let mut options = DiffOptions::new();
+            options.pathspec(path).context_lines(3);
+            let diff = repo.diff_index_to_workdir(None, Some(&mut options))?;
+            self.prepare_partial_patch(&diff, selection, true, action)?
+        };
+
+        // 阶段二：反向 patch 仅应用到工作区文件，保留 index 暂存状态不变。
+        self.apply_partial_patch_to(repo, &patch, ApplyLocation::WorkDir, action)?;
+
+        self.progress.emit(crate::types::OperationEvent::Finished(
+            crate::ui_i18n::text(domain_ui_resources::SELECTED_CHANGES_DISCARDED).into(),
         ));
         self.snapshot_after_operation(repo)
     }
@@ -458,16 +507,32 @@ impl GitService {
         Ok(patch)
     }
 
-    /// 阶段二：部分 patch 应用到 index（from_buffer 产出 Diff<'static>，不借 repo）。
-    fn apply_partial_patch(&self, repo: &Repository, patch: &[u8], action: &str) -> Result<()> {
-        let patch_diff = git2::Diff::from_buffer(patch)
-            .map_err(|err| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_BUILD_THE_PARTIAL_PATCH, &[("action", &format!("{}", action)), ("err", &format!("{}", err))])))?;
-        // apply 内部经 indexwriter 持有 index 锁：此前打开的 index 句柄
-        //（冲突检查等）已在各自作用域释放。
-        repo.apply(&patch_diff, ApplyLocation::Index, None)
-            .map_err(|err| {
-                GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::CANNOT_APPLY_SELECTED_CHANGES_TO_THE_INDEX_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY, &[("err", &format!("{}", err))]))
-            })?;
+    /// 阶段二：部分 patch 应用到指定位置（Index 或 WorkDir；from_buffer 产出 Diff<'static>，不借 repo）。
+    fn apply_partial_patch_to(
+        &self,
+        repo: &Repository,
+        patch: &[u8],
+        location: ApplyLocation,
+        action: &str,
+    ) -> Result<()> {
+        let patch_diff = git2::Diff::from_buffer(patch).map_err(|err| {
+            GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                domain_ui_resources::FAILED_TO_BUILD_THE_PARTIAL_PATCH,
+                &[("action", &format!("{}", action)), ("err", &format!("{}", err))],
+            ))
+        })?;
+        // apply 内部对 Index 经 indexwriter 持有锁、对 WorkDir 直接写入工作区文件；
+        // 此前打开的 index 句柄（冲突检查等）已在各自作用域释放。
+        repo.apply(&patch_diff, location, None).map_err(|err| {
+            let message = match location {
+                ApplyLocation::WorkDir => domain_ui_resources::CANNOT_APPLY_SELECTED_CHANGES_TO_THE_WORKDIR_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY,
+                _ => domain_ui_resources::CANNOT_APPLY_SELECTED_CHANGES_TO_THE_INDEX_CONTENT_MAY_HAVE_CHANGED_REFRESH_AND_RETRY,
+            };
+            GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                message,
+                &[("err", &format!("{}", err))],
+            ))
+        })?;
         Ok(())
     }
 }

@@ -18,6 +18,8 @@ fn toolbar_icon_paths_match_embedded_asset_root() {
     assert_eq!(ToolbarIcon::Globe.path(), "icons/globe.svg");
     assert_eq!(ToolbarIcon::ChevronRight.path(), "icons/chevron-right.svg");
     assert_eq!(ToolbarIcon::Wrench.path(), "icons/wrench.svg");
+    assert_eq!(ToolbarIcon::ListFlat.path(), "icons/list-flat.svg");
+    assert_eq!(ToolbarIcon::ListTree.path(), "icons/list-tree.svg");
 }
 
 #[test]
@@ -39,6 +41,8 @@ fn toolbar_svgs_use_monochrome_mask_shapes() {
         ToolbarIcon::Globe,
         ToolbarIcon::ChevronRight,
         ToolbarIcon::Wrench,
+        ToolbarIcon::ListFlat,
+        ToolbarIcon::ListTree,
     ] {
         let asset_path = format!("assets/{}", icon.path());
         let svg = fs::read_to_string(&asset_path).unwrap_or_else(|err| {
