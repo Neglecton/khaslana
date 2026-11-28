@@ -151,3 +151,130 @@ fn diff_highlight_index_aligned_and_headers_skipped() {
         }
     }
 }
+
+fn diff_line_hunk(kind: DiffLineKind, content: &str, hunk_index: usize) -> crate::types::DiffLine {
+    crate::types::DiffLine {
+        kind,
+        old_lineno: None,
+        new_lineno: None,
+        content: content.to_string(),
+        hunk_index,
+    }
+}
+
+fn sample_diff(path: &str, lines: Vec<crate::types::DiffLine>) -> FileDiff {
+    FileDiff {
+        path: path.to_string(),
+        scope: DiffScope::Unstaged,
+        is_binary: false,
+        untracked: false,
+        old_size: None,
+        new_size: None,
+        encoding: DiffEncodingInfo {
+            requested: DiffEncodingChoice::Auto,
+            resolved: DiffEncodingChoice::Utf8,
+            lossy: false,
+        },
+        lines,
+    }
+}
+
+/// 删除行里出现未闭合多行注释时，双轨状态机确保新增行和后续上下文行不被染成注释色；
+/// 跨 `@@` hunk 头时解析器重置，上一 hunk 的未闭合多行注释不会污染下一个 hunk。
+#[test]
+fn diff_highlight_isolates_removed_state_and_resets_across_hunks() {
+    let diff = sample_diff(
+        "a.rs",
+        vec![
+            diff_line_hunk(DiffLineKind::Header, "@@ -1,3 +1,3 @@", 1),
+            diff_line_hunk(DiffLineKind::Removed, "/* 未闭合旧注释", 1),
+            diff_line_hunk(DiffLineKind::Added, "pub fn alpha() {}", 1),
+            diff_line_hunk(DiffLineKind::Context, "let x = 1;", 1),
+            diff_line_hunk(DiffLineKind::Context, "/* 第一块未闭合注释", 1),
+            diff_line_hunk(DiffLineKind::Header, "@@ -50,2 +50,2 @@", 2),
+            diff_line_hunk(DiffLineKind::Context, "pub fn beta() {}", 2),
+        ],
+    );
+    let spans = highlight_diff_lines(&diff, false).unwrap();
+    let baseline = highlight("a.rs", &["pub fn alpha() {}".to_string()], false).unwrap();
+    assert_eq!(
+        spans.lines[2], baseline.lines[0],
+        "删除行里的未闭合注释不得污染紧随的新增行"
+    );
+    let beta_baseline = highlight("a.rs", &["pub fn beta() {}".to_string()], false).unwrap();
+    assert_eq!(
+        spans.lines[6], beta_baseline.lines[0],
+        "跨越 @@ hunk 头后应重置词法状态"
+    );
+}
+
+/// Diff 行内词级差异：精确标出局部变更词（含中文 UTF-8 边界与英文标识符），
+/// 低相似度整行重写不涂块，未识别扩展名也能经 DiffHighlights::compute 获得词级差异。
+#[test]
+fn diff_word_changes_marks_local_edits_and_skips_rewrites() {
+    let diff = sample_diff(
+        "notes.unknownext",
+        vec![
+            diff_line_hunk(DiffLineKind::Header, "@@ -1,6 +1,6 @@", 1),
+            diff_line_hunk(DiffLineKind::Removed, "let 标题 = 旧字段 + old_count;", 1),
+            diff_line_hunk(DiffLineKind::Added, "let 标题 = 新字段 + new_count;", 1),
+            diff_line_hunk(DiffLineKind::Context, "unchanged", 1),
+            diff_line_hunk(DiffLineKind::Removed, "completely_old_symbol_alpha()", 1),
+            diff_line_hunk(DiffLineKind::Added, "1234567890 !@#$%^&*()", 1),
+        ],
+    );
+
+    let highlights = DiffHighlights::compute(&diff, false).expect("未知语言也应保留词级差异");
+    assert!(highlights.syntax.is_none());
+    let words = highlights.word_changes.expect("局部修改应产出词级区间");
+    assert_eq!(words.len(), diff.lines.len());
+
+    // 第 1/2 行：中文按 UAX #29 逐字精确定位「旧」/「新」，英文标识符整词定位 old_count/new_count，
+    // 未改动的「标题」「字段」不涂底。
+    let removed_line = &diff.lines[1].content;
+    let added_line = &diff.lines[2].content;
+    assert!(!words[1].is_empty());
+    assert!(!words[2].is_empty());
+    assert!(
+        words[1]
+            .iter()
+            .all(|r| removed_line.is_char_boundary(r.start) && removed_line.is_char_boundary(r.end))
+    );
+    assert!(
+        words[2]
+            .iter()
+            .all(|r| added_line.is_char_boundary(r.start) && added_line.is_char_boundary(r.end))
+    );
+    let removed_tokens: Vec<&str> = words[1].iter().map(|r| &removed_line[r.clone()]).collect();
+    let added_tokens: Vec<&str> = words[2].iter().map(|r| &added_line[r.clone()]).collect();
+    assert_eq!(removed_tokens, vec!["旧", "old_count"]);
+    assert_eq!(added_tokens, vec!["新", "new_count"]);
+
+    // 第 4/5 行：几乎整行重写（相似度 < 30%），跳过词级高亮保持整行清爽
+    assert!(words[4].is_empty());
+    assert!(words[5].is_empty());
+}
+
+/// 未跟踪文件与二进制文件不产出词级差异。
+#[test]
+fn diff_word_changes_skips_untracked_and_binary() {
+    let mut untracked = sample_diff(
+        "a.rs",
+        vec![
+            diff_line_hunk(DiffLineKind::Removed, "let a = 1;", 1),
+            diff_line_hunk(DiffLineKind::Added, "let a = 2;", 1),
+        ],
+    );
+    untracked.untracked = true;
+    assert!(compute_diff_word_changes(&untracked).is_none());
+
+    let mut binary = sample_diff(
+        "a.bin",
+        vec![
+            diff_line_hunk(DiffLineKind::Removed, "let a = 1;", 1),
+            diff_line_hunk(DiffLineKind::Added, "let a = 2;", 1),
+        ],
+    );
+    binary.is_binary = true;
+    assert!(DiffHighlights::compute(&binary, false).is_none());
+}

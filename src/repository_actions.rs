@@ -5,6 +5,18 @@ mod messages;
 
 use crate::*;
 
+/// 主题切换时清掉旧主题语法高亮，保留与主题无关的词级差异，避免重算期间词级背景闪烁。
+fn drop_syntax_keep_word_changes(slot: &mut Option<Arc<SharedDiffHighlights>>) {
+    *slot = slot.as_ref().and_then(|highlights| {
+        highlights.word_changes.clone().map(|word_changes| {
+            Arc::new(SharedDiffHighlights {
+                syntax: None,
+                word_changes: Some(word_changes),
+            })
+        })
+    });
+}
+
 impl RepositoryView {
     pub(crate) fn toggle_encoding_menu(&mut self, target: EncodingMenuTarget) {
         if self.encoding_menu_closed_by_capture == Some(target) {
@@ -1306,11 +1318,11 @@ impl RepositoryView {
 
     // ===== 语法高亮调度（统一后台补算 + Arc 身份守卫） =====
 
-    /// 为当前活动 tab 的某个槽位调度后台语法高亮。
+    /// 为当前活动 tab 的某个槽位调度后台语法高亮（差异槽位同步计算行内词级差异）。
     ///
     /// 调度只发生在「内容落位」之后（各加载事件处理分支 / 缓存命中路径），
     /// 计算是纯 CPU 任务（不碰 git），结果经 `SyntaxHighlighted` 回填；
-    /// diff 槽位仅在全文模式且非二进制时调度（紧凑差异块不高亮）。
+    /// 紧凑与全文差异在非二进制时均会调度。
     pub(crate) fn schedule_syntax_highlight(&mut self, slot: SyntaxSlot) {
         let Some(tab_id) = self.active_tab_id() else {
             return;
@@ -1328,7 +1340,7 @@ impl RepositoryView {
             return;
         };
         if let SyntaxSource::Diff(diff) = &source
-            && (!self.full_file_view || diff.is_binary)
+            && diff.is_binary
         {
             return;
         }
@@ -1341,14 +1353,16 @@ impl RepositoryView {
         let dark = ui::theme::active_variant().is_dark();
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
-            let spans = match &source {
-                SyntaxSource::Diff(diff) => khaslana::syntax::highlight_diff_lines(diff, dark),
-                SyntaxSource::Blame(view) => {
-                    khaslana::syntax::highlight(&view.path, &view.lines, dark)
-                }
-                SyntaxSource::Content(content) => {
-                    khaslana::syntax::highlight(&content.path, &content.lines, dark)
-                }
+            let payload = match &source {
+                SyntaxSource::Diff(diff) => SyntaxHighlightPayload::Diff(
+                    khaslana::syntax::DiffHighlights::compute(diff, dark).map(Arc::new),
+                ),
+                SyntaxSource::Blame(view) => SyntaxHighlightPayload::Syntax(
+                    khaslana::syntax::highlight(&view.path, &view.lines, dark).map(Arc::new),
+                ),
+                SyntaxSource::Content(content) => SyntaxHighlightPayload::Syntax(
+                    khaslana::syntax::highlight(&content.path, &content.lines, dark).map(Arc::new),
+                ),
             };
             send_ui_event(
                 &tx,
@@ -1357,7 +1371,7 @@ impl RepositoryView {
                     slot,
                     anchor,
                     anchor_len,
-                    spans: spans.map(Arc::new),
+                    payload,
                 },
             );
         });
@@ -1442,11 +1456,13 @@ impl RepositoryView {
             .collect();
         for (tab_id, slots) in slots_by_tab {
             self.with_tab_context(tab_id, |this| {
-                this.diff_syntax = None;
-                this.history_diff_syntax = None;
-                this.recovery.preview.diff_syntax = None;
-                this.stash_preview.diff_syntax = None;
-                this.browse.diff_syntax = None;
+                // Diff 词级差异与主题无关：切主题时仅清除旧主题语法高亮、保留 word_changes，
+                // 等后台新语法结果回填时整体替换，避免切主题期间词级背景闪烁。
+                drop_syntax_keep_word_changes(&mut this.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.history_diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.recovery.preview.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.stash_preview.diff_syntax);
+                drop_syntax_keep_word_changes(&mut this.browse.diff_syntax);
                 this.browse.content_syntax = None;
                 this.blame.syntax = None;
                 this.conflict_workbench.syntax.clear();

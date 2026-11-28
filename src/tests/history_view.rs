@@ -104,3 +104,20 @@ fn history_inspector_layout_preserves_graph_space_in_narrow_window() {
     assert_eq!(layout.inspector_height, 228.0);
     assert_eq!(layout.details_height, 128.0);
 }
+
+#[test]
+fn commit_message_body_strips_duplicated_summary_line() {
+    assert_eq!(commit_message_body("feat: init", "feat: init\n"), None);
+    assert_eq!(
+        commit_message_body("feat: init", "feat: init\n\n详细说明第一行\n第二行"),
+        Some("详细说明第一行\n第二行".to_string())
+    );
+    assert_eq!(
+        commit_message_body("feat: init", "feat: init\n   \n"),
+        None
+    );
+    assert_eq!(
+        commit_message_body("summary", "different first line\nbody"),
+        Some("different first line\nbody".to_string())
+    );
+}

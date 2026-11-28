@@ -1,7 +1,6 @@
 //! 单份结果缓冲区与只读候选的显示映射。候选从不进入草稿、选区或剪贴板。
 use std::{collections::HashSet, ops::Range};
 use khaslana::{ConflictBlock, ConflictBlockResolution, ConflictBlockStatus, ConflictDraftStatus, ConflictFileView, ConflictResolutionSide};
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Row {
@@ -171,27 +170,9 @@ pub(super) fn text_replacement<'a>(old: &str, new: &'a str) -> (Range<usize>, &'
     (prefix..old.len()-suffix, &new[prefix..new.len()-suffix])
 }
 
-/// 按词 LCS 标出候选相对于祖先的变化；超长行回退字符前后缀，限制二次复杂度。
+/// 按词 LCS 标出候选相对于祖先的变化；复用库侧共享词级差异实现。
 pub(super) fn word_changes(base: &str, text: &str) -> Vec<Range<usize>> {
-    let a: Vec<_> = base.split_word_bounds().collect();
-    let b: Vec<_> = text.split_word_bound_indices().collect();
-    if a.len()*b.len() > 65536 {
-        let (range, replacement) = text_replacement(base,text);
-        return vec![range.start..range.start+replacement.len()];
-    }
-    let width=b.len()+1;
-    let mut matrix=vec![0usize;(a.len()+1)*width];
-    for i in (0..a.len()).rev() { for j in (0..b.len()).rev() {
-        matrix[i*width+j]=if a[i]==b[j].1 {matrix[(i+1)*width+j+1]+1} else {matrix[(i+1)*width+j].max(matrix[i*width+j+1])};
-    } }
-    let (mut i,mut j)=(0,0);
-    let mut changes=Vec::new();
-    while j<b.len() {
-        if i<a.len() && a[i]==b[j].1 {i+=1;j+=1;}
-        else if i<a.len() && matrix[(i+1)*width+j]>matrix[i*width+j+1] {i+=1;}
-        else {changes.push(b[j].0..b[j].0+b[j].1.len());j+=1;}
-    }
-    changes
+    khaslana::syntax::word_changes(base, text)
 }
 
 #[cfg(test)]

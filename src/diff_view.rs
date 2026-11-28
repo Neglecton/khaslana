@@ -27,10 +27,10 @@ use crate::ui::theme::rgb;
 use crate::{
     DiffEncodingChoice, DiffHeaderTarget, DiffLineKind, DiffRenderRow, DiffScope,
     ENCODING_MENU_WIDTH, EncodingMenuTarget, FileDiff, MainMode, RepositoryView, ScrollbarMode,
-    SharedSyntaxSpans, binary_diff_placeholder, cached_widest_diff_row_index, diff_encoding_label,
-    diff_header_toggle, diff_hunk_action_button, diff_line, diff_render_model_for,
-    display_diff_line_kind, glass_menu, menu_separator, scrollable_uniform_frame,
-    ui::{self, components::panel_section_header, theme as ui_theme},
+    SharedDiffHighlights, binary_diff_placeholder, cached_widest_diff_row_index,
+    diff_encoding_label, diff_header_toggle, diff_hunk_action_button, diff_line,
+    diff_render_model_for, display_diff_line_kind, glass_menu, menu_separator,
+    scrollable_uniform_frame, ui::{self, components::panel_section_header, theme as ui_theme},
 };
 use std::sync::Arc;
 
@@ -313,18 +313,16 @@ impl RepositoryView {
         .into_any_element()
     }
 
-    /// 按差异视图上下文取对应槽位的语法高亮结果（带主题变体守卫）。
-    fn syntax_spans_for_diff(&self, target: DiffHeaderTarget) -> Option<&SharedSyntaxSpans> {
-        let spans = match target {
+    /// 按差异视图上下文取对应槽位的高亮结果（包含语法高亮与行内词级差异）。
+    fn diff_highlights_for(&self, target: DiffHeaderTarget) -> Option<&SharedDiffHighlights> {
+        let highlights = match target {
             DiffHeaderTarget::Worktree => &self.diff_syntax,
             DiffHeaderTarget::History => &self.history_diff_syntax,
             DiffHeaderTarget::Recovery => &self.recovery.preview.diff_syntax,
             DiffHeaderTarget::Stash => &self.stash_preview.diff_syntax,
             DiffHeaderTarget::Browse => &self.browse.diff_syntax,
         };
-        spans
-            .as_deref()
-            .filter(|spans| spans.dark == ui::theme::active_variant().is_dark())
+        highlights.as_deref()
     }
 
     fn render_diff_row(
@@ -352,17 +350,36 @@ impl RepositoryView {
             }
             DiffRenderRow::DiffLine(index) => {
                 let Some(line) = diff.and_then(|diff| diff.lines.get(index)) else {
-                    return diff_line(DiffLineKind::Context, None, None, String::new(), None)
-                        .into_any_element();
+                    return diff_line(
+                        DiffLineKind::Context,
+                        None,
+                        None,
+                        String::new(),
+                        None,
+                        None,
+                    )
+                    .into_any_element();
                 };
-                // 按差异上下文取对应槽位的语法高亮（仅全文模式计算过）。
-                let syntax_spans = self
-                    .syntax_spans_for_diff(header_target)
+                // 语法高亮受当前深浅主题守卫；词级差异与主题无关（渲染时实时查表取色）。
+                let highlights = self.diff_highlights_for(header_target);
+                let is_dark = ui::theme::active_variant().is_dark();
+                let syntax_spans = highlights
+                    .and_then(|h| h.syntax.as_ref())
+                    .filter(|spans| spans.dark == is_dark)
                     .and_then(|spans| spans.lines.get(index).map(Vec::as_slice));
+                let word_changes = highlights
+                    .and_then(|h| h.word_changes.as_ref())
+                    .and_then(|lines| lines.get(index).map(Vec::as_slice));
                 if line.kind == DiffLineKind::Header {
                     let is_hunk_header = line.content.starts_with("@@");
-                    let row_element =
-                        diff_line(line.kind.clone(), None, None, line.content.clone(), None);
+                    let row_element = diff_line(
+                        line.kind.clone(),
+                        None,
+                        None,
+                        line.content.clone(),
+                        None,
+                        None,
+                    );
                     if partial_stage_enabled && is_hunk_header {
                         // hunk 分隔行右侧提供整块暂存/取消暂存按钮。
                         let is_stage = diff
@@ -404,6 +421,7 @@ impl RepositoryView {
                     line.new_lineno,
                     line.content.clone(),
                     syntax_spans,
+                    word_changes,
                 );
                 if !partial_stage_enabled {
                     return row_element.into_any_element();
@@ -463,8 +481,15 @@ impl RepositoryView {
                         }
                     })
                     .unwrap_or(empty_message);
-                diff_line(DiffLineKind::Context, None, None, message.to_string(), None)
-                    .into_any_element()
+                diff_line(
+                    DiffLineKind::Context,
+                    None,
+                    None,
+                    message.to_string(),
+                    None,
+                    None,
+                )
+                .into_any_element()
             }
         }
     }

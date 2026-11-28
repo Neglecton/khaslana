@@ -15,7 +15,7 @@ use khaslana::{
     ReflogSnapshot, ReflogSources,
 };
 
-use crate::{RepoTabId, SharedSyntaxSpans, TextFieldState};
+use crate::{RepoTabId, SharedDiffHighlights, TextFieldState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RecoverySide {
@@ -46,7 +46,7 @@ pub(crate) struct RecoveryPreview {
     pub(crate) files: Vec<CommitFileChange>,
     pub(crate) selected_file: Option<String>,
     pub(crate) diff: Option<Arc<FileDiff>>,
-    pub(crate) diff_syntax: Option<Arc<SharedSyntaxSpans>>,
+    pub(crate) diff_syntax: Option<Arc<SharedDiffHighlights>>,
     pub(crate) headers_expanded: bool,
     pub(crate) loading_files: bool,
     pub(crate) loading_diff: bool,

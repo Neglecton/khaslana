@@ -8,7 +8,7 @@ fn stash_file_row_visual_rule_is_flat_and_token_driven() {
     assert!(!idle.selected);
 
     let selected = stash_file_row_visual_rule(true);
-    assert_eq!(selected.background, ui_theme::STATE_SELECTION);
+    assert_eq!(selected.background, ui_theme::LIST_ROW_SELECTED_BG);
     assert_eq!(selected.text, ui_theme::CONTENT_PRIMARY);
     assert!(selected.selected);
 }

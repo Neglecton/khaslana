@@ -1,8 +1,9 @@
 //! 本视图独立的语义消息资源；用户数据仅通过具名参数传入。
 use khaslana::ui_i18n::UiMessage;
 
-pub const COMMIT_TO_TRUNCATED: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated", "提交到 {truncated}…", "Commit to {truncated}…");
-pub const COMMIT_TO_TRUNCATED_2: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated_2", "提交到 {truncated}", "Commit to {truncated}");
+pub const COMMIT: UiMessage = UiMessage::new("views.worktree_view.commit", "提交", "Commit");
+pub const COMMIT_TO_BRANCH: UiMessage = UiMessage::new("views.worktree_view.commit_to_truncated_2", "提交到 {truncated}", "Commit to {truncated}");
+pub const CURRENT_BRANCH_TOOLTIP: UiMessage = UiMessage::new("views.worktree_view.current_branch_tooltip", "当前分支：{branch}", "Current branch: {branch}");
 pub const CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT: UiMessage = UiMessage::new("views.worktree_view.conflict_count_conflict_files_remain_resolve_them_in_the_conflict", "存在 {conflict_count} 个冲突文件，请在冲突工作台中处理", "{conflict_count} conflict files remain. Resolve them in the conflict workbench.");
 pub const COMMIT_TO_CURRENT_BRANCH: UiMessage = UiMessage::new("views.worktree_view.commit_to_current_branch", "提交到当前分支", "Commit to current branch");
 pub const LOADING_UNSTAGED_CHANGES: UiMessage = UiMessage::new("views.worktree_view.loading_unstaged_changes", "修改区加载中...", "Loading unstaged changes…");
@@ -36,8 +37,9 @@ pub const FULL_FILE_TITLE: UiMessage = UiMessage::new("views.worktree_view.full_
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
-    COMMIT_TO_TRUNCATED,
-    COMMIT_TO_TRUNCATED_2,
+    COMMIT,
+    COMMIT_TO_BRANCH,
+    CURRENT_BRANCH_TOOLTIP,
     CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT,
     COMMIT_TO_CURRENT_BRANCH,
     LOADING_UNSTAGED_CHANGES,

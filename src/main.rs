@@ -101,7 +101,7 @@ use khaslana::{
     TagName, ThemeMode, UpdatePreferences, WorkflowSourceBranch, credential_display_target, credential_key_filename,
     credential_kind_label, credential_record_is_compatible_with_url, credential_record_label,
     credential_record_matches_remote_url, credential_scope_label, normalize_remote_url,
-    syntax::SyntaxSpans as SharedSyntaxSpans,
+    syntax::{DiffHighlights as SharedDiffHighlights, SyntaxSpans as SharedSyntaxSpans},
     update::{self, UpdateCheckResult, UpdateManifest, UpdatePlatformAsset},
 };
 use lru::LruCache;
@@ -423,11 +423,11 @@ const DEFAULT_CHANGES_WIDTH: f32 = 350.0;
 const MIN_COLUMN_WIDTH: f32 = 240.0;
 const MAX_COLUMN_WIDTH: f32 = 640.0;
 const CHANGE_ROW_HEIGHT: f32 = 36.0;
-// 提交详情区高度（历史检查器上半部）：默认紧凑展示摘要+正文+元信息，可拖拽调整。
-const DEFAULT_HISTORY_DETAILS_HEIGHT: f32 = 140.0;
-const MIN_HISTORY_DETAILS_HEIGHT: f32 = 120.0;
+// 提交详情区高度（历史检查器上半部）：默认按紧凑 2 行头部展示摘要+元信息，可拖拽调整。
+const DEFAULT_HISTORY_DETAILS_HEIGHT: f32 = 104.0;
+const MIN_HISTORY_DETAILS_HEIGHT: f32 = 88.0;
 const MAX_HISTORY_DETAILS_HEIGHT: f32 = 720.0;
-const DEFAULT_HISTORY_INSPECTOR_HEIGHT: f32 = 360.0;
+const DEFAULT_HISTORY_INSPECTOR_HEIGHT: f32 = 336.0;
 const MIN_HISTORY_INSPECTOR_HEIGHT: f32 = 120.0;
 const MAX_HISTORY_INSPECTOR_HEIGHT: f32 = 720.0;
 const DEFAULT_HISTORY_FILES_WIDTH: f32 = 520.0;
@@ -1441,6 +1441,13 @@ pub(crate) enum SyntaxSlot {
     BrowseContent,
 }
 
+/// 后台高亮回填载荷：差异视图带语法高亮与行内词级差异，其余纯文本视图只带语法高亮。
+#[derive(Clone, Debug)]
+pub(crate) enum SyntaxHighlightPayload {
+    Syntax(Option<Arc<SharedSyntaxSpans>>),
+    Diff(Option<Arc<SharedDiffHighlights>>),
+}
+
 /// 语法高亮的后台任务源内容：把 Arc 带进闭包免克隆行数据，
 /// anchor = (Arc 地址, 行数) 作为回填守卫（与 widest_line_cache 同一先例，
 /// 行数参与比较可排除 Arc 地址复用误命中）。
@@ -1899,8 +1906,8 @@ pub(crate) struct BrowseState {
     pub content_syntax: Option<Arc<SharedSyntaxSpans>>,
     /// 与 HEAD 的差异。
     pub diff: Option<Arc<FileDiff>>,
-    /// 差异视图的语法高亮（仅全文模式计算；索引与 diff.lines 对齐）。
-    pub diff_syntax: Option<Arc<SharedSyntaxSpans>>,
+    /// 差异视图的高亮结果（紧凑与全文均计算，含语法高亮与词级差异；索引与 diff.lines 对齐）。
+    pub diff_syntax: Option<Arc<SharedDiffHighlights>>,
     /// 当前视图模式。
     pub view_mode: BrowseViewMode,
     /// 差异头部是否展开。
@@ -1984,8 +1991,8 @@ struct RepoTabState {
     pub(crate) change_selection: ChangeSelection,
     pub(crate) change_indexes: ChangeListIndexes,
     pub(crate) diff: Option<Arc<FileDiff>>,
-    /// 工作区差异的语法高亮（仅全文模式计算；索引与 diff.lines 对齐）。
-    pub(crate) diff_syntax: Option<Arc<SharedSyntaxSpans>>,
+    /// 工作区差异的高亮结果（紧凑与全文均计算，含语法高亮与词级差异；索引与 diff.lines 对齐）。
+    pub(crate) diff_syntax: Option<Arc<SharedDiffHighlights>>,
     pub(crate) diff_headers_expanded: bool,
     /// 工作区差异的按行选择（diff 行索引；仅 Added/Removed 行参与部分暂存，
     /// 范围选择中的上下文行在转换为行号选择时被忽略）。
@@ -1999,8 +2006,8 @@ struct RepoTabState {
     pub(crate) history_files: Vec<CommitFileChange>,
     pub(crate) history_selected_file: Option<String>,
     pub(crate) history_diff: Option<Arc<FileDiff>>,
-    /// 历史差异的语法高亮（仅全文模式计算；索引与 history_diff.lines 对齐）。
-    pub(crate) history_diff_syntax: Option<Arc<SharedSyntaxSpans>>,
+    /// 历史差异的高亮结果（紧凑与全文均计算，含语法高亮与词级差异；索引与 history_diff.lines 对齐）。
+    pub(crate) history_diff_syntax: Option<Arc<SharedDiffHighlights>>,
     pub(crate) history_diff_headers_expanded: bool,
     pub(crate) history_loading: HistoryLoading,
     /// 刷新历史时保留旧列表可见，等新数据就绪后直接替换
@@ -2622,13 +2629,13 @@ pub(crate) enum UiEvent {
         error: String,
         load_id: u64,
     },
-    // 语法高亮：后台补算完成（Arc 槽位，anchor = 源内容 Arc 地址 + 行数防复用误命中）
+    // 语法高亮与 Diff 词级差异：后台补算完成（Arc 槽位，anchor = 源内容 Arc 地址 + 行数防复用误命中）
     SyntaxHighlighted {
         tab_id: RepoTabId,
         slot: SyntaxSlot,
         anchor: usize,
         anchor_len: usize,
-        spans: Option<Arc<SharedSyntaxSpans>>,
+        payload: SyntaxHighlightPayload,
     },
     // 语法高亮：冲突工作台分栏补算完成（draft 带 seq 防乱序）
     ConflictSyntaxHighlighted {

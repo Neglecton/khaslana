@@ -203,9 +203,17 @@ theme_tokens! {
     97: SURFACE_OVERLAY => 0xFFFFFF, 0x242730;
     98: CONTENT_PRIMARY => 0x20232B, 0xF0F1F4;
     99: CONTENT_SECONDARY => 0x5E6470, 0xB3B8C3;
-    100: CONTENT_TERTIARY => 0x7E8491, 0x858B96;
+    // 深色值兼作 Kit Input/Textarea 占位符（叠在混合底色 #2C323D 上），
+    // 保持对比度 >= 4.5:1 且仍弱于 CONTENT_SECONDARY。
+    100: CONTENT_TERTIARY => 0x7E8491, 0x99A0AC;
     101: STATE_HOVER => 0xECEFF4, 0x2B2F39;
     102: STATE_SELECTION => 0xE8E6FB, 0x302D55;
+    // 列表次级选中行底色：中性柔和浅/深冷灰，配合左缘 2px PRIMARY 竖条，
+    // 与主导航/当前分支的 PRIMARY_SUBTLE 拉开视觉层级，避免同屏多处高彩度色块。
+    138: LIST_ROW_SELECTED_BG => 0xE9EEF6, 0x272D3A;
+    // Diff 行内词级变更底色：比整行 DIFF_*_BG 深一档，叠在增删行之上标出局部变动词。
+    139: DIFF_ADDED_WORD_BG => 0xB7E4C7, 0x285E3D;
+    140: DIFF_REMOVED_WORD_BG => 0xFFC9C4, 0x6E2D33;
     // 主色族 token（103 STATE_FOCUS_RING）见下方 accent 声明。
     104: BORDER_MUTED => 0xE4E7EC, 0x2D313A;
     105: BORDER_STRONG => 0xB8BEC9, 0x505663;
@@ -257,15 +265,23 @@ pub(crate) const INPUT_SELECTION: u32 = THEME_TOKEN_PREFIX | 50;
 pub(crate) const REF_HEAD_BG: u32 = THEME_TOKEN_PREFIX | 72;
 pub(crate) const PROGRESS_FILL: u32 = THEME_TOKEN_PREFIX | 87;
 pub(crate) const STATE_FOCUS_RING: u32 = THEME_TOKEN_PREFIX | 103;
+/// 实心主操作按钮专用背景/前景：深色下收敛大面积填充的明度与饱和度，
+/// 避免高饱和亮色按钮在沉稳暗底上过「跳」，同时不影响细线条/文字使用的 PRIMARY。
+pub(crate) const PRIMARY_BUTTON_BG: u32 = THEME_TOKEN_PREFIX | 141;
+pub(crate) const PRIMARY_BUTTON_FOREGROUND: u32 = THEME_TOKEN_PREFIX | 142;
 
 /// 一个主题色预设的浅色/深色色对。元组按 (浅色, 深色) 顺序。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AccentPalette {
-    /// 主色（按钮、选中态、链接）
+    /// 主色（文字、图标、指示条、链接）
     pub primary: (u32, u32),
     /// 主色上的文字
     pub foreground: (u32, u32),
-    /// 主色淡背景（hover / 选中底色）
+    /// 实心主按钮底色（浅色同 primary；深色收敛饱和度与明度以协调暗色面板）
+    pub button_bg: (u32, u32),
+    /// 实心主按钮上的文字（保证深色下对比度 >= 4.5:1）
+    pub button_fg: (u32, u32),
+    /// 主色淡背景（主导航 / 当前分支选中底色）
     pub subtle: (u32, u32),
     /// 输入框聚焦边框
     pub focused_border: (u32, u32),
@@ -286,6 +302,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x5749F4, 0x9A92FF),
             foreground: (0xFFFFFF, 0x111318),
+            button_bg: (0x5749F4, 0x5B50E8),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xE8E6FB, 0x302D55),
             focused_border: (0x5749F4, 0x9A92FF),
             selection: (0x5749F433, 0x9A92FF55),
@@ -299,6 +317,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x7C3AED, 0xA78BFA),
             foreground: (0xFFFFFF, 0x14101F),
+            button_bg: (0x7C3AED, 0x7842DC),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xEDE5FE, 0x2A1F4A),
             focused_border: (0x7C3AED, 0xA78BFA),
             selection: (0x7C3AED33, 0xA78BFA55),
@@ -312,6 +332,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0xDB2777, 0xF472B6),
             foreground: (0xFFFFFF, 0x1D0A14),
+            button_bg: (0xDB2777, 0xC42B6E),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xFCE7F3, 0x3D1428),
             focused_border: (0xDB2777, 0xF472B6),
             selection: (0xDB277733, 0xF472B655),
@@ -325,6 +347,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0xEA580C, 0xFB923C),
             foreground: (0xFFFFFF, 0x1D0E03),
+            button_bg: (0xEA580C, 0xBE4D0E),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xFFEAD2, 0x3A1E08),
             focused_border: (0xEA580C, 0xFB923C),
             selection: (0xEA580C33, 0xFB923C55),
@@ -338,6 +362,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x0891B2, 0x22D3EE),
             foreground: (0xFFFFFF, 0x04212B),
+            button_bg: (0x0891B2, 0x0E7E98),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xCFFAFE, 0x0A333D),
             focused_border: (0x0891B2, 0x22D3EE),
             selection: (0x0891B233, 0x22D3EE55),
@@ -351,6 +377,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x16A34A, 0x4ADE80),
             foreground: (0xFFFFFF, 0x052114),
+            button_bg: (0x16A34A, 0x188243),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xDCFCE7, 0x0D3320),
             focused_border: (0x16A34A, 0x4ADE80),
             selection: (0x16A34A33, 0x4ADE8055),
@@ -364,6 +392,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x374151, 0x9CA3AF),
             foreground: (0xFFFFFF, 0x111318),
+            button_bg: (0x374151, 0x8A93A2),
+            button_fg: (0xFFFFFF, 0x111318),
             subtle: (0xE5E7EB, 0x262A33),
             focused_border: (0x374151, 0x9CA3AF),
             selection: (0x37415133, 0x9CA3AF55),
@@ -377,6 +407,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0xA16207, 0xFACC15),
             foreground: (0xFFFFFF, 0x1F1804),
+            button_bg: (0xA16207, 0xD4A21B),
+            button_fg: (0xFFFFFF, 0x1C1504),
             subtle: (0xFEF3C7, 0x332A0E),
             focused_border: (0xA16207, 0xFACC15),
             selection: (0xA1620733, 0xFACC1555),
@@ -390,6 +422,8 @@ pub(crate) const ACCENT_PRESETS: &[(&str, AccentPalette)] = &[
         AccentPalette {
             primary: (0x2563EB, 0x60A5FA),
             foreground: (0xFFFFFF, 0x0A1430),
+            button_bg: (0x2563EB, 0x2968DF),
+            button_fg: (0xFFFFFF, 0xFFFFFF),
             subtle: (0xDBEAFE, 0x122140),
             focused_border: (0x2563EB, 0x60A5FA),
             selection: (0x2563EB33, 0x60A5FA55),
@@ -441,6 +475,8 @@ fn resolve_accent_token(color: u32, variant: ThemeVariant) -> Option<u32> {
     match color {
         PRIMARY => Some(pick(accent.primary)),
         PRIMARY_FOREGROUND => Some(pick(accent.foreground)),
+        PRIMARY_BUTTON_BG => Some(pick(accent.button_bg)),
+        PRIMARY_BUTTON_FOREGROUND => Some(pick(accent.button_fg)),
         PRIMARY_SUBTLE => Some(pick(accent.subtle)),
         INPUT_BORDER_FOCUSED => Some(pick(accent.focused_border)),
         INPUT_SELECTION => Some(pick(accent.selection)),
@@ -839,5 +875,67 @@ mod tests {
         assert_eq!(window_radius(), 0.0);
         set_window_radius(RADIUS_WINDOW);
         assert_eq!(window_radius(), RADIUS_WINDOW);
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let channel = |shift: u32| {
+            let v = ((hex >> shift) & 0xFF) as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let (l1, l2) = {
+            let la = relative_luminance(a);
+            let lb = relative_luminance(b);
+            if la >= lb { (la, lb) } else { (lb, la) }
+        };
+        (l1 + 0.05) / (l2 + 0.05)
+    }
+
+    /// 深色实心主按钮收敛饱和度后，9 套主题色均须保持 WCAG AA（>= 4.5:1）可读性，
+    /// 且深色三级文字（输入框占位符）在提交条输入框合成底色（#2C323D）上也达标。
+    #[test]
+    fn dark_primary_buttons_and_tertiary_text_meet_contrast_thresholds() {
+        let _guard = accent_lock();
+        for (index, (name, palette)) in ACCENT_PRESETS.iter().enumerate() {
+            set_active_accent(index);
+            let dark_bg = resolve_color_for_variant(PRIMARY_BUTTON_BG, ThemeVariant::Dark);
+            let dark_fg = resolve_color_for_variant(PRIMARY_BUTTON_FOREGROUND, ThemeVariant::Dark);
+            assert_eq!(dark_bg, palette.button_bg.1);
+            assert_eq!(dark_fg, palette.button_fg.1);
+            let ratio = contrast_ratio(dark_bg, dark_fg);
+            assert!(
+                ratio >= 4.5,
+                "{name} 深色主按钮对比度不足：{ratio:.2}:1 (bg={dark_bg:#06x}, fg={dark_fg:#06x})"
+            );
+            let light_bg = resolve_color_for_variant(PRIMARY_BUTTON_BG, ThemeVariant::Light);
+            let light_fg = resolve_color_for_variant(PRIMARY_BUTTON_FOREGROUND, ThemeVariant::Light);
+            assert!(
+                contrast_ratio(light_bg, light_fg) >= 3.0,
+                "{name} 浅色主按钮对比度不足"
+            );
+        }
+        set_active_accent(0);
+
+        let dark_tertiary = resolve_color_for_variant(CONTENT_TERTIARY, ThemeVariant::Dark);
+        let commit_input_dark_bg = 0x2C323D;
+        let placeholder_ratio = contrast_ratio(dark_tertiary, commit_input_dark_bg);
+        assert!(
+            placeholder_ratio >= 4.5,
+            "深色占位符对比度不足：{placeholder_ratio:.2}:1"
+        );
+
+        for token in [LIST_ROW_SELECTED_BG, DIFF_ADDED_WORD_BG, DIFF_REMOVED_WORD_BG] {
+            let light = resolve_color_for_variant(token, ThemeVariant::Light);
+            let dark = resolve_color_for_variant(token, ThemeVariant::Dark);
+            assert_ne!(light, dark);
+            assert!(light <= 0xFFFFFF && dark <= 0xFFFFFF);
+        }
     }
 }

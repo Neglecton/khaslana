@@ -200,10 +200,10 @@ fn app_button_palette(tone: ButtonTone, enabled: bool) -> ButtonPalette {
             contact_shadow: true,
         },
         ButtonTone::Primary => ButtonPalette {
-            bg: theme::PRIMARY,
-            hover_bg: theme::PRIMARY,
-            fg: theme::PRIMARY_FOREGROUND,
-            border: theme::PRIMARY,
+            bg: theme::PRIMARY_BUTTON_BG,
+            hover_bg: theme::PRIMARY_BUTTON_BG,
+            fg: theme::PRIMARY_BUTTON_FOREGROUND,
+            border: theme::PRIMARY_BUTTON_BG,
             contact_shadow: true,
         },
         ButtonTone::Danger => ButtonPalette {
@@ -927,8 +927,40 @@ pub(crate) fn input_frame(id: String, focused: bool, size: InputFrameSize) -> St
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SegmentedButtonPalette {
+    bg: u32,
+    fg: u32,
+    border: u32,
+}
+
+/// 分段按钮配色：选中跟随当前主题色；禁用态使用 STATE_HOVER 弱灰底 +
+/// CONTENT_TERTIARY 文字（不能误用 BORDER_MUTED 边框色，否则浅/深色下近乎隐身）。
+const fn segmented_button_palette(selected: bool, enabled: bool) -> SegmentedButtonPalette {
+    if selected {
+        SegmentedButtonPalette {
+            bg: theme::PRIMARY_SUBTLE,
+            fg: theme::PRIMARY,
+            border: theme::PRIMARY,
+        }
+    } else if enabled {
+        SegmentedButtonPalette {
+            bg: theme::WB_PANEL,
+            fg: theme::CONTENT_SECONDARY,
+            border: theme::BORDER_MUTED,
+        }
+    } else {
+        SegmentedButtonPalette {
+            bg: theme::STATE_HOVER,
+            fg: theme::CONTENT_TERTIARY,
+            border: theme::BORDER_MUTED,
+        }
+    }
+}
+
 /// 分段按钮 — 旧版 segmented_button，保留接口但更新配色
 pub(crate) fn segmented_button(id: String, selected: bool, enabled: bool) -> BaseButton {
+    let palette = segmented_button_palette(selected, enabled);
     BaseButton::new(id)
         .selected(selected)
         .disabled(!enabled)
@@ -939,24 +971,10 @@ pub(crate) fn segmented_button(id: String, selected: bool, enabled: bool) -> Bas
         .py_1()
         .rounded(px(theme::RADIUS_XS))
         .border_1()
-        .border_color(if selected {
-            rgb(theme::PRIMARY)
-        } else {
-            rgb(theme::BORDER_MUTED)
-        })
-        .bg(if selected {
-            rgb(theme::STATE_SELECTION)
-        } else {
-            rgb(theme::WB_PANEL)
-        })
+        .border_color(rgb(palette.border))
+        .bg(rgb(palette.bg))
         .text_size(px(12.0))
-        .text_color(if selected {
-            rgb(theme::PRIMARY)
-        } else if enabled {
-            rgb(theme::CONTENT_SECONDARY)
-        } else {
-            rgb(theme::BORDER_MUTED)
-        })
+        .text_color(rgb(palette.fg))
         .font_weight(if selected {
             gpui::FontWeight::BOLD
         } else {
@@ -964,7 +982,7 @@ pub(crate) fn segmented_button(id: String, selected: bool, enabled: bool) -> Bas
         })
         .when(selected, |this| this.shadow_sm())
         .when(enabled, |this| this.cursor_pointer())
-        .when(!enabled, |this| this.cursor_not_allowed().opacity(0.68))
+        .when(!enabled, |this| this.cursor_not_allowed())
         .when(enabled, |this| {
             this.hover(|this| this.bg(rgb(theme::WB_ROW_HOVER)))
         })
@@ -979,7 +997,7 @@ struct ListRowVisualRule {
 const fn list_row_visual_rule(selected: bool) -> ListRowVisualRule {
     ListRowVisualRule {
         background: if selected {
-            theme::PRIMARY_SUBTLE
+            theme::LIST_ROW_SELECTED_BG
         } else {
             theme::SURFACE_BASE
         },
@@ -987,7 +1005,8 @@ const fn list_row_visual_rule(selected: bool) -> ListRowVisualRule {
     }
 }
 
-/// 平面列表行：默认无完整边框/阴影，选中态使用淡色底和左侧 2px 指示条。
+/// 平面列表行：默认无完整边框/阴影，选中态使用中性淡底和左侧 2px 主题色指示条，
+/// 与主导航/当前分支的 PRIMARY_SUBTLE 主激活态区分视觉层级。
 pub(crate) fn list_row_surface(id: String, selected: bool) -> Stateful<Div> {
     let rule = list_row_visual_rule(selected);
     div()
@@ -998,7 +1017,7 @@ pub(crate) fn list_row_surface(id: String, selected: bool) -> Stateful<Div> {
         .bg(rgb(rule.background))
         .hover(|this| {
             if selected {
-                this.bg(rgb(theme::PRIMARY_SUBTLE))
+                this.bg(rgb(theme::LIST_ROW_SELECTED_BG))
             } else {
                 this.bg(rgb(theme::WB_ROW_HOVER))
             }
@@ -1087,6 +1106,7 @@ impl PanelTitleTone {
 pub(crate) struct PanelSectionHeader {
     title: SharedString,
     badge: Option<PanelBadge>,
+    title_meta: Option<AnyElement>,
     tone: PanelTitleTone,
     surface: PanelHeaderSurface,
     padding_x: f32,
@@ -1104,6 +1124,7 @@ impl PanelSectionHeader {
         Self {
             title: title.into(),
             badge: None,
+            title_meta: None,
             tone: PanelTitleTone::Neutral,
             surface: PanelHeaderSurface::Grouped,
             padding_x: theme::SPACE_3,
@@ -1114,6 +1135,12 @@ impl PanelSectionHeader {
 
     pub(crate) fn badge(mut self, badge: PanelBadge) -> Self {
         self.badge = Some(badge);
+        self
+    }
+
+    /// 标题右侧的轻量元信息槽（如提交区当前分支 tag）。
+    pub(crate) fn title_meta(mut self, meta: AnyElement) -> Self {
+        self.title_meta = Some(meta);
         self
     }
 
@@ -1153,6 +1180,7 @@ impl PanelSectionHeader {
     }
 
     pub(crate) fn build(self) -> Div {
+        let has_title_meta = self.title_meta.is_some();
         div()
             .flex_none()
             .flex()
@@ -1170,22 +1198,25 @@ impl PanelSectionHeader {
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(6.0))
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .min_w(px(0.0))
-                            .truncate()
+                            .when(has_title_meta, |this| this.flex_none())
+                            .when(!has_title_meta, |this| this.min_w(px(0.0)).truncate())
                             .text_size(px(theme::TYPE_BODY))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(self.tone.color()))
                             .child(self.title),
                     )
-                    .when_some(self.badge, |this, badge| this.child(badge.render())),
+                    .when_some(self.badge, |this, badge| this.child(badge.render()))
+                    .when_some(self.title_meta, |this, meta| this.child(meta)),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(theme::SPACE_1))
@@ -1942,6 +1973,30 @@ impl RepositoryView {
         )
     }
 
+    /// 次级动作按钮（前置图标 + 启用态悬停提示版）：按钮文案精简时通过 tooltip 呈现完整目标。
+    pub(crate) fn secondary_button_with_icon_and_tooltip<
+        T: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    >(
+        &self,
+        label: SharedString,
+        icon: ToolbarIcon,
+        tooltip: Option<SharedString>,
+        enabled: bool,
+        on_click: T,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<T> {
+        self.app_button_with_click_event_and_tooltip(
+            label,
+            Some(icon),
+            None,
+            tooltip,
+            ButtonTone::Secondary,
+            enabled,
+            move |this, _event, window, cx| on_click(this, window, cx),
+            cx,
+        )
+    }
+
     /// 主动作按钮（前置图标版）：「提交并推送」按设计稿在文字前加上箭头。
     pub(crate) fn primary_button_with_icon<
         T: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -2068,8 +2123,30 @@ impl RepositoryView {
         on_click: T,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<T> {
+        self.app_button_with_click_event_and_tooltip(
+            label, icon, badge, None, tone, enabled, on_click, cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn app_button_with_click_event_and_tooltip<
+        T: Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    >(
+        &self,
+        label: SharedString,
+        icon: Option<ToolbarIcon>,
+        badge: Option<usize>,
+        enabled_tooltip: Option<SharedString>,
+        tone: ButtonTone,
+        enabled: bool,
+        on_click: T,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<T> {
         let palette = app_button_palette(tone, enabled);
-        let disabled_reason = self.disabled_reason(enabled, text(messages::UNAVAILABLE));
+        let tooltip = self
+            .disabled_reason(enabled, text(messages::UNAVAILABLE))
+            .map(SharedString::from)
+            .or(enabled_tooltip);
         let bg_color = if enabled {
             palette.bg
         } else {
@@ -2114,8 +2191,8 @@ impl RepositoryView {
                     // 按下：阴影收短 + 轻微压暗，表达「压下」而不改变尺寸。
                     .active(|this| this.opacity(0.9).shadow(pressed_shadow()))
             })
-            .when_some(disabled_reason, |this, tooltip| {
-                this.tooltip(move |_window, cx| tooltip_text(tooltip, cx))
+            .when_some(tooltip, |this, tooltip| {
+                this.tooltip(move |_window, cx| tooltip_text(tooltip.clone(), cx))
             })
             .on_click(cx.listener(move |this, event, window, cx| {
                 if enabled {

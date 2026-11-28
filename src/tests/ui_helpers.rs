@@ -195,3 +195,81 @@ fn repo_initials_empty() {
     assert_eq!(repo_initials(""), "?");
     assert_eq!(repo_initials("---"), "?");
 }
+
+#[test]
+fn merge_diff_highlight_runs_splits_overlapping_syntax_and_word_ranges() {
+    let line = "let alpha = beta_new;";
+    // 语法前景：0..3 (let), 4..11 (alpha =), 12..20 (beta_new)
+    let syntax = [
+        SyntaxSpan {
+            start: 0,
+            end: 3,
+            color: 0xAA0000,
+        },
+        SyntaxSpan {
+            start: 4,
+            end: 11,
+            color: 0x00AA00,
+        },
+        SyntaxSpan {
+            start: 12,
+            end: 20,
+            color: 0x0000AA,
+        },
+    ];
+    // 词级背景跨越部分语法段：12..16 (beta) 以及 20..21 (;)
+    let words = [12..16, 20..21];
+    let runs = merge_diff_highlight_runs(line, Some(&syntax), Some(&words));
+    assert_eq!(
+        runs,
+        vec![
+            DiffHighlightRun {
+                range: 0..3,
+                fg_rgb: Some(0xAA0000),
+                word_highlight: false,
+            },
+            DiffHighlightRun {
+                range: 4..11,
+                fg_rgb: Some(0x00AA00),
+                word_highlight: false,
+            },
+            DiffHighlightRun {
+                range: 12..16,
+                fg_rgb: Some(0x0000AA),
+                word_highlight: true,
+            },
+            DiffHighlightRun {
+                range: 16..20,
+                fg_rgb: Some(0x0000AA),
+                word_highlight: false,
+            },
+            DiffHighlightRun {
+                range: 20..21,
+                fg_rgb: None,
+                word_highlight: true,
+            },
+        ]
+    );
+    // 严格升序且互不重叠
+    for pair in runs.windows(2) {
+        assert!(pair[0].range.end <= pair[1].range.start);
+    }
+}
+
+#[test]
+fn merge_diff_highlight_runs_supports_word_only_and_utf8_guard() {
+    let line = "前缀_中文差异_后缀";
+    let start = line.find("中文").unwrap();
+    let end = start + "中文差异".len();
+    let words = [start..end, 1..4]; // 1..4 落在中文字符中间，应被过滤
+    let runs = merge_diff_highlight_runs(line, None, Some(&words));
+    assert_eq!(
+        runs,
+        vec![DiffHighlightRun {
+            range: start..end,
+            fg_rgb: None,
+            word_highlight: true,
+        }]
+    );
+    assert_eq!(&line[runs[0].range.clone()], "中文差异");
+}

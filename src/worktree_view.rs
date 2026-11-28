@@ -15,67 +15,68 @@ use crate::{
         components::{
             EmptyState, PanelBadge, PanelHeaderSurface, PlaceholderAlign, floating_panel,
             list_row_surface, panel_empty_row, panel_empty_row_aligned, panel_section_header,
+            tooltip_text,
         },
         icons::ToolbarIcon,
         theme::{self as ui_theme, rgb},
     },
 };
 
-/// 提交条上「提交到 &lt;分支&gt;」按钮里分支名的最长字符数：超出按字符截断并加省略号。
-/// 窄窗与长分支名都不能把主按钮挤出提交条（验收矩阵：长分支名不覆盖主操作）。
-const COMMIT_BRANCH_LABEL_MAX_CHARS: usize = 16;
-
-/// 提交条上「提交到 &lt;分支&gt;」的文案。
-///
-/// 分支名来自 `snapshot.head`（短名）；HEAD 脱离分支（detached）或尚未打开仓库时
-/// 退化为「提交到当前分支」，不猜分支名。这个文案同时是按钮的 ElementId 条目键，
-/// 因此分支名必须随仓库切换而变化（同一页面上的提交按钮只有这一个）。
-fn commit_branch_button_label(head: Option<&str>) -> String {
-    let Some(head) = head.map(str::trim).filter(|head| !head.is_empty()) else {
-        return khaslana::ui_i18n::text(messages::COMMIT_TO_CURRENT_BRANCH).to_string();
-    };
-    let mut chars = head.chars();
-    let truncated: String = chars.by_ref().take(COMMIT_BRANCH_LABEL_MAX_CHARS).collect();
-    if chars.next().is_some() {
-        khaslana::ui_i18n::format(messages::COMMIT_TO_TRUNCATED, &[("truncated", &(truncated).to_string())])
-    } else {
-        khaslana::ui_i18n::format(messages::COMMIT_TO_TRUNCATED_2, &[("truncated", &(truncated).to_string())])
-    }
+/// 提交按钮悬停提示（显示完整目标分支名，防止精简为「提交」后丢失目标分支确认）。
+fn commit_branch_tooltip(head: Option<&str>) -> String {
+    commit_branch_tooltip_in(khaslana::ui_i18n::language(), head)
 }
 
-/// 左侧变更分区的高度规则。加载和有内容的分区才占用剩余空间；空分区保持一行提示。
+fn commit_branch_tooltip_in(language: khaslana::language::Language, head: Option<&str>) -> String {
+    let Some(head) = head.map(str::trim).filter(|head| !head.is_empty()) else {
+        return khaslana::ui_i18n::text_in(language, messages::COMMIT_TO_CURRENT_BRANCH).to_string();
+    };
+    khaslana::ui_i18n::format_in(language, messages::COMMIT_TO_BRANCH, &[("truncated", head)])
+}
+
+/// 提交区标题行轻量分支标签文本：返回去除首尾空白后的完整分支名；
+/// detached HEAD 或未打开仓库时返回 None。展示截断交给布局层的 `truncate()`，
+/// 宽窗下充分利用标题与右侧按钮之间的留白，窄窗下自动省略而不挤压按钮。
+fn commit_branch_tag(head: Option<&str>) -> Option<String> {
+    head.map(str::trim)
+        .filter(|head| !head.is_empty())
+        .map(str::to_string)
+}
+
+/// 左侧变更分区的高度规则：
+/// - `HeaderOnly`：仅渲染一行紧凑标题栏（用于空已暂存区，不占空列表高度）；
+/// - `Compact`：标题栏 + 单行空态提示（用于空未暂存区展示「工作区干净」等反馈）；
+/// - `Fill`：加载或有内容时占据剩余高度。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangeSectionHeight {
+    HeaderOnly,
     Compact,
     Fill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChangeSectionsLayout {
-    /// 是否渲染「已暂存变更」分区。无暂存内容时整段不出现，未暂存列表独占左列
-    /// （重构计划 §5：无暂存时只显示未暂存列表，有暂存时才显示两个列表）。
+    /// 已暂存分区始终渲染：空时仅占一行紧凑标题栏（带 0 徽标），
+    /// 避免用户点击 `+` 暂存首个文件时上方凭空冒出新区域造成跳变。
     pub(crate) show_staged: bool,
     pub(crate) staged: ChangeSectionHeight,
     pub(crate) unstaged: ChangeSectionHeight,
 }
 
 /// 左列分区的可见性与高度规则。
-///
-/// `show_staged` 只在「暂存区确实有内容」或「暂存区正在加载」时为真——后者是为了让
-/// 「暂存区加载中…」先占住位置，避免加载完成瞬间布局跳动。加载结束仍为空则整段消失。
 pub(crate) const fn change_sections_layout(
     staged_count: usize,
     staged_loading: bool,
     unstaged_count: usize,
     unstaged_loading: bool,
 ) -> ChangeSectionsLayout {
-    let show_staged = staged_count > 0 || staged_loading;
+    let staged_expanded = staged_count > 0 || staged_loading;
     ChangeSectionsLayout {
-        show_staged,
-        staged: if show_staged {
+        show_staged: true,
+        staged: if staged_expanded {
             ChangeSectionHeight::Fill
         } else {
-            ChangeSectionHeight::Compact
+            ChangeSectionHeight::HeaderOnly
         },
         unstaged: if unstaged_loading || unstaged_count > 0 {
             ChangeSectionHeight::Fill
@@ -355,15 +356,17 @@ impl RepositoryView {
     ) -> impl IntoElement {
         let is_staged = scope == DiffScope::Staged;
 
-        // 设计图：未暂存变更计数徽标用 WB_ROW_HOVER 底，已暂存用 PRIMARY 底
-        //（「已暂存」是即将进入提交的内容，用主色标记）。
-        let badge = (count > 0).then(|| {
-            if is_staged {
+        // 已暂存区常驻计数徽标：有文件用主色标出即将进入提交的内容，为 0 用中性弱徽标；
+        // 未暂存区保持仅 count > 0 时显示。
+        let badge = if is_staged {
+            Some(if count > 0 {
                 PanelBadge::new(count, ui_theme::PRIMARY, ui_theme::PRIMARY_FOREGROUND)
             } else {
-                PanelBadge::new(count, ui_theme::WB_ROW_HOVER, ui_theme::CONTENT_PRIMARY)
-            }
-        });
+                PanelBadge::new(0, ui_theme::WB_ROW_HOVER, ui_theme::CONTENT_SECONDARY)
+            })
+        } else {
+            (count > 0).then(|| PanelBadge::new(count, ui_theme::WB_ROW_HOVER, ui_theme::CONTENT_PRIMARY))
+        };
         let mut header = panel_section_header(title).padding_x(ui_theme::SPACE_4);
         if top {
             header = header.top_rounded();
@@ -372,19 +375,24 @@ impl RepositoryView {
             header = header.badge(badge);
         }
 
-        div()
+        let section = div()
             .flex()
             .flex_col()
             .when(height == ChangeSectionHeight::Fill, |this| {
                 this.flex_1().min_h(px(0.0))
             })
-            .when(height == ChangeSectionHeight::Compact, |this| {
+            .when(height != ChangeSectionHeight::Fill, |this| {
                 this.flex_none()
             })
             // 仅在前面有其他分区时留白；首个分区的标题必须贴合面板顶部。
             .when(!top, |this| this.mt(px(ui_theme::SPACE_2)))
-            .child(header.actions(actions).build())
-            .child({
+            .child(header.actions(actions).build());
+
+        if height == ChangeSectionHeight::HeaderOnly {
+            return section;
+        }
+
+        section.child({
                 let handle = self.uniform_scroll_handle(id);
                 let list_handle = handle.clone();
                 let scope_for_list = scope.clone();
@@ -718,29 +726,56 @@ impl RepositoryView {
             merge_in_progress,
             self.current_remote().is_some(),
         );
-        // 次级动作的文案：修补模式是「修补提交」，否则是「提交到 <当前分支>」。
-        let secondary_label = if self.amend_mode {
-            khaslana::ui_i18n::text(messages::AMEND_COMMIT).to_string()
+        let head_branch = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.head.as_deref());
+        // 次级动作文案精简为「提交」（修补态为「修补提交」），避免长分支名截断；
+        // 悬停 tooltip 展示完整目标分支，标题行同时附轻量分支标签便于提交前核对。
+        let secondary_label: &'static str = if self.amend_mode {
+            khaslana::ui_i18n::text(messages::AMEND_COMMIT)
         } else {
-            commit_branch_button_label(
-                self.snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.head.as_deref()),
-            )
+            khaslana::ui_i18n::text(messages::COMMIT)
         };
+        let secondary_tooltip = (!self.amend_mode)
+            .then(|| gpui::SharedString::from(commit_branch_tooltip(head_branch)));
         // 主动作文案同样预计算：修补模式下变为「修补提交并推送」。
         let primary_label: &'static str = if self.amend_mode {
             khaslana::ui_i18n::text(messages::AMEND_AND_PUSH)
         } else {
             khaslana::ui_i18n::text(messages::COMMIT_AND_PUSH)
         };
+        let branch_tag = commit_branch_tag(head_branch).map(|full| {
+            let tip = khaslana::ui_i18n::format(
+                messages::CURRENT_BRANCH_TOOLTIP,
+                &[("branch", &full)],
+            );
+            // 不设 flex_none / 固定字符上限：宽窗下自动按内容展开利用空白，
+            // 窄窗下由父级 flex_1 + min_w(0) + truncate() 优雅省略，不挤压标题与右侧「AI 生成」。
+            div()
+                .id("commit-box-branch-tag")
+                .min_w(px(0.0))
+                .max_w_full()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(ui_theme::RADIUS_XS))
+                .border_1()
+                .border_color(rgb(ui_theme::BORDER_MUTED))
+                .bg(rgb(ui_theme::STATE_HOVER))
+                .text_size(px(11.0))
+                .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                .truncate()
+                .tooltip(move |_window, cx| tooltip_text(tip.clone(), cx))
+                .child(full)
+                .into_any_element()
+        });
 
         let commit_actions = div()
             .flex()
             .items_center()
             .justify_end()
             .gap(px(ui_theme::SPACE_2))
-            // 窄窗/长分支名时不裁切按钮：动作组整体换行，主操作始终可达。
+            // 窄窗时不裁切按钮：动作组整体换行，主操作始终可达。
             .flex_wrap()
             .when(merge_in_progress, |this| {
                 this.child(self.primary_button(
@@ -757,9 +792,10 @@ impl RepositoryView {
                 ))
             })
             .when(!merge_in_progress, |this| {
-                this.child(self.secondary_button_with_icon(
+                this.child(self.secondary_button_with_icon_and_tooltip(
                     secondary_label.into(),
                     ToolbarIcon::Check,
+                    secondary_tooltip,
                     can_primary_commit,
                     |this, _, _| {
                         if this.amend_mode {
@@ -785,6 +821,13 @@ impl RepositoryView {
                 ))
             });
 
+        let mut commit_header = panel_section_header(khaslana::ui_i18n::text(messages::COMMIT_MESSAGE))
+            .surface(PanelHeaderSurface::Parent)
+            .action(self.render_ai_commit_button(cx).into_any_element());
+        if let Some(tag) = branch_tag {
+            commit_header = commit_header.title_meta(tag);
+        }
+
         div()
             .flex()
             .flex_col()
@@ -800,12 +843,7 @@ impl RepositoryView {
             .bg(rgb(ui_theme::WB_COMMIT_BAR))
             .shadow(crate::ui::components::control_shadow())
             // 标题行的底色随卡片本身：这里已经是一条抬起的实体，不再叠分组带。
-            .child(
-                panel_section_header(khaslana::ui_i18n::text(messages::COMMIT_MESSAGE))
-                    .surface(PanelHeaderSurface::Parent)
-                    .action(self.render_ai_commit_button(cx).into_any_element())
-                    .build(),
-            )
+            .child(commit_header.build())
             .child(self.input(FieldId::CommitMessage, false, window, cx))
             .child(
                 div()

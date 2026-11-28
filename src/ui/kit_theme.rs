@@ -72,11 +72,11 @@ pub(crate) fn apply(cx: &mut App, variant: ThemeVariant, accent: &AccentPalette)
     colors.accent = color(ui_theme::STATE_SELECTION);
     colors.accent_foreground = color(ui_theme::CONTENT_PRIMARY);
 
-    // 主按钮：强调色实面
-    colors.button_primary = accent_color(accent.primary);
-    colors.button_primary_hover = accent_color(accent.primary);
-    colors.button_primary_active = accent_color(accent.primary);
-    colors.button_primary_foreground = accent_color(accent.foreground);
+    // 主按钮：使用为大面积填充调校过的按钮色板（深色下收敛荧光感）
+    colors.button_primary = accent_color(accent.button_bg);
+    colors.button_primary_hover = accent_color(accent.button_bg);
+    colors.button_primary_active = accent_color(accent.button_bg);
+    colors.button_primary_foreground = accent_color(accent.button_fg);
 
     // 普通按钮：抬升面 + 悬停/按下态
     colors.button = color(ui_theme::SURFACE_RAISED);

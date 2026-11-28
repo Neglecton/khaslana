@@ -1017,7 +1017,7 @@ impl RepositoryView {
                 slot,
                 anchor,
                 anchor_len,
-                spans,
+                payload,
             } => {
                 self.with_tab_context(tab_id, |this| {
                     // Arc 身份守卫：内容已被替换（或 Arc 地址被复用但行数不同）
@@ -1061,14 +1061,29 @@ impl RepositoryView {
                     if current != Some((anchor, anchor_len)) {
                         return;
                     }
-                    match slot {
-                        SyntaxSlot::WorktreeDiff => this.diff_syntax = spans,
-                        SyntaxSlot::HistoryDiff => this.history_diff_syntax = spans,
-                        SyntaxSlot::RecoveryDiff => this.recovery.preview.diff_syntax = spans,
-                        SyntaxSlot::StashDiff => this.stash_preview.diff_syntax = spans,
-                        SyntaxSlot::BrowseDiff => this.browse.diff_syntax = spans,
-                        SyntaxSlot::Blame => this.blame.syntax = spans,
-                        SyntaxSlot::BrowseContent => this.browse.content_syntax = spans,
+                    match (slot, payload) {
+                        (SyntaxSlot::WorktreeDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::HistoryDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.history_diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::RecoveryDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.recovery.preview.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::StashDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.stash_preview.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::BrowseDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.browse.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::Blame, SyntaxHighlightPayload::Syntax(spans)) => {
+                            this.blame.syntax = spans;
+                        }
+                        (SyntaxSlot::BrowseContent, SyntaxHighlightPayload::Syntax(spans)) => {
+                            this.browse.content_syntax = spans;
+                        }
+                        _ => {}
                     }
                 });
             }
