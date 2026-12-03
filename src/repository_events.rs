@@ -78,6 +78,9 @@ impl RepositoryView {
                 {
                     cx.notify();
                 }
+                // 任务栏进度兜底节拍：覆盖不经事件批的直接状态变化（最小化时
+                // 渲染暂停，render 路径的 drain 不跑）。控制器去重，开销仅字段读。
+                self.sync_taskbar_progress();
                 // UiTick 不走事件末尾的统一 notify。
                 return;
             }
@@ -93,6 +96,15 @@ impl RepositoryView {
                 self.apply_status_event(tab_id, |this| {
                     this.status = message;
                 });
+            }
+            UiEvent::CloneProgress { task_id, message, done, total } => {
+                self.handle_clone_progress(task_id, message, done, total);
+            }
+            UiEvent::CloneFinished { task_id, snapshot } => {
+                self.handle_clone_finished(task_id, snapshot, cx);
+            }
+            UiEvent::CloneFailed { task_id, error, cancelled } => {
+                self.handle_clone_failed(task_id, error, cancelled, cx);
             }
             UiEvent::RepositoryFastLoaded {
                 tab_id,
@@ -1013,7 +1025,7 @@ impl RepositoryView {
                 slot,
                 anchor,
                 anchor_len,
-                spans,
+                payload,
             } => {
                 self.with_tab_context(tab_id, |this| {
                     // Arc 身份守卫：内容已被替换（或 Arc 地址被复用但行数不同）
@@ -1057,14 +1069,29 @@ impl RepositoryView {
                     if current != Some((anchor, anchor_len)) {
                         return;
                     }
-                    match slot {
-                        SyntaxSlot::WorktreeDiff => this.diff_syntax = spans,
-                        SyntaxSlot::HistoryDiff => this.history_diff_syntax = spans,
-                        SyntaxSlot::RecoveryDiff => this.recovery.preview.diff_syntax = spans,
-                        SyntaxSlot::StashDiff => this.stash_preview.diff_syntax = spans,
-                        SyntaxSlot::BrowseDiff => this.browse.diff_syntax = spans,
-                        SyntaxSlot::Blame => this.blame.syntax = spans,
-                        SyntaxSlot::BrowseContent => this.browse.content_syntax = spans,
+                    match (slot, payload) {
+                        (SyntaxSlot::WorktreeDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::HistoryDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.history_diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::RecoveryDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.recovery.preview.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::StashDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.stash_preview.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::BrowseDiff, SyntaxHighlightPayload::Diff(highlights)) => {
+                            this.browse.diff_syntax = highlights;
+                        }
+                        (SyntaxSlot::Blame, SyntaxHighlightPayload::Syntax(spans)) => {
+                            this.blame.syntax = spans;
+                        }
+                        (SyntaxSlot::BrowseContent, SyntaxHighlightPayload::Syntax(spans)) => {
+                            this.browse.content_syntax = spans;
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -1868,6 +1895,9 @@ impl RepositoryView {
                 let mb_total = total as f64 / 1_048_576.0;
                 self.update_download_progress =
                     Some(format!("{:.1} MB / {:.1} MB", mb_down, mb_total));
+                // 原始字节数供任务栏确定态进度；MB 文案仍供弹窗显示。
+                self.update_download_done = downloaded;
+                self.update_download_total = total;
             }
             UiEvent::UpdateReadyToInstall {
                 staging_dir,
@@ -1875,6 +1905,8 @@ impl RepositoryView {
             } => {
                 self.update_downloading = false;
                 self.update_download_progress = None;
+                self.update_download_done = 0;
+                self.update_download_total = 0;
                 self.status = encode(messages::UPDATE_READY, &[("version", &manifest.version.to_string())]);
                 self.last_error = None;
                 self.active_dialog = Some(DialogState::ConfirmInstallUpdate {
@@ -1887,6 +1919,8 @@ impl RepositoryView {
             UiEvent::UpdateInstallFailed { error } => {
                 self.update_downloading = false;
                 self.update_download_progress = None;
+                self.update_download_done = 0;
+                self.update_download_total = 0;
                 self.update_error = Some(error.clone());
                 self.status = encode(messages::UPDATE_FAILED, &[]).into();
                 self.notify_toast(AppToastKind::Error, khaslana::ui_i18n::encode_with_messages(messages::UPDATE_FAILED_ERROR, &[], &[("error", &error)]), cx);
@@ -1915,9 +1949,19 @@ impl RepositoryView {
                 // 这里保守释放互斥槽，否则永久挡掉后续一次性 AI 生成。
                 self.ai_thinking_task = None;
                 self.close_ai_thinking_overlay();
+                // 克隆任务槽同样保守释放，否则永久挡掉后续克隆；不在此清理
+                // 目标目录——panic 的可能不是克隆任务，误删会与仍在运行的
+                // 克隆竞争。残留目录由后续重试/手动处理。
+                self.clone_task = None;
+                if self.active_dialog == Some(DialogState::CloneRepo) {
+                    self.active_dialog = None;
+                    self.request_overlay_focus_restore();
+                }
                 self.global_busy_tab = None;
                 self.ai_extensions.connection_test.interrupt(encode(messages::TASK_INTERRUPTED, &[]).into());
                 self.update_downloading = false;
+                self.update_download_done = 0;
+                self.update_download_total = 0;
                 self.remote_workflow_loading = false;
                 self.remote_workflow_downloading = None;
                 // 索引任务有带身份的 panic 兜底，其他任务异常不能清除其运行态。

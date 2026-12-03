@@ -23,8 +23,25 @@ use crate::{
     },
 };
 
-// 检查器下部的文件导航保持窄而稳定，差异视图始终取得剩余空间。
-const HISTORY_INSPECTOR_COLLAPSED_DETAILS_HEIGHT: f32 = 32.0;
+// 折叠态高度与 panel_section_header 实际高度对齐，避免裁切操作按钮下边框。
+const HISTORY_INSPECTOR_COLLAPSED_DETAILS_HEIGHT: f32 = 40.0;
+
+/// 提取多行提交的正文（剥离与摘要相同的首行及紧随空行），避免与顶部标题重复。
+fn commit_message_body(summary: &str, message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    let summary_trimmed = summary.trim();
+    if trimmed.is_empty() || trimmed == summary_trimmed {
+        return None;
+    }
+    let mut lines = trimmed.lines();
+    let first = lines.next().map(str::trim).unwrap_or("");
+    let rest = if first == summary_trimmed {
+        lines.collect::<Vec<_>>().join("\n").trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    (!rest.is_empty()).then_some(rest)
+}
 
 /// 上下卡片高度按窗口可用空间收紧；检查器内文件分栏沿用可拖拽宽度。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,8 +261,67 @@ impl RepositoryView {
         } else {
             khaslana::ui_i18n::text(messages::COMMIT_DETAILS).to_string()
         };
-        let header = panel_section_header(header_title)
-            .top_rounded()
+
+        let message_body = commit.message.trim();
+        let body_text = commit_message_body(&commit.summary, message_body);
+        let oid_for_header_copy = commit.oid.clone();
+        let oid_for_pill_copy = commit.oid.clone();
+        let full_sha_tooltip = khaslana::ui_i18n::format(
+            messages::CLICK_TO_COPY_FULL_SHA,
+            &[("oid", &commit.oid)],
+        );
+        let message_for_copy = message_body.to_string();
+
+        let mut header_builder = panel_section_header(header_title).top_rounded();
+        if !collapsed {
+            header_builder = header_builder
+                .action(
+                    div()
+                        .id("history-details-copy-sha")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(ui_theme::BORDER_MUTED))
+                        .bg(rgb(ui_theme::WB_PANEL))
+                        .text_size(px(11.0))
+                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
+                        .child(khaslana::ui_i18n::text(messages::COPY_SHA))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.copy_commit_sha(oid_for_header_copy.clone(), cx);
+                        }))
+                        .into_any_element(),
+                )
+                .action(
+                    div()
+                        .id("history-details-copy-message")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(ui_theme::BORDER_MUTED))
+                        .bg(rgb(ui_theme::WB_PANEL))
+                        .text_size(px(11.0))
+                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
+                        .child(khaslana::ui_i18n::text(messages::COPY_MESSAGE))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                message_for_copy.clone(),
+                            ));
+                            this.status = khaslana::ui_i18n::encode(messages::COMMIT_MESSAGE_COPIED, &[]);
+                            this.last_error = None;
+                            this.notify_success(this.status.clone(), cx);
+                        }))
+                        .into_any_element(),
+                );
+        }
+        let header = header_builder
             .action(
                 history_scope_button(
                     toggle_label,
@@ -271,65 +347,34 @@ impl RepositoryView {
                 .into_any_element();
         }
 
-        // 完整提交信息（去首尾空白；与摘要相同则不重复展示）。
-        let message_body = commit.message.trim();
-        let body_text = (message_body != commit.summary).then(|| message_body.to_string());
-
-        let oid_for_copy = commit.oid.clone();
-        let message_for_copy = message_body.to_string();
+        // 第 2 行紧凑元数据：短 SHA 浅色等宽 pill（悬停看全码、点击即复制）+ 作者 + 时间 + 父提交。
         let mut meta_row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x_3()
-            .gap_y_1()
+            .gap_x(px(10.0))
+            .gap_y(px(2.0))
             .text_size(px(11.0))
             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
             .child(
                 div()
+                    .id("history-details-sha-pill")
+                    .flex_none()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(ui_theme::RADIUS_XS))
+                    .border_1()
+                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                    .bg(rgb(ui_theme::STATE_HOVER))
                     .font_family("Consolas")
-                    .cursor_text()
-                    .child(gpui_kit::base::SelectableText::new(
-                        format!("history-commit-oid-{}", commit.oid),
-                        commit.oid.clone(),
-                    )),
-            )
-            .child(
-                div()
-                    .id("history-details-copy-sha")
-                    .flex_none()
-                    .px_2()
-                    .py(px(1.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                     .cursor_pointer()
                     .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
-                    .child(khaslana::ui_i18n::text(messages::COPY_SHA))
+                    .tooltip(move |_window, cx| tooltip_text(full_sha_tooltip.clone(), cx))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.copy_commit_sha(oid_for_copy.clone(), cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("history-details-copy-message")
-                    .flex_none()
-                    .px_2()
-                    .py(px(1.0))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(ui_theme::BORDER_MUTED))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
-                    .child(khaslana::ui_i18n::text(messages::COPY_MESSAGE))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                            message_for_copy.clone(),
-                        ));
-                        this.status = khaslana::ui_i18n::encode(messages::COMMIT_MESSAGE_COPIED, &[]);
-                        this.last_error = None;
-                        this.notify_success(this.status.clone(), cx);
-                    })),
+                        this.copy_commit_sha(oid_for_pill_copy.clone(), cx);
+                    }))
+                    .child(commit.short_oid.clone()),
             )
             .child(div().child(khaslana::ui_i18n::format(messages::AUTHOR_COMMIT, &[("commit", &(author_label(&commit)).to_string())])))
             .child(div().child(khaslana::ui_i18n::format(messages::COMMITTED_TIME, &[("time", &(commit_time_label(commit.time)).to_string())])))
@@ -348,8 +393,8 @@ impl RepositoryView {
             .overflow_y_scroll()
             .track_scroll(&handle)
             .px_3()
-            .py_2()
-            .gap_2()
+            .py(px(6.0))
+            .gap(px(4.0))
             .child(
                 div()
                     .flex()
@@ -371,9 +416,11 @@ impl RepositoryView {
                         crate::commit_graph_view::GRAPH_REF_LABEL_CAP,
                     )),
             )
+            .child(meta_row)
             .children(body_text.map(|text| {
                 div()
                     .min_w(px(0.0))
+                    .pt(px(2.0))
                     .text_size(px(11.0))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
                     .cursor_text()
@@ -381,8 +428,7 @@ impl RepositoryView {
                         format!("history-commit-body-{}", commit.oid),
                         text,
                     ))
-            }))
-            .child(meta_row);
+            }));
 
         // 内容区套用统一的自绘滚动条容器（与其他滚动区域一致的视觉与拖拽交互）。
         let content = scrollable_frame_when(
@@ -692,15 +738,9 @@ pub(crate) fn history_file_filter_chip(
         .child(div().flex_none().child("×"))
 }
 
-/// 过滤 chip 的短标签：优先 basename，过长时截断加省略号。
+/// 过滤 chip 的短标签：保留完整 basename，由外层 `max_w + truncate()` 按可用宽度省略。
 fn file_filter_label(path: &str) -> String {
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    if basename.chars().count() > 20 {
-        let truncated: String = basename.chars().take(18).collect();
-        format!("{truncated}…")
-    } else {
-        basename.to_string()
-    }
+    path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
 /// 作者展示文本：`名 <邮箱>`，无邮箱时仅名称。主历史页详情区与图谱页详情卡共用。

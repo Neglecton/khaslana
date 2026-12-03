@@ -1113,6 +1113,30 @@ impl RepositoryView {
                     cx,
                 )),
             DiffScope::Unstaged => menu_el
+                .child(context_menu_item_with_context(
+                    self,
+                    "change-menu",
+                    "copy-absolute-path",
+                    khaslana::ui_i18n::text(messages::COPY_ABSOLUTE_PATH),
+                    true,
+                    {
+                        let path = menu.path.clone();
+                        move |this, cx| this.copy_file_absolute_path(path.clone(), cx)
+                    },
+                    cx,
+                ))
+                .child(context_menu_item_with_context(
+                    self,
+                    "change-menu",
+                    "open-parent-directory",
+                    khaslana::ui_i18n::text(messages::OPEN_CONTAINING_FOLDER),
+                    true,
+                    {
+                        let path = menu.path.clone();
+                        move |this, cx| this.open_file_parent_directory(path.clone(), cx)
+                    },
+                    cx,
+                ))
                 .child(context_menu_item(
                     self,
                     "change-menu",

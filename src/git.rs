@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Component, Path};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -276,6 +276,9 @@ pub struct GitService {
     remote_context: Arc<Mutex<Option<RemoteOperationContext>>>,
     next_remote_operation_id: Arc<AtomicU64>,
     proxy_settings: Arc<Mutex<NetworkProxySettings>>,
+    /// 协作式取消标记：传输进度回调检查它决定是否中止 libgit2 操作。
+    /// 默认恒 false；仅克隆等需要用户取消的操作经 `with_cancel_flag` 注入。
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -316,12 +319,22 @@ impl GitService {
             remote_context: Arc::new(Mutex::new(None)),
             next_remote_operation_id: Arc::new(AtomicU64::new(1)),
             proxy_settings: Arc::new(Mutex::new(NetworkProxySettings::default())),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn with_host_trust_provider(mut self, provider: Arc<dyn crate::ssh_host_trust::HostTrustProvider>) -> Self {
         self.host_trust_provider = provider;
         self
+    }
+
+    pub fn with_cancel_flag(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     pub fn with_proxy_settings(self, proxy_settings: NetworkProxySettings) -> Self {
@@ -359,9 +372,19 @@ impl GitService {
         self.apply_fetch_proxy(&mut fetch_options, Some(url))?;
 
         let mut checkout = CheckoutBuilder::new();
-        checkout.progress(|path, current, total| {
+        let checkout_progress = self.progress.clone();
+        // 检出按文件回调，大仓库可达数十万次；节流上报避免淹没 UI 事件队列。
+        let mut last_checkout_emit = Instant::now();
+        checkout.progress(move |path, current, total| {
             if let Some(path) = path {
                 tracing::debug!("checkout {current}/{total}: {}", path.display());
+            }
+            if current == total || last_checkout_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                last_checkout_emit = Instant::now();
+                checkout_progress.emit(OperationEvent::Progress(crate::ui_i18n::format(
+                    domain_ui_resources::CHECKING_OUT_OBJECTS,
+                    &[("done", &current.to_string()), ("total", &total.to_string())],
+                )));
             }
         });
 
@@ -370,6 +393,14 @@ impl GitService {
             .with_checkout(checkout)
             .clone(url, &into.0)?;
 
+        // 取消可能在检出阶段才到达（检出回调无法中止 libgit2）；
+        // 进入子模块递归前再检查一次，避免取消后继续拉取子模块。
+        if self.is_cancelled() {
+            return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                domain_ui_resources::CLONE_CANCELLED,
+                &[],
+            )));
+        }
         if options.recursive_submodules {
             self.update_submodules_recursive(&repo)?;
         }
@@ -1773,6 +1804,18 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.diff_for_path_with_options(repo, path, scope, full_context, false, encoding)
+    }
+
+    pub fn diff_for_path_with_options(
+        &self,
+        repo: &Repository,
+        path: &Path,
+        scope: DiffScope,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let mut options = DiffOptions::new();
         options
             .pathspec(path)
@@ -1787,6 +1830,7 @@ impl GitService {
             // 祖先目录条目所以不受影响，这也解释了为何只有深层未跟踪文件
             // 出问题。
             .recurse_untracked_dirs(true)
+            .ignore_whitespace(ignore_whitespace)
             .context_lines(diff_context_lines(full_context));
 
         let diff = match scope {
@@ -2327,7 +2371,7 @@ impl GitService {
         commit_oid: &str,
     ) -> Result<Vec<CommitFileChange>> {
         let commit = self.find_commit_by_oid(repo, commit_oid)?;
-        let diff = self.commit_diff(repo, &commit, None, false)?;
+        let diff = self.commit_diff(repo, &commit, None, false, false)?;
         let mut files = Vec::new();
         for delta in diff.deltas() {
             let Some(path) = delta
@@ -2357,8 +2401,20 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.commit_file_diff_with_options(repo, commit_oid, path, full_context, false, encoding)
+    }
+
+    pub fn commit_file_diff_with_options(
+        &self,
+        repo: &Repository,
+        commit_oid: &str,
+        path: &Path,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let commit = self.find_commit_by_oid(repo, commit_oid)?;
-        let diff = self.commit_diff(repo, &commit, Some(path), full_context)?;
+        let diff = self.commit_diff(repo, &commit, Some(path), full_context, ignore_whitespace)?;
         guard_full_file_size(repo, &diff, full_context)?;
         self.file_diff_from_diff(repo, diff, path_to_git(path), DiffScope::Staged, encoding)
     }
@@ -2379,6 +2435,7 @@ impl GitService {
         commit: &git2::Commit<'repo>,
         path: Option<&Path>,
         full_context: bool,
+        ignore_whitespace: bool,
     ) -> Result<git2::Diff<'repo>> {
         let tree = commit.tree()?;
         let parent_tree = if commit.parent_count() > 0 {
@@ -2387,7 +2444,9 @@ impl GitService {
             None
         };
         let mut options = DiffOptions::new();
-        options.context_lines(diff_context_lines(full_context));
+        options
+            .ignore_whitespace(ignore_whitespace)
+            .context_lines(diff_context_lines(full_context));
         if let Some(path) = path {
             options.pathspec(path);
         }
@@ -2812,6 +2871,7 @@ impl GitService {
         let progress = self.progress.clone();
         let config = repo.and_then(|repo| repo.config().ok());
         let remote_context = self.remote_context.clone();
+        let cancelled = self.cancelled.clone();
 
         let mut callbacks = RemoteCallbacks::new();
         crate::ssh_host_trust::install_certificate_check(&mut callbacks, remote_url, self.host_trust_provider.clone());
@@ -2824,9 +2884,18 @@ impl GitService {
                 stats.total_deltas(),
                 Instant::now(),
             ) {
-                progress.emit(OperationEvent::Progress(message));
+                if stats.total_deltas() > 0 && stats.received_objects() >= stats.total_objects() {
+                    progress.emit(OperationEvent::Progress(message));
+                } else {
+                    progress.emit(OperationEvent::TransferProgress {
+                        received_objects: stats.received_objects(),
+                        total_objects: stats.total_objects(),
+                    });
+                }
             }
-            true
+            // 返回 false 让 libgit2 中止传输；取消只在进度回调检查点生效，
+            // 卡在建立连接阶段时需等连接超时或开始传输后才能中止。
+            !cancelled.load(Ordering::Relaxed)
         });
 
         let provider_for_credentials = provider;

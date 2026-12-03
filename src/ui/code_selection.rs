@@ -513,12 +513,14 @@ pub(crate) fn path_matches_query(path: &str, query: &str) -> bool {
         .all(|token| lower_path.contains(&token.to_lowercase()))
 }
 
-/// 支持语法高亮、搜索命中底色与字符级选区的只读代码行元素。
+/// 支持语法高亮、词级差异底色、搜索命中底色与字符级选区的只读代码行元素。
 pub(crate) struct SelectableCodeText {
     viewer: CodeViewerId,
     row_index: usize,
     text: SharedString,
     styled_text: StyledText,
+    word_change_ranges: Vec<Range<usize>>,
+    word_change_color: Option<Hsla>,
     selection_range: Option<Range<usize>>,
     extends_to_eol: bool,
     selection_color: Hsla,
@@ -569,6 +571,8 @@ impl SelectableCodeText {
             row_index,
             text,
             styled_text,
+            word_change_ranges: Vec::new(),
+            word_change_color: None,
             selection_range,
             extends_to_eol,
             selection_color: ui_theme::rgba(ui_theme::INPUT_SELECTION).into(),
@@ -579,6 +583,19 @@ impl SelectableCodeText {
             paint_seq,
             geometries,
         }
+    }
+
+    /// 附加差异行的行内词级改动区间与底色（位于搜索命中与选区之下）。
+    pub(crate) fn with_word_changes(
+        mut self,
+        ranges: Option<&[Range<usize>]>,
+        color: Option<Hsla>,
+    ) -> Self {
+        if let (Some(ranges), Some(color)) = (ranges.filter(|r| !r.is_empty()), color) {
+            self.word_change_ranges = ranges.to_vec();
+            self.word_change_color = Some(color);
+        }
+        self
     }
 
     fn x_for_index(layout: &TextLayout, text: &str, bounds: Bounds<Pixels>, index: usize) -> Pixels {
@@ -667,7 +684,28 @@ impl Element for SelectableCodeText {
             );
         }
 
-        // 1. 先绘制搜索命中底色（位于文字下方，保留语法高亮前景色清晰可读）。
+        // 0. 先绘制词级差异底色（位于搜索命中与选区之下）。
+        if let Some(word_color) = self.word_change_color {
+            for range in &self.word_change_ranges {
+                let start_x = Self::x_for_index(&layout, &self.text, bounds, range.start);
+                let end_x = Self::x_for_index(&layout, &self.text, bounds, range.end);
+                if end_x > start_x {
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(start_x, bounds.top()),
+                            size(end_x - start_x, line_height),
+                        ),
+                        background: word_color.into(),
+                        corner_radii: Corners::all(px(2.0)),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::default(),
+                    });
+                }
+            }
+        }
+
+        // 1. 再绘制搜索命中底色（位于文字下方，保留语法高亮前景色清晰可读）。
         for (range, is_current) in &self.search_ranges {
             let start_x = Self::x_for_index(&layout, &self.text, bounds, range.start);
             let end_x = Self::x_for_index(&layout, &self.text, bounds, range.end);

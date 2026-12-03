@@ -22,6 +22,7 @@ pub const SELECT_A_COMMIT_TO_INSPECT_ITS_DETAILS_FILES_AND_DIFFERENCES: UiMessag
 pub const EXPAND: UiMessage = UiMessage::new("views.history_view.expand", "展开", "Expand");
 pub const COLLAPSE: UiMessage = UiMessage::new("views.history_view.collapse", "收起", "Collapse");
 pub const COPY_SHA: UiMessage = UiMessage::new("views.history_view.copy_sha", "复制 SHA", "Copy SHA");
+pub const CLICK_TO_COPY_FULL_SHA: UiMessage = UiMessage::new("views.history_view.click_to_copy_full_sha", "点击复制完整 SHA：{oid}", "Click to copy full SHA: {oid}");
 pub const COPY_MESSAGE: UiMessage = UiMessage::new("views.history_view.copy_message", "复制信息", "Copy message");
 pub const COMMIT_MESSAGE_COPIED: UiMessage = UiMessage::new("views.history_view.commit_message_copied", "已复制提交信息", "Commit message copied");
 pub const LOADING_COMMIT_FILES: UiMessage = UiMessage::new("views.history_view.loading_commit_files", "提交文件加载中...", "Loading commit files…");
@@ -64,6 +65,7 @@ const ALL_MESSAGES: &[UiMessage] = &[
     EXPAND,
     COLLAPSE,
     COPY_SHA,
+    CLICK_TO_COPY_FULL_SHA,
     COPY_MESSAGE,
     COMMIT_MESSAGE_COPIED,
     LOADING_COMMIT_FILES,

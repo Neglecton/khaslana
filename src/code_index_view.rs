@@ -1126,7 +1126,7 @@ fn code_index_status_pill(status: CodeIndexEntryStatus) -> gpui::AnyElement {
     let (bg, text) = match status {
         CodeIndexEntryStatus::Running | CodeIndexEntryStatus::Queued(_) | CodeIndexEntryStatus::Cancelling => (ui_theme::PRIMARY_SUBTLE, ui_theme::PRIMARY),
         CodeIndexEntryStatus::Indexed => {
-            (ui_theme::COLOR_SUCCESS, ui_theme::COLOR_SUCCESS_FOREGROUND)
+            (ui_theme::FEEDBACK_SUCCESS_BG, ui_theme::FEEDBACK_SUCCESS_TEXT)
         }
         CodeIndexEntryStatus::DisabledWithData | CodeIndexEntryStatus::NotIndexed => {
             (ui_theme::SURFACE_SUNKEN, ui_theme::CONTENT_SECONDARY)
@@ -1209,7 +1209,7 @@ impl RepositoryView {
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(ui_theme::COLOR_ERROR_FOREGROUND))
+                    .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
                     .child(khaslana::ui_i18n::text(messages::A_FULL_INDEX_MUST_BE_REBUILT_TO_RESTORE_SEARCH_THE)),
             )
             .child(

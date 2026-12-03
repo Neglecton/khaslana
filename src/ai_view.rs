@@ -1092,7 +1092,7 @@ impl RepositoryView {
             ))
     }
 
-    /// 收起态：底部单行条（进度或 80 字符正文预览 + 展开/重新生成）。
+    /// 收起态：底部单行条（进度或折叠为单行的正文预览 + 展开/重新生成），由外层 `truncate()` 按宽度省略。
     fn render_ai_review_collapsed_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let review = self.ai_review.clone();
         let has_content = review.is_some() || !self.ai_review_steps.is_empty();
@@ -1103,12 +1103,7 @@ impl RepositoryView {
                 .as_ref().map(|message| khaslana::ui_i18n::resolve(message))
                 .unwrap_or_else(|| khaslana::ui_i18n::text(messages::GENERATING_AI_REVIEW).to_string())
         } else if let Some(review) = &review {
-            review
-                .content
-                .replace('\n', " ")
-                .chars()
-                .take(80)
-                .collect::<String>()
+            review.content.replace('\n', " ")
         } else if !self.ai_review_steps.is_empty() {
             khaslana::ui_i18n::text(messages::REVIEW_INCOMPLETE_EXPAND_TO_INSPECT_THE_EXECUTION_TRACE).to_string()
         } else {

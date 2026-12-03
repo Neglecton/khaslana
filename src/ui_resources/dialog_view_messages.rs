@@ -32,6 +32,7 @@ pub const ENTER_A_REMOTE_REPOSITORY_URL_AND_PARENT_FOLDER_TO_SEE: UiMessage = Ui
 pub const SELECT_FOLDER: UiMessage = UiMessage::new("views.dialog_view.select_folder", "选择目录", "Select folder");
 pub const CANCEL: UiMessage = UiMessage::new("views.dialog_view.cancel", "取消", "Cancel");
 pub const CLONE: UiMessage = UiMessage::new("views.dialog_view.clone", "克隆", "Clone");
+pub const CLONE_RETRY: UiMessage = UiMessage::new("views.dialog_view.clone_retry", "重试", "Retry");
 pub const CLOSE_KHASLANA: UiMessage = UiMessage::new("views.dialog_view.close_khaslana", "关闭 Klado", "Close Klado");
 pub const EXIT_THE_APPLICATION_OR_KEEP_KHASLANA_RUNNING_IN_THE_SYSTEM: UiMessage = UiMessage::new("views.dialog_view.exit_the_application_or_keep_khaslana_running_in_the_system", "要直接退出应用，还是让 Klado 继续在系统托盘中运行？", "Exit the application, or keep Klado running in the system tray?");
 pub const WHEN_MINIMIZED_TO_THE_TRAY_CLICK_THE_TRAY_ICON_TO: UiMessage = UiMessage::new("views.dialog_view.when_minimized_to_the_tray_click_the_tray_icon_to", "缩小到托盘后，可点击托盘图标恢复主窗口，或从托盘菜单退出。", "When minimized to the tray, click the tray icon to restore the main window, or exit from the tray menu.");
@@ -200,6 +201,13 @@ pub const RESET_MIXED_DESCRIPTION: UiMessage = UiMessage::new("views.dialog_view
 
 pub const RESET_HARD_DESCRIPTION: UiMessage = UiMessage::new("views.dialog_view.reset_hard_description", "将当前分支重置到该提交。强制重置：重置暂存区和工作区，丢弃未提交修改", "Reset the current branch to this commit. Hard reset resets staging and the working tree, discarding uncommitted changes.");
 
+pub const DISCARD_HUNK_TITLE: UiMessage = UiMessage::new("views.dialog_view.discard_hunk_title", "丢弃改动块", "Discard hunk");
+pub const DISCARD_SELECTED_LINES_TITLE: UiMessage = UiMessage::new("views.dialog_view.discard_selected_lines_title", "丢弃选中改动", "Discard selected changes");
+pub const DISCARD_HUNK_SUMMARY: UiMessage = UiMessage::new("views.dialog_view.discard_hunk_summary", "将丢弃该改动块中的 {count} 行未暂存修改。", "This will discard {count} unstaged changed lines in this hunk.");
+pub const DISCARD_SELECTED_LINES_SUMMARY: UiMessage = UiMessage::new("views.dialog_view.discard_selected_lines_summary", "将丢弃所选的 {count} 行未暂存修改。", "This will discard {count} selected unstaged changed lines.");
+pub const DISCARD_DIFF_LINES_WARNING: UiMessage = UiMessage::new("views.dialog_view.discard_diff_lines_warning", "仅回滚工作区中选中的未暂存内容（已暂存修改不受影响），此操作不可撤销。", "Only the selected unstaged changes in the working tree will be reverted (staged changes are preserved). This cannot be undone.");
+pub const CONFIRM_DISCARD: UiMessage = UiMessage::new("views.dialog_view.confirm_discard", "确认丢弃", "Discard");
+
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
     CURRENT_BRANCH_BRANCH,
@@ -233,6 +241,7 @@ const ALL_MESSAGES: &[UiMessage] = &[
     SELECT_FOLDER,
     CANCEL,
     CLONE,
+    CLONE_RETRY,
     CLOSE_KHASLANA,
     EXIT_THE_APPLICATION_OR_KEEP_KHASLANA_RUNNING_IN_THE_SYSTEM,
     WHEN_MINIMIZED_TO_THE_TRAY_CLICK_THE_TRAY_ICON_TO,
@@ -391,6 +400,12 @@ const ALL_MESSAGES: &[UiMessage] = &[
     RESET_SOFT_DESCRIPTION,
     RESET_MIXED_DESCRIPTION,
     RESET_HARD_DESCRIPTION,
+    DISCARD_HUNK_TITLE,
+    DISCARD_SELECTED_LINES_TITLE,
+    DISCARD_HUNK_SUMMARY,
+    DISCARD_SELECTED_LINES_SUMMARY,
+    DISCARD_DIFF_LINES_WARNING,
+    CONFIRM_DISCARD,
 ];
 
 #[cfg(test)]

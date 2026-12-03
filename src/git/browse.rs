@@ -351,12 +351,35 @@ impl GitService {
         full_context: bool,
         encoding: DiffEncodingChoice,
     ) -> Result<FileDiff> {
+        self.browse_file_diff_for_compare_with_options(
+            repo,
+            commit_oid,
+            path,
+            old_path,
+            full_context,
+            false,
+            encoding,
+        )
+    }
+
+    pub fn browse_file_diff_for_compare_with_options(
+        &self,
+        repo: &Repository,
+        commit_oid: &str,
+        path: &Path,
+        old_path: Option<&Path>,
+        full_context: bool,
+        ignore_whitespace: bool,
+        encoding: DiffEncodingChoice,
+    ) -> Result<FileDiff> {
         let target_commit = self.find_commit_by_oid(repo, commit_oid)?;
         let target_tree = target_commit.tree()?;
         let base_tree = compare_base_tree(repo, &target_commit);
 
         let mut options = DiffOptions::new();
-        options.context_lines(super::diff_context_lines(full_context));
+        options
+            .ignore_whitespace(ignore_whitespace)
+            .context_lines(super::diff_context_lines(full_context));
         // 重命名文件同时限定旧路径和新路径；普通文件只限定当前路径。
         if let Some(old_path) = old_path.filter(|old| *old != path) {
             options.pathspec(old_path).pathspec(path);

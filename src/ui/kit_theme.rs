@@ -69,14 +69,14 @@ pub(crate) fn apply(cx: &mut App, variant: ThemeVariant, accent: &AccentPalette)
     colors.primary_hover = accent_color(accent.primary);
     colors.primary_active = accent_color(accent.primary);
     colors.primary_foreground = accent_color(accent.foreground);
-    colors.accent = color(ui_theme::STATE_SELECTION);
+    colors.accent = accent_color(accent.subtle);
     colors.accent_foreground = color(ui_theme::CONTENT_PRIMARY);
 
-    // 主按钮：强调色实面
-    colors.button_primary = accent_color(accent.primary);
-    colors.button_primary_hover = accent_color(accent.primary);
-    colors.button_primary_active = accent_color(accent.primary);
-    colors.button_primary_foreground = accent_color(accent.foreground);
+    // 主按钮：使用为大面积填充调校过的按钮色板（深色下收敛荧光感）
+    colors.button_primary = accent_color(accent.button_bg);
+    colors.button_primary_hover = accent_color(accent.button_bg);
+    colors.button_primary_active = accent_color(accent.button_bg);
+    colors.button_primary_foreground = accent_color(accent.button_fg);
 
     // 普通按钮：抬升面 + 悬停/按下态
     colors.button = color(ui_theme::SURFACE_RAISED);
@@ -95,14 +95,14 @@ pub(crate) fn apply(cx: &mut App, variant: ThemeVariant, accent: &AccentPalette)
     // 列表与菜单行
     colors.list = color(ui_theme::WB_PANEL);
     colors.list_hover = color(ui_theme::WB_ROW_HOVER);
-    colors.list_active = color(ui_theme::STATE_SELECTION);
+    colors.list_active = accent_color(accent.list_selected);
     colors.list_active_border = accent_color(accent.focused_border);
     colors.list_head = color(ui_theme::SURFACE_SUNKEN);
 
     // 侧栏（Context Navigator）
     colors.sidebar = color(ui_theme::WB_NAV);
     colors.sidebar_foreground = color(ui_theme::CONTENT_SECONDARY);
-    colors.sidebar_accent = color(ui_theme::STATE_SELECTION);
+    colors.sidebar_accent = accent_color(accent.subtle);
     colors.sidebar_accent_foreground = accent_color(accent.primary);
     colors.sidebar_border = color(ui_theme::BORDER_MUTED);
 

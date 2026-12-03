@@ -2455,7 +2455,7 @@ impl RepositoryView {
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(ui_theme::COLOR_ERROR_FOREGROUND))
+                    .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
                     .child(khaslana::ui_i18n::text(messages::DELETION_CANNOT_BE_UNDONE_AND_DOES_NOT_AFFECT_REPOSITORIES_OR)),
             )
             .child(
@@ -3526,9 +3526,9 @@ impl RepositoryView {
         let summary = workflow_binding_summary(&binding);
         let has_unknown = !binding.unknown.is_empty();
         let (strip_bg, strip_fg) = if has_unknown {
-            (ui_theme::COLOR_WARNING, ui_theme::COLOR_WARNING_FOREGROUND)
+            (ui_theme::FEEDBACK_WARNING_BG, ui_theme::FEEDBACK_WARNING_TEXT)
         } else if binding.used.is_empty() && binding.produces.is_some() {
-            (ui_theme::COLOR_SUCCESS, ui_theme::COLOR_SUCCESS_FOREGROUND)
+            (ui_theme::FEEDBACK_SUCCESS_BG, ui_theme::FEEDBACK_SUCCESS_TEXT)
         } else if !binding.used.is_empty() {
             (ui_theme::PRIMARY_SUBTLE, ui_theme::PRIMARY)
         } else {

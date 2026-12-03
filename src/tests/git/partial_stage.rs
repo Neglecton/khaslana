@@ -716,3 +716,105 @@ fn parse_and_format_hunk_header_round_trip() {
     let header = String::from_utf8_lossy(&format_hunk_header(0, 0, 1, 3)).into_owned();
     assert_eq!(header, "@@ -0,0 +1,3 @@\n");
 }
+
+#[test]
+fn discard_unstaged_lines_reverts_selected_lines_and_preserves_staged() {
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "a.txt", "1\n2\n3\n4\n5\n6\n");
+    git_support::commit_all(&repo, "base");
+
+    // 先暂存第 2 行的修改，再在工作区额外改第 5 行和第 6 行。
+    git_support::write_file(dir.path(), "a.txt", "1\n2-staged\n3\n4\n5\n6\n");
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("a.txt")).unwrap();
+    index.write().unwrap();
+    git_support::write_file(dir.path(), "a.txt", "1\n2-staged\n3\n4\n5-work\n6-work\n");
+
+    // 仅丢弃第 5 行的未暂存修改（-5 / +5-work），保留第 6 行未暂存与第 2 行已暂存。
+    service
+        .discard_unstaged_lines(
+            &mut repo,
+            Path::new("a.txt"),
+            &selection_of(&[(SelectionSide::Removed, 5), (SelectionSide::Added, 5)]),
+        )
+        .unwrap();
+
+    git_support::assert_file_text(dir.path(), "a.txt", "1\n2-staged\n3\n4\n5\n6-work\n");
+    assert_eq!(
+        String::from_utf8_lossy(&staged_blob_bytes(&repo, "a.txt")),
+        "1\n2-staged\n3\n4\n5\n6\n",
+        "丢弃未暂存行不得破坏暂存区内容"
+    );
+}
+
+#[test]
+fn discard_unstaged_lines_rejects_untracked_and_empty_selection() {
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "base.txt", "base\n");
+    git_support::commit_all(&repo, "base");
+    git_support::write_file(dir.path(), "new.txt", "hello\n");
+
+    let empty_err = service
+        .discard_unstaged_lines(&mut repo, Path::new("base.txt"), &LineSelection::new())
+        .unwrap_err()
+        .to_string();
+    assert!(empty_err.contains("没有选中"), "实际错误：{empty_err}");
+
+    let untracked_err = service
+        .discard_unstaged_lines(
+            &mut repo,
+            Path::new("new.txt"),
+            &selection_of(&[(SelectionSide::Added, 1)]),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        untracked_err.contains("没有可部分") || untracked_err.contains("未跟踪"),
+        "实际错误：{untracked_err}"
+    );
+}
+
+#[test]
+fn diff_for_path_with_options_ignores_whitespace_changes() {
+    let (dir, repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "ws.rs", "fn main() {\n    let x = 1;\n}\n");
+    git_support::commit_all(&repo, "base");
+    // 仅改变缩进与空格
+    git_support::write_file(dir.path(), "ws.rs", "fn main() {\n        let x =   1;\n}\n");
+
+    let exact = service
+        .diff_for_path_with_options(
+            &repo,
+            Path::new("ws.rs"),
+            crate::DiffScope::Unstaged,
+            false,
+            false,
+            crate::DiffEncodingChoice::Auto,
+        )
+        .unwrap();
+    assert!(
+        exact
+            .lines
+            .iter()
+            .any(|line| matches!(line.kind, crate::DiffLineKind::Added | crate::DiffLineKind::Removed)),
+        "精确模式下应检出空白变更"
+    );
+
+    let ignored = service
+        .diff_for_path_with_options(
+            &repo,
+            Path::new("ws.rs"),
+            crate::DiffScope::Unstaged,
+            false,
+            true,
+            crate::DiffEncodingChoice::Auto,
+        )
+        .unwrap();
+    assert!(
+        !ignored
+            .lines
+            .iter()
+            .any(|line| matches!(line.kind, crate::DiffLineKind::Added | crate::DiffLineKind::Removed)),
+        "开启忽略空白后纯空白变更不应产生增删行"
+    );
+}

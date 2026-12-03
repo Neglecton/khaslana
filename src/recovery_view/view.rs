@@ -1521,6 +1521,21 @@ impl RepositoryView {
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_full_file_view(cx))),
             )
+            .child(
+                workbench_command_button(
+                    "recovery-ignore-whitespace-kit",
+                    khaslana::ui_i18n::text(messages::IGNORE_WHITESPACE),
+                    self.ignore_whitespace,
+                    enabled,
+                    cx,
+                )
+                .h(px(24.0))
+                .min_h(px(24.0))
+                .py_0()
+                .px_2()
+                .tooltip(khaslana::ui_i18n::text(messages::IGNORE_WHITESPACE_TOOLTIP))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_ignore_whitespace(cx))),
+            )
             .child(encoding)
             .into_any_element()
     }

@@ -32,8 +32,8 @@ pub(crate) struct StashPreviewState {
     pub(crate) files: Vec<StashFileChange>,
     pub(crate) selected_file: Option<String>,
     pub(crate) diff: Option<Arc<FileDiff>>,
-    /// 差异的语法高亮（仅全文模式计算；索引与 diff.lines 对齐）。
-    pub(crate) diff_syntax: Option<Arc<khaslana::syntax::SyntaxSpans>>,
+    /// 差异的高亮结果（紧凑与全文均计算，含语法高亮与词级差异；索引与 diff.lines 对齐）。
+    pub(crate) diff_syntax: Option<Arc<khaslana::syntax::DiffHighlights>>,
     pub(crate) loading_files: bool,
     pub(crate) loading_diff: bool,
     pub(crate) diff_headers_expanded: bool,
@@ -61,7 +61,7 @@ struct StashFileRowVisualRule {
 const fn stash_file_row_visual_rule(selected: bool) -> StashFileRowVisualRule {
     StashFileRowVisualRule {
         background: if selected {
-            ui_theme::STATE_SELECTION
+            ui_theme::LIST_ROW_SELECTED_BG
         } else {
             ui_theme::SURFACE_BASE
         },
@@ -262,6 +262,7 @@ impl RepositoryView {
         };
         let encoding = self.diff_encoding_choice_for_path(&repo_path);
         let full_context = self.full_file_view;
+        let ignore_whitespace = self.ignore_whitespace;
         let cache_key = self.diff_cache_key(
             crate::DiffCacheKind::Stash {
                 stash_oid: stash_oid.clone(),
@@ -287,11 +288,12 @@ impl RepositoryView {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
                 let repo = Repository::open(repo_path)?;
-                let diff = service.stash_file_diff(
+                let diff = service.stash_file_diff_with_options(
                     &repo,
                     &stash_oid,
                     Path::new(&path),
                     full_context,
+                    ignore_whitespace,
                     encoding,
                 )?;
                 perf_log(
@@ -476,7 +478,13 @@ impl RepositoryView {
             .px(px(ui_theme::SPACE_2))
             .overflow_hidden()
             .bg(rgb(visual.background))
-            .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
+            .hover(move |this| {
+                if selected {
+                    this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG))
+                } else {
+                    this.bg(rgb(ui_theme::WB_ROW_HOVER))
+                }
+            })
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.select_stash_file(path.clone(), false);
                 cx.notify();
