@@ -6,7 +6,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bstr::ByteSlice;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
@@ -187,6 +187,85 @@ pub struct NoopProgress;
 
 impl ProgressEmitter for NoopProgress {
     fn emit(&self, _event: OperationEvent) {}
+}
+
+/// 传输进度上报最小间隔：libgit2 每接收一个对象或解析一个增量都会回调，
+/// 大仓库（数十万对象）无节流会洪泛 UI 事件通道；阶段切换与阶段完成立即放行。
+const TRANSFER_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferProgressPhase {
+    ReceivingObjects,
+    ResolvingDeltas,
+}
+
+struct TransferProgressTracker {
+    min_interval: Duration,
+    last_emitted_at: Option<Instant>,
+    last_state: Option<(TransferProgressPhase, usize, usize)>,
+}
+
+impl TransferProgressTracker {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_emitted_at: None,
+            last_state: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        received_objects: usize,
+        total_objects: usize,
+        indexed_deltas: usize,
+        total_deltas: usize,
+        now: Instant,
+    ) -> Option<String> {
+        let (phase, done, total) = if total_deltas > 0 && received_objects >= total_objects {
+            (
+                TransferProgressPhase::ResolvingDeltas,
+                indexed_deltas,
+                total_deltas,
+            )
+        } else if total_objects > 0 {
+            (
+                TransferProgressPhase::ReceivingObjects,
+                received_objects,
+                total_objects,
+            )
+        } else {
+            return None;
+        };
+
+        let next_state = (phase, done, total);
+        if self.last_state == Some(next_state) {
+            return None;
+        }
+
+        let phase_changed =
+            self.last_state.map(|(last_phase, _, _)| last_phase) != Some(phase);
+        let phase_completed = done >= total;
+        let interval_elapsed = self
+            .last_emitted_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.min_interval);
+        if !phase_changed && !phase_completed && !interval_elapsed {
+            return None;
+        }
+
+        self.last_emitted_at = Some(now);
+        self.last_state = Some(next_state);
+        let resource = match phase {
+            TransferProgressPhase::ReceivingObjects => domain_ui_resources::RECEIVED_OBJECTS,
+            TransferProgressPhase::ResolvingDeltas => domain_ui_resources::RESOLVING_DELTAS,
+        };
+        let done_text = done.to_string();
+        let total_text = total.to_string();
+        Some(crate::ui_i18n::encode(
+            resource,
+            &[("value0", &done_text), ("value1", &total_text)],
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -770,38 +849,92 @@ impl GitService {
     }
 
     fn fetch_remote_refs(&self, repo: &mut Repository, remote: &RemoteName) -> Result<()> {
+        self.fetch_remote_refs_with_refspecs(repo, remote, &[])
+    }
+
+    /// 仅拉取目标远端分支对应的单条 refspec，避免大仓多分支场景下拉取远端
+    /// 全部分支触发 libgit2 的协商上限（256 个 have / 首个 ACK 即中止）。
+    fn fetch_remote_branch(
+        &self,
+        repo: &mut Repository,
+        remote: &RemoteName,
+        remote_branch: &str,
+    ) -> Result<()> {
+        let refspec = format!(
+            "+refs/heads/{remote_branch}:refs/remotes/{}/{remote_branch}",
+            remote.0
+        );
+        self.fetch_remote_refs_with_refspecs(repo, remote, &[refspec.as_str()])
+    }
+
+    fn fetch_remote_refs_with_refspecs(
+        &self,
+        repo: &mut Repository,
+        remote: &RemoteName,
+        refspecs: &[&str],
+    ) -> Result<()> {
         let _remote_context = self.set_remote_context(repo, remote);
         let mut remote_handle = repo.find_remote(&remote.0)?;
         let mut options = FetchOptions::new();
         let remote_url = remote_fetch_url(&remote_handle);
         options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
         self.apply_fetch_proxy(&mut options, remote_url.as_deref())?;
-        // 刷新远端时同步清理已删除的远端跟踪分支，避免继续显示过期的拉取/推送状态。
+        // 同步清理当前 refspec 范围内已删除的远端跟踪分支，避免继续显示过期的拉取/推送状态；
+        // 传入单分支 refspec 时，libgit2 只会检查该分支的本地跟踪引用，不会误删其他分支。
         options.prune(FetchPrune::On);
-        let result =
-            remote_handle.fetch(&[] as &[&str], Some(&mut options), Some("khaslana fetch"));
+        let result = remote_handle.fetch(refspecs, Some(&mut options), Some("khaslana fetch"));
         drop(remote_handle);
         drop(options);
         result?;
         Ok(())
     }
 
-    pub fn pull(&self, repo: &mut Repository, remote: &RemoteName) -> Result<RepositorySnapshot> {
-        self.progress
-            .emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING, &[("value0", &format!("{}", remote.0))])));
-        self.fetch_remote_refs(repo, remote)?;
+    /// 解析 `pull(repo, remote)` 实际要从该 `remote` 拉取的远端分支名：
+    /// 若当前本地分支配置了指向同一 `remote` 的 upstream，则沿用该 upstream 的远端分支名，
+    /// 否则回退为与本地分支同名。
+    fn pull_target_remote_branch(
+        &self,
+        repo: &Repository,
+        remote: &RemoteName,
+        local_branch: &str,
+    ) -> String {
+        let local_ref_name = format!("refs/heads/{local_branch}");
+        let upstream_remote = repo
+            .branch_upstream_remote(&local_ref_name)
+            .ok()
+            .and_then(|buf| buf.as_str().ok().map(str::to_string));
+        if upstream_remote.as_deref() == Some(remote.0.as_str()) {
+            let remote_prefix = format!("refs/remotes/{}/", remote.0);
+            if let Ok(upstream_name) = repo.branch_upstream_name(&local_ref_name)
+                && let Some(branch) = upstream_name
+                    .as_str()
+                    .ok()
+                    .and_then(|name| name.strip_prefix(&remote_prefix))
+                && !branch.is_empty()
+            {
+                return branch.to_string();
+            }
+        }
+        local_branch.to_string()
+    }
 
+    pub fn pull(&self, repo: &mut Repository, remote: &RemoteName) -> Result<RepositorySnapshot> {
         let head = repo.head()?;
         let branch = head.shorthand().map_err(GitError::from)?.to_string();
         drop(head);
+        let target_remote_branch = self.pull_target_remote_branch(repo, remote, &branch);
+
+        self.progress
+            .emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING, &[("value0", &format!("{}", remote.0))])));
+        self.fetch_remote_branch(repo, remote, &target_remote_branch)?;
 
         let remote_ref = self.remote_ref_for_branch(repo, remote, &branch)?;
         let annotated = repo.reference_to_annotated_commit(&remote_ref)?;
-        self.merge_annotated(repo, &annotated, &format!("{}/{}", remote.0, branch))?;
+        self.merge_annotated(repo, &annotated, &format!("{}/{}", remote.0, target_remote_branch))?;
         drop(annotated);
         drop(remote_ref);
         // 非快进干净合并自动提交，不保留待确认会话。
-        self.complete_clean_merge(repo, &format!("{}/{}", remote.0, branch))?;
+        self.complete_clean_merge(repo, &format!("{}/{}", remote.0, target_remote_branch))?;
 
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::PULLED, &[("value0", &format!("{}", remote.0))])));
@@ -816,7 +949,7 @@ impl GitService {
     ) -> Result<RepositorySnapshot> {
         validate_branch_name(&remote_branch.0)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING_2, &[("value0", &format!("{}", remote.0)), ("value1", &format!("{}", remote_branch.0))])));
-        self.fetch_remote_refs(repo, remote)?;
+        self.fetch_remote_branch(repo, remote, &remote_branch.0)?;
 
         let remote_ref = self.remote_ref_for_remote_branch(repo, remote, &remote_branch.0)?;
         let annotated = repo.reference_to_annotated_commit(&remote_ref)?;
@@ -859,7 +992,7 @@ impl GitService {
             .to_string();
 
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING_LOCAL_BRANCH, &[("value0", &format!("{}", local_branch_name.0)), ("remote", &format!("{}", remote)), ("remote_branch", &format!("{}", remote_branch))])));
-        self.fetch_remote_refs(repo, &RemoteName::new(remote.clone()))?;
+        self.fetch_remote_branch(repo, &RemoteName::new(remote.clone()), &remote_branch)?;
 
         let local_branch = repo.find_branch(&local_branch_name.0, BranchType::Local)?;
         let is_head = local_branch.is_head();
@@ -2682,8 +2815,17 @@ impl GitService {
 
         let mut callbacks = RemoteCallbacks::new();
         crate::ssh_host_trust::install_certificate_check(&mut callbacks, remote_url, self.host_trust_provider.clone());
+        let mut transfer_tracker = TransferProgressTracker::new(TRANSFER_PROGRESS_MIN_INTERVAL);
         callbacks.transfer_progress(move |stats| {
-            progress.emit(OperationEvent::Progress(crate::ui_i18n::format(domain_ui_resources::RECEIVED_OBJECTS, &[("value0", &format!("{}", stats.received_objects())), ("value1", &format!("{}", stats.total_objects()))])));
+            if let Some(message) = transfer_tracker.update(
+                stats.received_objects(),
+                stats.total_objects(),
+                stats.indexed_deltas(),
+                stats.total_deltas(),
+                Instant::now(),
+            ) {
+                progress.emit(OperationEvent::Progress(message));
+            }
             true
         });
 
