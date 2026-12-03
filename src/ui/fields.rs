@@ -610,9 +610,16 @@ where
             if !kit_press_enter_submits(multiline) {
                 return;
             }
-            // 生成密钥不可由 IME 候选确认误触发；只保护本次新增字段。
-            if matches!(id, FieldId::SshKeyName | FieldId::SshKeyComment | FieldId::SshKeyPassphrase | FieldId::SshKeyPassphraseConfirm)
-                && this.kit_field_has_ime_composition(id, window, cx) {
+            // 生成密钥与页内搜索不可由 IME 候选确认误触发提交/跳转。
+            if matches!(
+                id,
+                FieldId::SshKeyName
+                    | FieldId::SshKeyComment
+                    | FieldId::SshKeyPassphrase
+                    | FieldId::SshKeyPassphraseConfirm
+                    | FieldId::BrowseCodeSearch
+            ) && this.kit_field_has_ime_composition(id, window, cx)
+            {
                 return;
             }
             // 严格寻址与 Change 同理：孤儿宿主的 Enter 不再触发任何提交。

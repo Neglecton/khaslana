@@ -11,6 +11,9 @@ pub const THIS_BRANCH_HAS_NO_DIFFERENCES_FROM_THE_CURRENT_BRANCH: UiMessage = Ui
 pub const COMPARE_BRANCHES: UiMessage = UiMessage::new("views.browse_compare_view.compare_branches", "分支比较", "Compare branches");
 pub const CHANGES_IN_THE_TARGET_BRANCH_AHEAD_OF_THE_CURRENT_BRANCH: UiMessage = UiMessage::new("views.browse_compare_view.changes_in_the_target_branch_ahead_of_the_current_branch", "目标分支领先当前分支的变更", "Changes in the target branch ahead of the current branch");
 pub const CLOSE: UiMessage = UiMessage::new("views.browse_compare_view.close", "关闭", "Close");
+pub const CLEAR_FILE_SEARCH: UiMessage = UiMessage::new("views.browse_compare_view.clear_file_search", "清除文件搜索", "Clear file search");
+pub const NO_MATCHING_FILES: UiMessage = UiMessage::new("views.browse_compare_view.no_matching_files", "没有匹配的差异文件", "No matching changed files");
+pub const MATCHED_CHANGED_FILES_COUNT: UiMessage = UiMessage::new("views.browse_compare_view.matched_changed_files_count", "差异文件 · {matched}/{total}", "Changed files · {matched}/{total}");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -24,6 +27,9 @@ const ALL_MESSAGES: &[UiMessage] = &[
     COMPARE_BRANCHES,
     CHANGES_IN_THE_TARGET_BRANCH_AHEAD_OF_THE_CURRENT_BRANCH,
     CLOSE,
+    CLEAR_FILE_SEARCH,
+    NO_MATCHING_FILES,
+    MATCHED_CHANGED_FILES_COUNT,
 ];
 
 #[cfg(test)]

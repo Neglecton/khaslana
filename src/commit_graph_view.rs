@@ -1169,7 +1169,15 @@ impl RepositoryView {
             .gap_y_1()
             .text_size(px(11.0))
             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-            .child(div().font_family("Consolas").child(commit.oid.clone()))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .cursor_text()
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("commit-graph-oid-{}", commit.oid),
+                        commit.oid.clone(),
+                    )),
+            )
             // 复制类小按钮保留自绘：回调需要 `cx.listener` 的 FnMut 语义
             // （项目级 button 的回调是 Fn，收不下可变的 cx）。
             .child(
@@ -1265,7 +1273,11 @@ impl RepositoryView {
                     .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(text)
+                    .cursor_text()
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("commit-graph-body-{}", commit.oid),
+                        text,
+                    ))
             }))
             .child(meta_row);
 

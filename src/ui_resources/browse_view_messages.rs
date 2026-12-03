@@ -25,6 +25,18 @@ pub const CANNOT_PREVIEW_BINARY_FILES: UiMessage = UiMessage::new("views.browse_
 pub const SWITCH_TO_THE_DIFF_VIEW_TO_SEE_FILE_CHANGE_INFORMATION: UiMessage = UiMessage::new("views.browse_view.switch_to_the_diff_view_to_see_file_change_information", "请切换到差异视图查看文件变更信息", "Switch to the diff view to see file change information");
 pub const LOADING_FILE_DIFFERENCES: UiMessage = UiMessage::new("views.browse_view.loading_file_differences", "文件差异加载中...", "Loading file differences…");
 pub const SELECT_A_FILE_TO_COMPARE_WITH_THE_CURRENT_BRANCH: UiMessage = UiMessage::new("views.browse_view.select_a_file_to_compare_with_the_current_branch", "请选择一个文件查看与当前分支的差异", "Select a file to compare with the current branch");
+pub const SEARCH: UiMessage = UiMessage::new("views.browse_view.search", "搜索", "Find");
+pub const SEARCH_IN_FILE_TOOLTIP: UiMessage = UiMessage::new("views.browse_view.search_in_file_tooltip", "在当前文件中搜索（Ctrl+F）", "Find in current file (Ctrl+F)");
+pub const PREVIOUS_MATCH: UiMessage = UiMessage::new("views.browse_view.previous_match", "上一个匹配（Shift+Enter）", "Previous match (Shift+Enter)");
+pub const NEXT_MATCH: UiMessage = UiMessage::new("views.browse_view.next_match", "下一个匹配（Enter）", "Next match (Enter)");
+pub const CASE_SENSITIVE: UiMessage = UiMessage::new("views.browse_view.case_sensitive", "区分大小写", "Match case");
+pub const CLOSE_SEARCH: UiMessage = UiMessage::new("views.browse_view.close_search", "关闭搜索（Esc）", "Close search (Esc)");
+pub const NO_MATCHES: UiMessage = UiMessage::new("views.browse_view.no_matches", "无匹配", "No matches");
+pub const MATCH_COUNTER: UiMessage = UiMessage::new("views.browse_view.match_counter", "{current}/{total}", "{current}/{total}");
+pub const CLEAR_FILE_SEARCH: UiMessage = UiMessage::new("views.browse_view.clear_file_search", "清除文件搜索", "Clear file search");
+pub const SEARCHING_FILES: UiMessage = UiMessage::new("views.browse_view.searching_files", "正在加载分支文件列表…", "Loading branch file list…");
+pub const NO_MATCHING_FILES: UiMessage = UiMessage::new("views.browse_view.no_matching_files", "没有匹配的文件", "No matching files");
+pub const MATCHING_FILES_COUNT: UiMessage = UiMessage::new("views.browse_view.matching_files_count", "匹配文件 · {count}", "Matching files · {count}");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -52,6 +64,18 @@ const ALL_MESSAGES: &[UiMessage] = &[
     SWITCH_TO_THE_DIFF_VIEW_TO_SEE_FILE_CHANGE_INFORMATION,
     LOADING_FILE_DIFFERENCES,
     SELECT_A_FILE_TO_COMPARE_WITH_THE_CURRENT_BRANCH,
+    SEARCH,
+    SEARCH_IN_FILE_TOOLTIP,
+    PREVIOUS_MATCH,
+    NEXT_MATCH,
+    CASE_SENSITIVE,
+    CLOSE_SEARCH,
+    NO_MATCHES,
+    MATCH_COUNTER,
+    CLEAR_FILE_SEARCH,
+    SEARCHING_FILES,
+    NO_MATCHING_FILES,
+    MATCHING_FILES_COUNT,
 ];
 
 #[cfg(test)]

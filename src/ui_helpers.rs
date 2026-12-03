@@ -708,6 +708,9 @@ pub(crate) fn diff_hunk_action_button(
         .text_color(rgb(ui_theme::PRIMARY))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _event, _window, cx| {
             action(this);
             cx.notify();
@@ -1217,6 +1220,9 @@ pub(crate) fn diff_header_toggle(
         .text_color(rgb(COLOR_TEXT_MUTED))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(COLOR_BLUE_SOFT)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _event, _window, cx| {
             match target {
                 DiffHeaderTarget::Worktree => this.toggle_diff_headers(),
@@ -1247,6 +1253,20 @@ pub(crate) fn diff_line(
     content: String,
     syntax: Option<&[SyntaxSpan]>,
 ) -> impl IntoElement {
+    let is_hunk_header = kind == DiffLineKind::Header && content.starts_with("@@");
+    let syntax = if is_hunk_header { None } else { syntax };
+    let code_el = syntax_styled_text(&content, syntax);
+    diff_line_with_element(kind, old_lineno, new_lineno, is_hunk_header, code_el, None)
+}
+
+pub(crate) fn diff_line_with_element(
+    kind: DiffLineKind,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    is_hunk_header: bool,
+    code_element: gpui::AnyElement,
+    gutter_on_mouse_down: Option<Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>>,
+) -> impl IntoElement {
     let (bg, fg) = match kind {
         DiffLineKind::Added => (ui_theme::DIFF_ADDED_BG, ui_theme::DIFF_ADDED_TEXT),
         DiffLineKind::Removed => (ui_theme::DIFF_REMOVED_BG, ui_theme::DIFF_REMOVED_TEXT),
@@ -1255,7 +1275,6 @@ pub(crate) fn diff_line(
         // 不随面板悬浮感分色；行号列同理，否则 gutter 会出现一条色带。
         DiffLineKind::Context => (ui_theme::WB_DIFF_SURFACE, ui_theme::CONTENT_PRIMARY),
     };
-    let is_hunk_header = kind == DiffLineKind::Header && content.starts_with("@@");
     let old_lineno = old_lineno.map(|line| line.to_string()).unwrap_or_default();
     let new_lineno = new_lineno.map(|line| line.to_string()).unwrap_or_default();
     // hunk 头的行号列与正文同底色，避免与行号列的底色形成色带断裂。
@@ -1264,9 +1283,20 @@ pub(crate) fn diff_line(
     } else {
         ui_theme::WB_DIFF_SURFACE
     };
-    // 语法高亮只作用于正文行：文本色来自语法 span，行背景仍按 kind 表达
-    // 增删语义（GitHub 式）；hunk 头/文件头不受影响。
-    let syntax = if is_hunk_header { None } else { syntax };
+
+    let gutter = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .cursor_default()
+        .when_some(gutter_on_mouse_down, |this, handler| {
+            this.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    handler(event, window, cx);
+                })
+        })
+        .child(diff_lineno(old_lineno, lineno_bg))
+        .child(diff_lineno(new_lineno, lineno_bg));
 
     div()
         .flex()
@@ -1277,6 +1307,7 @@ pub(crate) fn diff_line(
         .line_height(px(DIFF_ROW_HEIGHT))
         .overflow_hidden()
         .items_center()
+        .cursor_text()
         .map(|this| {
             if is_hunk_header {
                 // hunk 分隔行：更明显的底色 + 上下边框，与整体底色拉开层次。
@@ -1289,8 +1320,7 @@ pub(crate) fn diff_line(
                 this.bg(rgb(bg)).text_color(rgb(fg))
             }
         })
-        .child(diff_lineno(old_lineno, lineno_bg))
-        .child(diff_lineno(new_lineno, lineno_bg))
+        .child(gutter)
         .child(
             div()
                 .flex_none()
@@ -1299,6 +1329,7 @@ pub(crate) fn diff_line(
                 .overflow_hidden()
                 .px_2()
                 .whitespace_nowrap()
+                .cursor_text()
                 .map(|this| {
                     if is_hunk_header {
                         // 行号范围渲染为圆角小胶囊，进一步与正文区分。
@@ -1311,7 +1342,7 @@ pub(crate) fn diff_line(
                         this
                     }
                 })
-                .child(syntax_styled_text(&content, syntax)),
+                .child(code_element),
         )
 }
 

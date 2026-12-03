@@ -295,15 +295,16 @@ impl MdParser {
 /// 渲染 Markdown 文本为元素（解析失败/不支持的结构已退化为纯文本）。
 pub(crate) fn render_markdown(source: &str) -> impl IntoElement {
     let blocks = parse_markdown_blocks(source);
+    let mut seq = 0usize;
     div()
         .flex()
         .flex_col()
         .gap_1()
         .min_w(px(0.0))
-        .children(blocks.iter().map(render_block))
+        .children(blocks.iter().map(|block| render_block(block, &mut seq)))
 }
 
-fn render_block(block: &MdBlock) -> gpui::AnyElement {
+fn render_block(block: &MdBlock, seq: &mut usize) -> gpui::AnyElement {
     match block {
         MdBlock::Heading { level, spans } => {
             let size = match level {
@@ -327,7 +328,8 @@ fn render_block(block: &MdBlock) -> gpui::AnyElement {
             .children(lines.iter().map(render_line))
             .into_any_element(),
         MdBlock::Code { text } => {
-            // 逐行渲染以保留空行；长行随容器宽度折行
+            let id = *seq;
+            *seq += 1;
             let body = text.strip_suffix('\n').unwrap_or(text);
             div()
                 .flex_none()
@@ -341,10 +343,11 @@ fn render_block(block: &MdBlock) -> gpui::AnyElement {
                 .font_family("Consolas")
                 .text_size(px(11.0))
                 .line_height(px(16.0))
-                .children(
-                    body.split('\n')
-                        .map(|line| div().min_h(px(16.0)).child(line.to_string())),
-                )
+                .cursor_text()
+                .child(gpui_kit::base::SelectableText::new(
+                    format!("md-code-block-{id}"),
+                    body.to_string(),
+                ))
                 .into_any_element()
         }
         MdBlock::Quote(blocks) => div()
@@ -357,7 +360,7 @@ fn render_block(block: &MdBlock) -> gpui::AnyElement {
             .border_l_2()
             .border_color(rgb(ui_theme::BORDER_MUTED))
             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-            .children(blocks.iter().map(render_block))
+            .children(blocks.iter().map(|block| render_block(block, seq)))
             .into_any_element(),
         MdBlock::Rule => div()
             .flex_none()

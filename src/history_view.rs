@@ -285,7 +285,15 @@ impl RepositoryView {
             .gap_y_1()
             .text_size(px(11.0))
             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-            .child(div().font_family("Consolas").child(commit.oid.clone()))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .cursor_text()
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("history-commit-oid-{}", commit.oid),
+                        commit.oid.clone(),
+                    )),
+            )
             .child(
                 div()
                     .id("history-details-copy-sha")
@@ -368,7 +376,11 @@ impl RepositoryView {
                     .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(text)
+                    .cursor_text()
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("history-commit-body-{}", commit.oid),
+                        text,
+                    ))
             }))
             .child(meta_row);
 

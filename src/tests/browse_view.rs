@@ -184,3 +184,40 @@ fn browse_tree_indent_uses_focus_workbench_spacing_scale() {
     assert_eq!(browse_tree_indent(1), ui_theme::SPACE_3);
     assert_eq!(browse_tree_indent(3), ui_theme::SPACE_3 * 3.0);
 }
+
+#[test]
+fn compute_browse_search_matches_collects_ordered_hits_across_lines() {
+    let lines = ["fn alpha() {}", "let Alpha = alpha();", "let beta = 1;"];
+    let insensitive = compute_browse_search_matches(
+        lines.iter().enumerate().map(|(i, l)| (i, *l)),
+        "alpha",
+        false,
+    );
+    assert_eq!(insensitive.len(), 3);
+    assert_eq!(insensitive[0].row, 0);
+    assert_eq!(insensitive[1].row, 1);
+    assert_eq!(insensitive[2].row, 1);
+    assert_eq!(&lines[1][insensitive[1].range.clone()], "Alpha");
+    assert_eq!(&lines[1][insensitive[2].range.clone()], "alpha");
+
+    let sensitive = compute_browse_search_matches(
+        lines.iter().enumerate().map(|(i, l)| (i, *l)),
+        "Alpha",
+        true,
+    );
+    assert_eq!(sensitive.len(), 1);
+    assert_eq!(sensitive[0].row, 1);
+}
+
+#[test]
+fn filter_browse_all_files_matches_multi_token_paths() {
+    let files = vec![
+        entry("README.md", BrowseEntryKind::File),
+        entry("src/ui/code_selection.rs", BrowseEntryKind::File),
+        entry("src/diff_view.rs", BrowseEntryKind::File),
+    ];
+    let hits = filter_browse_all_files(&files, "ui code");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "src/ui/code_selection.rs");
+    assert!(filter_browse_all_files(&files, "   ").is_empty());
+}
