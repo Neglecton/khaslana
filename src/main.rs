@@ -80,7 +80,7 @@ use code_palette_view::{CodeSearchPaletteState, PendingSearchBranch};
 use git2::Repository;
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ScrollHandle, ScrollStrategy, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, img, point,
     prelude::*, px, size,
@@ -549,6 +549,10 @@ enum FieldId {
     AiSettingsCategorySearch,
     /// 程序内全局搜索面板（Ctrl+P）的输入框。
     CodePaletteSearch,
+    /// 分支浏览模式左侧文件树/变更文件搜索框。
+    BrowseFileSearch,
+    /// 分支浏览模式右侧文件内容/差异搜索框（Ctrl+F）。
+    BrowseCodeSearch,
     StashMessage,
     WorkflowInput(usize),
     /// 工作流模板编辑器的动态字段（模板名/文件名/步骤参数/变量行），
@@ -693,6 +697,12 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
     (FieldId::CodePaletteSearch, |view: &RepositoryView| {
         &view.code_palette_search
     }),
+    (FieldId::BrowseFileSearch, |view: &RepositoryView| {
+        &view.browse_file_search
+    }),
+    (FieldId::BrowseCodeSearch, |view: &RepositoryView| {
+        &view.browse_code_search
+    }),
 ];
 
 /// 全部 FieldId 变体（与枚举同步维护；tests 断言 DEDICATED_FIELDS 全覆盖，
@@ -750,6 +760,8 @@ pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::CodeIndexFilter,
     FieldId::AiSettingsCategorySearch,
     FieldId::CodePaletteSearch,
+    FieldId::BrowseFileSearch,
+    FieldId::BrowseCodeSearch,
     FieldId::StashMessage,
 ];
 
@@ -1889,6 +1901,17 @@ pub(crate) struct OverlayFocusReturn {
     restore_pending: bool,
 }
 
+/// 分支浏览模式右侧内容/差异视图的页内搜索状态（Ctrl+F）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BrowseCodeSearchState {
+    pub open: bool,
+    pub case_sensitive: bool,
+    /// 当前文件内容/差异中的所有命中位置（按行升序、列升序）。
+    pub matches: Vec<ui::code_selection::CodeSearchMatch>,
+    /// 当前聚焦的命中下标（0..matches.len()）。
+    pub current: usize,
+}
+
 /// 分支浏览模式的 per-repository 状态。
 ///
 /// 维护已加载的文件树（按目录懒加载）、展开/选中状态，以及当前文件的只读内容或差异。
@@ -1901,6 +1924,10 @@ pub(crate) struct BrowseState {
     pub list_mode: BrowseListMode,
     /// 已加载的各目录条目，key 为 git 风格相对路径（根为 ""）。
     pub entries_by_dir: HashMap<PathBuf, Vec<BrowseEntry>>,
+    /// 全分支文件平铺列表缓存（供左侧文件搜索使用）：(commit_oid, 全部文件条目)。
+    pub all_files: Option<(String, Arc<Vec<BrowseEntry>>)>,
+    /// 正在后台加载全分支文件平铺列表。
+    pub loading_all_files: bool,
     /// 当前展开的目录路径集合。
     pub expanded: HashSet<PathBuf>,
     /// 当前选中的文件路径。
@@ -1928,10 +1955,8 @@ pub(crate) struct BrowseState {
     pub compare_loading: bool,
     pub loading_content: bool,
     pub loading_diff: bool,
-    // 行级文本选区（拖选 + Ctrl+C / Ctrl+A）。
-    pub selecting: bool,
-    pub sel_start: Option<usize>,
-    pub sel_end: Option<usize>,
+    /// 页内代码/差异搜索状态。
+    pub code_search: BrowseCodeSearchState,
     /// 内容视图最宽行扫描缓存：((Arc 地址, 行数), 最宽行索引)。
     /// 内容未变时每帧免 O(总字符) 扫描；行数参与比较可排除 Arc 地址复用误命中。
     pub widest_line_cache: RefCell<Option<((usize, usize), Option<usize>)>>,
@@ -1949,21 +1974,6 @@ impl BrowseState {
             PathBuf::new()
         } else {
             path.to_path_buf()
-        }
-    }
-
-    /// 当前行是否在选区内（sel_start..=sel_end，顺序无关）。
-    fn is_row_selected(&self, index: usize) -> bool {
-        match (self.sel_start, self.sel_end) {
-            (Some(start), Some(end)) => {
-                let (lo, hi) = if start <= end {
-                    (start, end)
-                } else {
-                    (end, start)
-                };
-                index >= lo && index <= hi
-            }
-            _ => false,
         }
     }
 
@@ -2681,6 +2691,13 @@ pub(crate) enum UiEvent {
         tab_id: RepoTabId,
         dir_path: PathBuf,
         entries: Vec<BrowseEntry>,
+        load_id: u64,
+    },
+    // 分支浏览模式：全分支文件平铺列表加载完成（供文件搜索）
+    BrowseAllFilesLoaded {
+        tab_id: RepoTabId,
+        target_oid: String,
+        files: Vec<BrowseEntry>,
         load_id: u64,
     },
     // 分支比较模式：差异文件列表加载完成
@@ -3785,6 +3802,12 @@ pub(crate) struct RepositoryView {
     commit_graph_search: TextFieldState,
     /// 提交图谱页分支高亮下拉的菜单内搜索框（打开菜单即清空并聚焦）。
     commit_graph_branch_search: TextFieldState,
+    /// 分支浏览模式左侧文件搜索框。
+    browse_file_search: TextFieldState,
+    /// 分支浏览模式右侧文件内容/差异搜索框（Ctrl+F）。
+    browse_code_search: TextFieldState,
+    /// 所有只读代码查看区共享的字符级光标选区状态（Diff / Browse / Blame）。
+    pub(crate) code_selection: ui::code_selection::CodeSelectionState,
     save_credential: bool,
     credential_scope: CredentialScope,
     credential_form_mode: CredentialFormMode,
@@ -4000,6 +4023,8 @@ impl Render for RepositoryView {
         // Kit 输入字段：渲染期只有 `&self`，宿主实体必须在这里先建好并对齐。
         self.ensure_kit_fields(window, cx);
         self.ensure_conflict_editors(window, cx);
+        // 代码查看区光标选区：每帧递增绘制序号并预热全部查看区的焦点句柄。
+        self.prepare_code_selection_frame(cx);
         // 窗口圆角：外壳是「透明窗口 + 自绘圆角」的那张卡片，最大化时必须归零，
         // 否则四角会露出桌面。所有铺满窗口的色块（根背景、顶栏、对话框遮罩）
         // 都读这个值，保证圆角一致。
@@ -4059,6 +4084,55 @@ impl Render for RepositoryView {
             ))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
+                let control =
+                    event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                let alt = event.keystroke.modifiers.alt;
+                let shift = event.keystroke.modifiers.shift;
+                // 分支浏览页内代码搜索（Ctrl/Cmd+F）；不干扰弹窗、设置中心与快捷键录制。
+                if control
+                    && !alt
+                    && !shift
+                    && key == "f"
+                    && this.recording_shortcut.is_none()
+                    && this.main_mode == MainMode::Browse
+                    && this.top_overlay_kind() == TopOverlayKind::None
+                    && !(this.browse.list_mode == BrowseListMode::Compare
+                        && this.ai_review_expanded)
+                {
+                    this.open_browse_code_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "f3"
+                    && !control
+                    && !alt
+                    && this.recording_shortcut.is_none()
+                    && this.main_mode == MainMode::Browse
+                    && this.browse.code_search.open
+                    && this.top_overlay_kind() == TopOverlayKind::None
+                {
+                    this.navigate_browse_code_search(!shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // 根层 Ctrl/Cmd+C 兜底：焦点未落在输入控件/冲突编辑器，且无窗口级
+                // SelectableText 选区（Markdown/提交详情等）时，复制可见代码查看区的选区。
+                if control
+                    && !alt
+                    && !shift
+                    && key == "c"
+                    && this.recording_shortcut.is_none()
+                    && !this.kit_field_focused(window, cx)
+                    && this.focused_text_field(window, cx).is_none()
+                    && gpui_kit::base::TextSelection::selected_text(window, cx)
+                        .trim()
+                        .is_empty()
+                    && this.copy_active_code_selection(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 // 设置中心焦点在 overlay 容器时用 ↑/↓ 快速切换分类；
                 // 焦点在搜索框或内容控件时不拦截方向键。
                 if matches!(key, "up" | "down")
@@ -4251,7 +4325,9 @@ impl Render for RepositoryView {
                                 MainMode::Stash => {
                                     self.render_stash_preview_view(cx).into_any_element()
                                 }
-                                MainMode::Browse => self.render_browse_view(cx).into_any_element(),
+                                MainMode::Browse => {
+                                    self.render_browse_view(window, cx).into_any_element()
+                                }
                                 MainMode::Blame => self.render_blame_view(cx).into_any_element(),
                                 MainMode::CommitGraph => {
                                     self.render_commit_graph_view(window, cx).into_any_element()

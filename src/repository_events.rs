@@ -702,6 +702,10 @@ impl RepositoryView {
                         this.status = encode(messages::COMMIT_DIFF_LOADED, &[]).to_string();
                     }
                 });
+                if self.active_tab_id() == Some(tab_id) {
+                    self.code_selection
+                        .clear_for(crate::ui::code_selection::CodeViewerId::HistoryDiff);
+                }
             }
             UiEvent::StashFilesLoaded {
                 tab_id,
@@ -993,6 +997,10 @@ impl RepositoryView {
                         this.schedule_syntax_highlight(SyntaxSlot::Blame);
                     }
                 });
+                if self.active_tab_id() == Some(tab_id) {
+                    self.code_selection
+                        .clear_for(crate::ui::code_selection::CodeViewerId::Blame);
+                }
             }
             UiEvent::BlameLoadFailed {
                 tab_id,
@@ -1147,6 +1155,24 @@ impl RepositoryView {
                     }
                 });
             }
+            UiEvent::BrowseAllFilesLoaded {
+                tab_id,
+                target_oid,
+                files,
+                load_id,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let target_matches = this
+                        .browse
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.commit_oid == target_oid);
+                    if load_id == this.repository_load_id && target_matches {
+                        this.browse.loading_all_files = false;
+                        this.browse.all_files = Some((target_oid, Arc::new(files)));
+                    }
+                });
+            }
             UiEvent::BrowseCompareFilesLoaded {
                 tab_id,
                 target_oid,
@@ -1196,8 +1222,15 @@ impl RepositoryView {
                         this.browse.content = Some(Arc::new(content));
                         this.status = encode(messages::FILE_LOADED, &[]).to_string();
                         this.schedule_syntax_highlight(SyntaxSlot::BrowseContent);
+                        if this.browse.code_search.open {
+                            this.refresh_browse_code_search(false);
+                        }
                     }
                 });
+                if self.active_tab_id() == Some(tab_id) {
+                    self.code_selection
+                        .clear_for(crate::ui::code_selection::CodeViewerId::BrowseContent);
+                }
             }
             UiEvent::BrowseFileDiffLoaded {
                 tab_id,
@@ -1216,8 +1249,15 @@ impl RepositoryView {
                         this.browse.diff_headers_expanded = false;
                         this.status = encode(messages::DIFF_LOADED, &[]).to_string();
                         this.schedule_syntax_highlight(SyntaxSlot::BrowseDiff);
+                        if this.browse.code_search.open {
+                            this.refresh_browse_code_search(false);
+                        }
                     }
                 });
+                if self.active_tab_id() == Some(tab_id) {
+                    self.code_selection
+                        .clear_for(crate::ui::code_selection::CodeViewerId::BrowseDiff);
+                }
             }
             UiEvent::OperationFailed { tab_id, error } => {
                 let toast_message = error.clone();
@@ -1232,6 +1272,7 @@ impl RepositoryView {
                     this.remote_branch_operation.refreshing = false;
                     this.operation_kind = OperationKind::Local;
                     this.loading = RepositoryLoading::default();
+                    this.browse.loading_all_files = false;
                     this.status = encode(messages::OPERATION_FAILED, &[]).to_string();
                     this.last_error = Some(error);
                     // 全文视图过大时自动回退到紧凑差异

@@ -19,18 +19,19 @@
 mod messages;
 
 use gpui::{
-    Context, IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton,
-    MouseDownEvent, div, prelude::*, px, uniform_list,
+    Context, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, ListSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, div, prelude::*, px, uniform_list,
 };
 
+use crate::ui::code_selection::{CodeViewerId, SelectableCodeText};
 use crate::ui::theme::rgb;
 use crate::{
-    DiffEncodingChoice, DiffHeaderTarget, DiffLineKind, DiffRenderRow, DiffScope,
+    DIFF_ROW_HEIGHT, DiffEncodingChoice, DiffHeaderTarget, DiffLineKind, DiffRenderRow, DiffScope,
     ENCODING_MENU_WIDTH, EncodingMenuTarget, FileDiff, MainMode, RepositoryView, ScrollbarMode,
     SharedDiffHighlights, binary_diff_placeholder, cached_widest_diff_row_index,
     diff_encoding_label, diff_header_toggle, diff_hunk_action_button,
-    diff_hunk_danger_action_button, diff_line, diff_render_model_for, display_diff_line_kind,
-    glass_menu, menu_separator, scrollable_uniform_frame,
+    diff_hunk_danger_action_button, diff_line, diff_line_with_element, diff_render_model_for,
+    display_diff_line_kind, glass_menu, menu_separator, scrollable_uniform_frame,
     ui::{
         self,
         components::{panel_section_header, tooltip_text},
@@ -311,6 +312,8 @@ impl RepositoryView {
         let handle = self.uniform_scroll_handle(scroll_id);
         let list_handle = handle.clone();
         let model_for_list = model.clone();
+        let viewer = CodeViewerId::from_diff_target(header_target);
+        let focus_handle = self.code_viewer_focus_handle(viewer);
         let content = div()
             .id(scroll_id)
             .flex()
@@ -327,6 +330,32 @@ impl RepositoryView {
             // 因此底部两角必须显式带上与面板一致的圆角。
             .rounded_b(px(ui_theme::RADIUS_PANEL))
             .bg(rgb(ui_theme::WB_DIFF_SURFACE))
+            .when_some(focus_handle, |this, handle| this.track_focus(&handle))
+            .key_context("CodeViewer")
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.code_viewer_key_down(viewer, event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.code_viewer_mouse_down(viewer, event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                this.code_viewer_mouse_move(viewer, scroll_id, DIFF_ROW_HEIGHT, event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(viewer, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(viewer, cx);
+                }),
+            )
             .child(
                 uniform_list(
                     scroll_id,
@@ -419,6 +448,15 @@ impl RepositoryView {
                     )
                     .into_any_element();
                 };
+                let viewer = CodeViewerId::from_diff_target(header_target);
+                let (selection_range, extends_to_eol) =
+                    self.code_selection
+                        .row_selection(viewer, index, line.content.len());
+                let search_ranges = if viewer == CodeViewerId::BrowseDiff {
+                    self.browse_search_ranges_for_row(index)
+                } else {
+                    Vec::new()
+                };
                 // 语法高亮受当前深浅主题守卫；词级差异与主题无关（渲染时实时查表取色）。
                 let highlights = self.diff_highlights_for(header_target);
                 let is_dark = ui::theme::active_variant().is_dark();
@@ -431,12 +469,24 @@ impl RepositoryView {
                     .and_then(|lines| lines.get(index).map(Vec::as_slice));
                 if line.kind == DiffLineKind::Header {
                     let is_hunk_header = line.content.starts_with("@@");
-                    let row_element = diff_line(
+                    let code_el = SelectableCodeText::new(
+                        viewer,
+                        index,
+                        &line.content,
+                        None,
+                        selection_range,
+                        extends_to_eol,
+                        search_ranges,
+                        self.code_selection.paint_seq,
+                        self.code_selection.geometries.clone(),
+                    )
+                    .into_any_element();
+                    let row_element = diff_line_with_element(
                         line.kind.clone(),
                         None,
                         None,
-                        line.content.clone(),
-                        None,
+                        is_hunk_header,
+                        code_el,
                         None,
                     );
                     if partial_stage_enabled && is_hunk_header {
@@ -485,36 +535,59 @@ impl RepositoryView {
                     }
                     return row_element.into_any_element();
                 }
-                let row_element = diff_line(
-                    display_diff_line_kind(line.kind.clone(), diff.is_some_and(|d| d.untracked)),
+                let selectable = row_selectable
+                    && matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed);
+                let gutter_handler: Option<
+                    Box<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>,
+                > = selectable.then(|| {
+                    Box::new(cx.listener(
+                        move |this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.code_selection.clear_for(CodeViewerId::WorktreeDiff);
+                            let multi = event.modifiers.control || event.modifiers.platform;
+                            let shift = event.modifiers.shift;
+                            this.toggle_diff_line_selection(index, multi, shift);
+                            cx.notify();
+                        },
+                    )) as Box<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>
+                });
+                let display_kind =
+                    display_diff_line_kind(line.kind.clone(), diff.is_some_and(|d| d.untracked));
+                let word_bg_color = match display_kind {
+                    DiffLineKind::Added => Some(rgb(ui_theme::DIFF_ADDED_WORD_BG).into()),
+                    DiffLineKind::Removed => Some(rgb(ui_theme::DIFF_REMOVED_WORD_BG).into()),
+                    DiffLineKind::Header | DiffLineKind::Context => None,
+                };
+                let code_el = SelectableCodeText::new(
+                    viewer,
+                    index,
+                    &line.content,
+                    syntax_spans,
+                    selection_range,
+                    extends_to_eol,
+                    search_ranges,
+                    self.code_selection.paint_seq,
+                    self.code_selection.geometries.clone(),
+                )
+                .with_word_changes(word_changes, word_bg_color)
+                .into_any_element();
+                let row_element = diff_line_with_element(
+                    display_kind,
                     line.old_lineno,
                     line.new_lineno,
-                    line.content.clone(),
-                    syntax_spans,
-                    word_changes,
+                    false,
+                    code_el,
+                    gutter_handler,
                 );
-                if !row_selectable {
-                    return row_element.into_any_element();
-                }
-                let selectable = matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed);
                 if !selectable {
                     return row_element.into_any_element();
                 }
-                // +/- 行：点击选择（Ctrl/Cmd 多选、Shift 范围）。
+                // +/- 行：行号区直接点选，代码区拖选文本、无拖拽单击兼顾部分暂存。
                 // 高亮层必须放在 row_element 之后：GPUI 按子元素顺序绘制，
                 // 放在前面会被行自身的不透明背景完全盖住，视觉上不可见。
                 let selected = self.diff_line_selection.contains(&index);
                 div()
                     .relative()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            let multi = event.modifiers.control || event.modifiers.platform;
-                            let shift = event.modifiers.shift;
-                            this.toggle_diff_line_selection(index, multi, shift);
-                            cx.notify();
-                        }),
-                    )
                     .child(row_element)
                     .when(selected, |this| {
                         this.child(

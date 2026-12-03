@@ -184,7 +184,7 @@ impl super::GitService {
     ) -> Result<RepositorySnapshot> {
         super::validate_branch_name(&remote_branch.0)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING_WITH_REBASE, &[("value0", &format!("{}", remote.0)), ("value1", &format!("{}", remote_branch.0))])));
-        self.fetch_remote_refs(repo, remote)?;
+        self.fetch_remote_branch(repo, remote, &remote_branch.0)?;
 
         let remote_ref = self.remote_ref_for_remote_branch(repo, remote, &remote_branch.0)?;
         let upstream_annotated = repo.reference_to_annotated_commit(&remote_ref)?;

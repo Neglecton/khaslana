@@ -137,6 +137,50 @@ impl GitService {
         Ok(entries)
     }
 
+    /// 递归遍历指定提交的完整文件树，返回所有文件与子模块条目（按路径排序）。
+    ///
+    /// 用于分支浏览模式下的全分支文件名/路径搜索：只读遍历 tree 元数据，
+    /// 不 inflate blob 内容（size 保持 0），大仓库也能在毫秒级完成。
+    pub fn browse_all_files(
+        &self,
+        repo: &Repository,
+        commit_oid: &str,
+    ) -> Result<Vec<BrowseEntry>> {
+        let commit = self.find_commit_by_oid(repo, commit_oid)?;
+        let root_tree = commit.tree()?;
+        let mut files = Vec::new();
+        root_tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+            let Some(kind) = entry.kind() else {
+                return git2::TreeWalkResult::Ok;
+            };
+            if kind == ObjectType::Tree {
+                return git2::TreeWalkResult::Ok;
+            }
+            let name = entry.name().unwrap_or("");
+            if name.is_empty() {
+                return git2::TreeWalkResult::Ok;
+            }
+            let entry_kind = match kind {
+                ObjectType::Commit => BrowseEntryKind::Submodule,
+                _ => BrowseEntryKind::File,
+            };
+            let path = if root.is_empty() {
+                name.to_string()
+            } else {
+                format!("{root}{name}")
+            };
+            files.push(BrowseEntry {
+                path,
+                name: name.to_string(),
+                kind: entry_kind,
+                size: 0,
+            });
+            git2::TreeWalkResult::Ok
+        })?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
     /// 读取指定提交中某文件的只读内容。
     ///
     /// 二进制检测取前若干 KB 是否含 NUL 字节；文本按选定/检测编码解码后按行切分。

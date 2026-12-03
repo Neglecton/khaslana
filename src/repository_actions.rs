@@ -575,12 +575,18 @@ impl RepositoryView {
 
     pub(crate) fn toggle_browse_diff_headers(&mut self) {
         self.browse.diff_headers_expanded = !self.browse.diff_headers_expanded;
+        self.code_selection
+            .clear_for(crate::ui::code_selection::CodeViewerId::BrowseDiff);
         self.reset_uniform_scroll("browse-diff-scroll");
+        if self.browse.code_search.open {
+            self.refresh_browse_code_search(false);
+        }
     }
 
     pub(crate) fn set_main_mode(&mut self, mode: MainMode) {
         self.pending_search_branch = None;
         self.main_mode = mode;
+        self.code_selection.clear();
         // Navigator 偏好由 tab 内的各模式独立保存，切换模式不重置用户选择。
         self.close_popups();
         if self.main_mode == MainMode::Conflict {
@@ -775,6 +781,8 @@ impl RepositoryView {
             BranchKind::Remote => BrowseRefKind::RemoteBranch,
         };
         self.browse.reset();
+        self.browse_file_search.clear();
+        self.code_selection.clear();
         self.browse.list_mode = BrowseListMode::Tree;
         self.main_mode = MainMode::Browse;
         self.status = khaslana::ui_i18n::encode(messages::RESOLVING_BRANCH, &[("branch", &(branch).to_string())]);
@@ -795,6 +803,8 @@ impl RepositoryView {
             BranchKind::Remote => BrowseRefKind::RemoteBranch,
         };
         self.browse.reset();
+        self.browse_file_search.clear();
+        self.code_selection.clear();
         self.browse.list_mode = BrowseListMode::Compare;
         self.browse.view_mode = BrowseViewMode::Diff;
         // 切换比较目标时作废旧评审。
@@ -814,6 +824,8 @@ impl RepositoryView {
             return;
         };
         self.browse.reset();
+        self.browse_file_search.clear();
+        self.code_selection.clear();
         self.browse.list_mode = BrowseListMode::Tree;
         self.main_mode = MainMode::Browse;
         self.status = khaslana::ui_i18n::encode(messages::RESOLVING_TAG, &[("tag", &(tag).to_string())]);
@@ -883,6 +895,55 @@ impl RepositoryView {
                     tab_id,
                     dir_path: dir,
                     entries,
+                    load_id,
+                })
+            })();
+            match result {
+                Ok(event) => send_ui_event(&tx, event),
+                Err(err) => send_ui_event(
+                    &tx,
+                    UiEvent::OperationFailed {
+                        tab_id: Some(tab_id),
+                        error: err.to_string(),
+                    },
+                ),
+            }
+        });
+    }
+
+    /// 后台加载目标提交的完整平铺文件列表，供分支浏览左侧文件搜索使用。
+    pub(crate) fn load_browse_all_files(&mut self) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        let Some(repo_path) = self.repo_path.clone() else {
+            return;
+        };
+        let Some(target) = self.browse.target.clone() else {
+            return;
+        };
+        let commit_oid = target.commit_oid.clone();
+        if self.browse.loading_all_files
+            || self
+                .browse
+                .all_files
+                .as_ref()
+                .is_some_and(|(oid, _)| oid == &commit_oid)
+        {
+            return;
+        }
+        self.browse.loading_all_files = true;
+        let service = self.service_for_tab(tab_id);
+        let tx = self.tx.clone();
+        let load_id = self.repository_load_id;
+        self.tasks.spawn(TaskKind::Short, move || {
+            let result = (|| -> khaslana::Result<UiEvent> {
+                let repo = Repository::open(&repo_path)?;
+                let files = service.browse_all_files(&repo, &commit_oid)?;
+                Ok(UiEvent::BrowseAllFilesLoaded {
+                    tab_id,
+                    target_oid: commit_oid,
+                    files,
                     load_id,
                 })
             })();
@@ -1012,6 +1073,8 @@ impl RepositoryView {
         self.browse.content = None;
         self.browse.diff = None;
         self.browse.diff_headers_expanded = false;
+        self.browse.code_search.matches.clear();
+        self.browse.code_search.current = 0;
         self.clear_browse_selection();
         self.reset_uniform_scroll("browse-content-scroll");
         self.reset_uniform_scroll("browse-diff-scroll");
@@ -1482,24 +1545,12 @@ impl RepositoryView {
         }
     }
 
-    /// 将鼠标 Y 坐标映射到内容行索引（基于 uniform_list 滚动偏移与行高）。
-    pub(crate) fn browse_row_for_mouse_y(&self, y: Pixels, line_count: usize) -> usize {
-        let scroll = self.uniform_scroll_handle("browse-content-scroll");
-        let state = scroll.0.borrow();
-        let bounds = state.base_handle.bounds();
-        let offset_y = f32::from(state.base_handle.offset().y);
-        let row = ((f32::from(y) - f32::from(bounds.top()) - offset_y)
-            / crate::browse_view::BROWSE_ROW_HEIGHT)
-            .floor()
-            .max(0.0) as usize;
-        row.min(line_count.saturating_sub(1))
-    }
-
-    /// 清空行级选区。
+    /// 清空浏览视图的代码选区。
     pub(crate) fn clear_browse_selection(&mut self) {
-        self.browse.selecting = false;
-        self.browse.sel_start = None;
-        self.browse.sel_end = None;
+        self.code_selection
+            .clear_for(crate::ui::code_selection::CodeViewerId::BrowseContent);
+        self.code_selection
+            .clear_for(crate::ui::code_selection::CodeViewerId::BrowseDiff);
     }
 
     /// 编码切换时重新加载当前浏览文件。

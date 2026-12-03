@@ -5755,3 +5755,252 @@ fn partial_stage_of_tab_file_stages_original_bytes() {
         "暂存区必须保留原始 Tab 缩进，实际：{index_text:?}"
     );
 }
+
+#[test]
+fn pull_local_branch_fetches_only_target_remote_branch() {
+    let (remote_dir, _clone_dir, _clone_path, mut repo, service) = clone_repo_with_remote_feature();
+    service
+        .checkout_remote_branch(&mut repo, &BranchName::new("origin/feature"))
+        .unwrap();
+    service
+        .checkout_branch(&mut repo, &BranchName::new("main"))
+        .unwrap();
+
+    let old_origin_main = repo
+        .find_reference("refs/remotes/origin/main")
+        .unwrap()
+        .target()
+        .unwrap();
+    let new_remote_main = advance_remote_main(remote_dir.path(), &service, "main-only.txt", "v2\n");
+    advance_remote_feature(remote_dir.path(), &service);
+
+    service
+        .pull_local_branch(&mut repo, &BranchName::new("feature"))
+        .unwrap();
+
+    // 目标分支 origin/feature 与本地 feature 均应更新；未指定的 origin/main 不应被顺带拉取。
+    let local_feature = repo
+        .find_branch("feature", BranchType::Local)
+        .unwrap()
+        .get()
+        .target()
+        .unwrap();
+    let origin_feature = repo
+        .find_reference("refs/remotes/origin/feature")
+        .unwrap()
+        .target()
+        .unwrap();
+    let current_origin_main = repo
+        .find_reference("refs/remotes/origin/main")
+        .unwrap()
+        .target()
+        .unwrap();
+    assert_eq!(local_feature, origin_feature);
+    assert_eq!(current_origin_main, old_origin_main);
+    assert_ne!(current_origin_main, new_remote_main);
+}
+
+#[test]
+fn pull_branch_fetches_only_selected_branch_and_prunes_deleted_target_only() {
+    let (remote_dir, _clone_dir, _clone_path, mut repo, service) = clone_repo_with_remote_feature();
+    let old_origin_main = repo
+        .find_reference("refs/remotes/origin/main")
+        .unwrap()
+        .target()
+        .unwrap();
+    let new_remote_main = advance_remote_main(remote_dir.path(), &service, "main-only.txt", "v2\n");
+    advance_remote_feature(remote_dir.path(), &service);
+
+    service
+        .pull_branch(
+            &mut repo,
+            &RemoteName::new("origin"),
+            &BranchName::new("feature"),
+        )
+        .unwrap();
+
+    assert_eq!(
+        repo.find_reference("refs/remotes/origin/main")
+            .unwrap()
+            .target()
+            .unwrap(),
+        old_origin_main
+    );
+    assert_ne!(old_origin_main, new_remote_main);
+
+    // 远端删除 feature 后，仅裁剪目标分支 origin/feature 并报错，不得误删其他跟踪分支。
+    {
+        let bare = Repository::open_bare(remote_dir.path()).unwrap();
+        bare.find_reference("refs/heads/feature")
+            .unwrap()
+            .delete()
+            .unwrap();
+    }
+    let err = service
+        .pull_branch(
+            &mut repo,
+            &RemoteName::new("origin"),
+            &BranchName::new("feature"),
+        )
+        .unwrap_err();
+    assert!(err.is_message(domain_ui_resources::REMOTE_BRANCH_DOES_NOT_EXIST_2.key));
+    assert!(repo.find_reference("refs/remotes/origin/feature").is_err());
+    assert!(repo.find_reference("refs/remotes/origin/main").is_ok());
+}
+
+#[test]
+fn pull_uses_upstream_branch_name_and_fetches_only_that_branch() {
+    let (remote_dir, _clone_dir, _clone_path, mut repo, service) = clone_repo_with_remote_feature();
+    // 本地分支名与 upstream 远端分支名不同：local-work -> origin/feature
+    let feature_oid = repo
+        .find_reference("refs/remotes/origin/feature")
+        .unwrap()
+        .target()
+        .unwrap();
+    let feature_commit = repo.find_commit(feature_oid).unwrap();
+    {
+        let mut local = repo.branch("local-work", &feature_commit, false).unwrap();
+        local.set_upstream(Some("origin/feature")).unwrap();
+    }
+    drop(feature_commit);
+    service
+        .checkout_branch(&mut repo, &BranchName::new("local-work"))
+        .unwrap();
+
+    let old_origin_main = repo
+        .find_reference("refs/remotes/origin/main")
+        .unwrap()
+        .target()
+        .unwrap();
+    advance_remote_main(remote_dir.path(), &service, "main-only.txt", "v2\n");
+    advance_remote_feature(remote_dir.path(), &service);
+
+    let snapshot = service
+        .pull(&mut repo, &RemoteName::new("origin"))
+        .unwrap();
+
+    assert_eq!(snapshot.head.as_deref(), Some("local-work"));
+    assert!(
+        fs::read_to_string(repo.workdir().unwrap().join("feature.txt"))
+            .unwrap()
+            .contains("remote update")
+    );
+    assert_eq!(
+        repo.find_reference("refs/remotes/origin/main")
+            .unwrap()
+            .target()
+            .unwrap(),
+        old_origin_main
+    );
+}
+
+#[test]
+fn pull_branch_rebase_fetches_only_target_remote_branch() {
+    let (remote_dir, _clone_dir, clone_path, mut repo, service) = clone_repo_with_remote_feature();
+    let old_origin_feature = repo
+        .find_reference("refs/remotes/origin/feature")
+        .unwrap()
+        .target()
+        .unwrap();
+    advance_remote_feature(remote_dir.path(), &service);
+    advance_remote_main(remote_dir.path(), &service, "remote-main.txt", "from-remote\n");
+
+    git_support::write_file(&clone_path, "local-main.txt", "from-local\n");
+    git_support::commit_all(&repo, "local commit");
+
+    let snapshot = service
+        .pull_branch_rebase(
+            &mut repo,
+            &RemoteName::new("origin"),
+            &BranchName::new("main"),
+        )
+        .unwrap();
+
+    assert_eq!(snapshot.head.as_deref(), Some("main"));
+    assert!(clone_path.join("remote-main.txt").exists());
+    assert!(clone_path.join("local-main.txt").exists());
+    assert_eq!(
+        repo.find_reference("refs/remotes/origin/feature")
+            .unwrap()
+            .target()
+            .unwrap(),
+        old_origin_feature
+    );
+}
+
+#[test]
+fn transfer_progress_tracker_throttles_and_reports_delta_resolution_in_both_languages() {
+    use crate::language::Language;
+    use crate::ui_i18n::{message_key, resolve_in};
+
+    let base = Instant::now();
+    let mut tracker = TransferProgressTracker::new(Duration::from_millis(100));
+
+    // 空统计不发噪音事件。
+    assert!(tracker.update(0, 0, 0, 0, base).is_none());
+
+    // 接收阶段首条立即发出，并支持中英文解析。
+    let first = tracker.update(1, 100, 0, 0, base).unwrap();
+    assert_eq!(message_key(&first).as_deref(), Some(domain_ui_resources::RECEIVED_OBJECTS.key));
+    assert_eq!(resolve_in(Language::ZhCn, &first), "已接收 1/100 个对象");
+    assert_eq!(resolve_in(Language::En, &first), "Received 1/100 objects");
+
+    // 节流窗口内的中间进度被抑制。
+    assert!(
+        tracker
+            .update(25, 100, 0, 0, base + Duration::from_millis(40))
+            .is_none()
+    );
+    assert!(
+        tracker
+            .update(49, 100, 0, 0, base + Duration::from_millis(99))
+            .is_none()
+    );
+
+    // 超过节流间隔放行一次。
+    let mid = tracker
+        .update(50, 100, 0, 0, base + Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(resolve_in(Language::ZhCn, &mid), "已接收 50/100 个对象");
+
+    // 接收完成立即放行（不受 100ms 限制），相同值重复回调去重。
+    let recv_done = tracker
+        .update(100, 100, 0, 0, base + Duration::from_millis(110))
+        .unwrap();
+    assert_eq!(resolve_in(Language::ZhCn, &recv_done), "已接收 100/100 个对象");
+    assert!(
+        tracker
+            .update(100, 100, 0, 0, base + Duration::from_millis(120))
+            .is_none()
+    );
+
+    // 切换到 delta 解析阶段立即放行，中英文均正确显示。
+    let delta_first = tracker
+        .update(100, 100, 1, 50, base + Duration::from_millis(125))
+        .unwrap();
+    assert_eq!(message_key(&delta_first).as_deref(), Some(domain_ui_resources::RESOLVING_DELTAS.key));
+    assert_eq!(resolve_in(Language::ZhCn, &delta_first), "正在解析增量 1/50");
+    assert_eq!(resolve_in(Language::En, &delta_first), "Resolving deltas 1/50");
+
+    // delta 解析阶段同样按 100ms 节流，完成立即放行并去重。
+    assert!(
+        tracker
+            .update(100, 100, 20, 50, base + Duration::from_millis(180))
+            .is_none()
+    );
+    let delta_mid = tracker
+        .update(100, 100, 30, 50, base + Duration::from_millis(225))
+        .unwrap();
+    assert_eq!(resolve_in(Language::ZhCn, &delta_mid), "正在解析增量 30/50");
+
+    let delta_done = tracker
+        .update(100, 100, 50, 50, base + Duration::from_millis(240))
+        .unwrap();
+    assert_eq!(resolve_in(Language::ZhCn, &delta_done), "正在解析增量 50/50");
+    assert_eq!(resolve_in(Language::En, &delta_done), "Resolving deltas 50/50");
+    assert!(
+        tracker
+            .update(100, 100, 50, 50, base + Duration::from_millis(500))
+            .is_none()
+    );
+}

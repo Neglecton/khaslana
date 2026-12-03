@@ -1626,12 +1626,16 @@ impl RepositoryView {
                                 .text_size(px(ui_theme::TYPE_META))
                                 .line_height(px(16.0))
                                 .font_family("Consolas")
+                                .cursor_text()
                                 .text_color(rgb(if is_error {
                                     ui_theme::DESTRUCTIVE
                                 } else {
                                     ui_theme::CONTENT_SECONDARY
                                 }))
-                                .child(detail),
+                                .child(gpui_kit::base::SelectableText::new(
+                                    format!("ai-tool-detail-{index}"),
+                                    detail,
+                                )),
                         )
                     }),
             )

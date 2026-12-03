@@ -52,6 +52,7 @@ pub const BRANCH_NAME_ALREADY_EXISTS: UiMessage = UiMessage::new("domain.branch_
 pub const CHANGES_FROM_COMMIT_ARE_ALREADY_IN_THE_CURRENT_BRANCH_CHERRY_PICK_RESULT_IS_EMPTY: UiMessage = UiMessage::new("domain.changes_from_commit_are_already_in_the_current_branch_cherry_pick_result_is_empty", "提交 {short_oid} 的改动已在当前分支中，拣选结果为空", "Changes from commit {short_oid} are already in the current branch; cherry-pick result is empty");
 pub const INVALID_COMMIT_ID: UiMessage = UiMessage::new("domain.invalid_commit_id", "提交 ID 无效：{value0}", "Invalid commit ID: {value0}");
 pub const RECEIVED_OBJECTS: UiMessage = UiMessage::new("domain.received_objects", "已接收 {value0}/{value1} 个对象", "Received {value0}/{value1} objects");
+pub const RESOLVING_DELTAS: UiMessage = UiMessage::new("domain.resolving_deltas", "正在解析增量 {value0}/{value1}", "Resolving deltas {value0}/{value1}");
 pub const REMOTE_REJECTED_PUSH_TO: UiMessage = UiMessage::new("domain.remote_rejected_push_to", "远端拒绝推送 {name}：{msg}", "Remote rejected push to {name}: {msg}");
 pub const REMOTE_BRANCH_DOES_NOT_EXIST_2: UiMessage = UiMessage::new("domain.remote_branch_does_not_exist_2", "远端分支不存在：{value0}/{value1}", "Remote branch does not exist: {value0}/{value1}");
 pub const THIS_FILE_HAS_CONFLICTS_RESOLVE_THEM_BEFORE_ATTEMPTING_TO: UiMessage = UiMessage::new("domain.this_file_has_conflicts_resolve_them_before_attempting_to", "该文件存在冲突，请先解决冲突后再{action}", "This file has conflicts; resolve them before attempting to {action}");
@@ -755,6 +756,7 @@ pub const ALL: &[UiMessage] = &[
     CHANGES_FROM_COMMIT_ARE_ALREADY_IN_THE_CURRENT_BRANCH_CHERRY_PICK_RESULT_IS_EMPTY,
     INVALID_COMMIT_ID,
     RECEIVED_OBJECTS,
+    RESOLVING_DELTAS,
     REMOTE_REJECTED_PUSH_TO,
     REMOTE_BRANCH_DOES_NOT_EXIST_2,
     THIS_FILE_HAS_CONFLICTS_RESOLVE_THEM_BEFORE_ATTEMPTING_TO,

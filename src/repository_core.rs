@@ -206,6 +206,9 @@ impl RepositoryView {
             repo_switcher_search: TextFieldState::localized(cx, messages::SEARCH_REPOSITORIES),
             commit_graph_search: TextFieldState::localized(cx, messages::SEARCH_COMMITS_AUTHORS_SHA),
             commit_graph_branch_search: TextFieldState::localized(cx, messages::SEARCH_BRANCHES),
+            browse_file_search: TextFieldState::localized(cx, messages::SEARCH_BRANCH_FILES),
+            browse_code_search: TextFieldState::localized(cx, messages::SEARCH_IN_FILE),
+            code_selection: ui::code_selection::CodeSelectionState::default(),
             save_credential: false,
             credential_scope: CredentialScope::RemoteUrl,
             credential_form_mode: CredentialFormMode::Https,
@@ -608,6 +611,7 @@ impl RepositoryView {
             self.close_dialog();
         }
         self.close_popups();
+        self.code_selection.clear();
         if let Some(active) = self.active_tab
             && let Some(tab) = self.tab_mut(active)
         {
@@ -1556,6 +1560,8 @@ impl RepositoryView {
         }
         if field == FieldId::ReflogSearch {
             self.refresh_recovery_query(cx, false);
+        } else if field == FieldId::BrowseCodeSearch {
+            self.navigate_browse_code_search(true);
         } else if field == FieldId::RecoveryBranchName {
             self.submit_recovery_branch(cx);
         } else if matches!(field, FieldId::CommitMessage) {
@@ -1658,6 +1664,12 @@ impl RepositoryView {
         }
         if field == FieldId::CodePaletteSearch {
             self.sync_code_search_scope();
+        }
+        if field == FieldId::BrowseCodeSearch {
+            self.refresh_browse_code_search(true);
+        }
+        if field == FieldId::BrowseFileSearch {
+            self.on_browse_file_search_changed();
         }
         if matches!(field, FieldId::WorkflowInput(_)) {
             self.workflow_input_changed();
@@ -1815,6 +1827,8 @@ impl RepositoryView {
             FieldId::CodeIndexFilter => &mut self.code_index_filter,
             FieldId::AiSettingsCategorySearch => &mut self.ai_settings_category_search,
             FieldId::CodePaletteSearch => &mut self.code_palette_search,
+            FieldId::BrowseFileSearch => &mut self.browse_file_search,
+            FieldId::BrowseCodeSearch => &mut self.browse_code_search,
             FieldId::CommitGraphSearch => &mut self.commit_graph_search,
             FieldId::CommitGraphBranchSearch => &mut self.commit_graph_branch_search,
             FieldId::WorktreeChangeFilter => &mut self.worktree_change_filter,
@@ -2014,6 +2028,10 @@ impl RepositoryView {
         }
         if self.workflow_document_editor_visible() && !self.busy {
             self.close_workflow_editor();
+            return true;
+        }
+        if self.main_mode == MainMode::Browse && self.browse.code_search.open {
+            self.close_browse_code_search();
             return true;
         }
         false

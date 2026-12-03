@@ -12,17 +12,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    Context, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, div, prelude::*, px,
-    uniform_list,
+    Context, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, Window, div,
+    prelude::*, px, uniform_list,
 };
 use khaslana::{BrowseCompareFile, ChangeState};
 
+use crate::ui::code_selection::path_matches_query;
+use crate::ui::icons::ToolbarIcon;
 use crate::ui::theme::rgb;
 use crate::{
-    CHANGE_ROW_HEIGHT, RepositoryView,
+    CHANGE_ROW_HEIGHT, FieldId, RepositoryView,
     ui::{
         components::{
-            command_group, empty_state, list_row_surface, page_header, panel_section_header,
+            command_group, empty_state, icon_button, list_row_surface, page_header,
+            panel_section_header,
         },
         theme as ui_theme,
     },
@@ -218,8 +221,12 @@ pub(crate) fn compare_file_leaf_display(name: &str, old_path: Option<&str>) -> S
 }
 
 impl RepositoryView {
-    /// 渲染分支比较模式左侧的差异文件列表。
-    pub(crate) fn render_browse_compare_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染分支比较模式左侧的差异文件列表（支持按路径/文件名过滤）。
+    pub(crate) fn render_browse_compare_files(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let target_display = self
             .browse
             .target
@@ -239,16 +246,45 @@ impl RepositoryView {
             })
             .unwrap_or_default();
         let file_count = self.browse.compare_files.len();
+        let file_query = self.browse_file_search.value.trim().to_string();
+        let filtering = !file_query.is_empty();
+        let filtered_files: Vec<BrowseCompareFile> = if filtering {
+            self.browse
+                .compare_files
+                .iter()
+                .filter(|file| {
+                    path_matches_query(&file.path, &file_query)
+                        || file
+                            .old_path
+                            .as_deref()
+                            .is_some_and(|old| path_matches_query(old, &file_query))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_files: &[BrowseCompareFile] = if filtering {
+            &filtered_files
+        } else {
+            &self.browse.compare_files
+        };
+        let matched_count = active_files.len();
         let has_target = self.browse.target.is_some();
-        let content_present = file_count > 0;
+        let content_present = matched_count > 0;
+        // 过滤态下默认全展开，保证命中的深层文件立即可见。
+        let empty_expanded = HashSet::new();
+        let expanded_for_tree = if filtering {
+            &empty_expanded
+        } else {
+            &self.browse.compare_expanded
+        };
         // 同一帧的行数和可见项必须共享快照，避免处理器在滚动期间重复构造目录树。
-        let rows_snapshot = Arc::new(flatten_compare_files(
-            &self.browse.compare_files,
-            &self.browse.compare_expanded,
-        ));
+        let rows_snapshot = Arc::new(flatten_compare_files(active_files, expanded_for_tree));
         // 行数用展平后的可见行数（目录节点 + 文件叶子），不能用差异文件数 file_count。
         let compare_row_count = visible_row_count_from_snapshot(&rows_snapshot);
-        let files_present = !self.browse.compare_files.is_empty();
+        let files_present = !active_files.is_empty();
+        let had_any_compare_files = !self.browse.compare_files.is_empty();
         let handle = self.uniform_scroll_handle("browse-compare-scroll");
         let list_handle = handle.clone();
         let rows_snapshot_for_processor = Arc::clone(&rows_snapshot);
@@ -279,6 +315,8 @@ impl RepositoryView {
                                             khaslana::ui_i18n::text(messages::RESOLVING_REFERENCE)
                                         } else if this.browse.compare_loading {
                                             khaslana::ui_i18n::text(messages::LOADING_BRANCH_DIFFERENCES)
+                                        } else if filtering && had_any_compare_files {
+                                            khaslana::ui_i18n::text(messages::NO_MATCHING_FILES)
                                         } else {
                                             khaslana::ui_i18n::text(messages::THIS_BRANCH_HAS_NO_DIFFERENCES_FROM_THE_CURRENT_BRANCH)
                                         },
@@ -307,6 +345,21 @@ impl RepositoryView {
                 .min_h(px(0.0)),
             )
             .into_any_element();
+
+        let section_title = if filtering {
+            khaslana::ui_i18n::format(
+                messages::MATCHED_CHANGED_FILES_COUNT,
+                &[
+                    ("matched", &matched_count.to_string()),
+                    ("total", &file_count.to_string()),
+                ],
+            )
+        } else {
+            khaslana::ui_i18n::format(
+                messages::CHANGED_FILES_FILE_COUNT,
+                &[("file_count", &file_count.to_string())],
+            )
+        };
 
         div()
             .flex()
@@ -360,9 +413,38 @@ impl RepositoryView {
                     ))),
             )
             .child(
-                panel_section_header(khaslana::ui_i18n::format(messages::CHANGED_FILES_FILE_COUNT, &[("file_count", &(file_count).to_string())]))
+                panel_section_header(section_title)
                     .padding_x(ui_theme::SPACE_4)
                     .build(),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(ui_theme::SPACE_1))
+                    .px(px(ui_theme::SPACE_3))
+                    .py(px(ui_theme::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.input(FieldId::BrowseFileSearch, true, window, cx)),
+                    )
+                    .when(filtering, |this| {
+                        this.child(
+                            icon_button(
+                                "browse-compare-file-search-clear".into(),
+                                ToolbarIcon::Close,
+                                khaslana::ui_i18n::text(messages::CLEAR_FILE_SEARCH),
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.browse_file_search.clear();
+                                cx.notify();
+                            })),
+                        )
+                    }),
             )
             .child(scrollable_uniform_frame(
                 "browse-compare-scroll",

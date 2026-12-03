@@ -5,13 +5,19 @@ mod messages;
 // 实现 RepositoryView 的 render_browse_view 及相关渲染与展平逻辑。
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::ui::code_selection::{
+    CodeSearchMatch, CodeViewerId, SelectableCodeText, find_line_matches, path_matches_query,
+};
+use crate::ui::icons::{ToolbarIcon, toolbar_icon_rotated, toolbar_icon_with_size};
 use crate::ui::theme::rgb;
 use gpui::{
-    ClickEvent, Context, IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior,
-    MouseButton, MouseDownEvent, MouseMoveEvent, div, prelude::*, px, uniform_list,
+    ClickEvent, Context, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior,
+    ListSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollStrategy, Window, div,
+    prelude::*, px, uniform_list,
 };
 use khaslana::{BrowseEntry, BrowseEntryKind, BrowseListMode};
 
@@ -36,12 +42,12 @@ pub(crate) const fn browse_tree_indent(depth: usize) -> f32 {
 }
 
 use crate::{
-    BrowseViewMode, CHANGE_ROW_HEIGHT, EncodingMenuTarget, RepositoryView, ResizeTarget,
+    BrowseViewMode, CHANGE_ROW_HEIGHT, EncodingMenuTarget, FieldId, RepositoryView, ResizeTarget,
     diff_encoding_label, encoding_info_label,
     ui::{
         components::{
-            command_group, empty_state, floating_panel, list_row_surface, page_header,
-            panel_section_header, segmented_button,
+            command_group, empty_state, floating_panel, icon_button, list_row_surface, page_header,
+            panel_section_header, segmented_button, tooltip_text,
         },
         theme as ui_theme,
     },
@@ -133,23 +139,247 @@ fn cached_widest_browse_line_index(
     cache.as_ref().and_then(|(_, value)| *value)
 }
 
+/// 纯函数：在多行代码切片中收集所有搜索命中（支持从指定行起始，供 Diff 跳过折叠头部）。
+pub(crate) fn compute_browse_search_matches<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<CodeSearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (row, line) in lines {
+        for range in find_line_matches(line, query, case_sensitive) {
+            out.push(CodeSearchMatch { row, range });
+        }
+    }
+    out
+}
+
+/// 纯函数：过滤分支浏览全量文件列表（按路径多词不区分大小写匹配）。
+pub(crate) fn filter_browse_all_files(files: &[BrowseEntry], query: &str) -> Vec<BrowseEntry> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    files
+        .iter()
+        .filter(|entry| path_matches_query(&entry.path, query))
+        .cloned()
+        .collect()
+}
+
 impl RepositoryView {
-    pub(crate) fn render_browse_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 打开并聚焦分支浏览页内代码搜索栏（若当前有单行代码选区则自动预填）。
+    pub(crate) fn open_browse_code_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browse.code_search.open = true;
+        if let Some(selected) = self.browse_selected_single_line_text() {
+            self.browse_code_search.set_value(selected);
+        }
+        self.refresh_browse_code_search(true);
+        window.focus(&self.browse_code_search.focus, cx);
+        cx.notify();
+    }
+
+    /// 切换分支浏览页内代码搜索栏开关。
+    pub(crate) fn toggle_browse_code_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.browse.code_search.open {
+            self.close_browse_code_search();
+            let viewer = match self.browse.view_mode {
+                BrowseViewMode::Content => CodeViewerId::BrowseContent,
+                BrowseViewMode::Diff => CodeViewerId::BrowseDiff,
+            };
+            if let Some(handle) = self.code_viewer_focus_handle(viewer) {
+                window.focus(&handle, cx);
+            }
+            cx.notify();
+        } else {
+            self.open_browse_code_search(window, cx);
+        }
+    }
+
+    /// 关闭页内搜索栏并清理命中高亮。
+    pub(crate) fn close_browse_code_search(&mut self) {
+        self.browse.code_search.open = false;
+        self.browse.code_search.matches.clear();
+        self.browse.code_search.current = 0;
+    }
+
+    /// 切换页内搜索的大小写敏感选项并立即重算命中。
+    pub(crate) fn toggle_browse_code_search_case(&mut self) {
+        self.browse.code_search.case_sensitive = !self.browse.code_search.case_sensitive;
+        self.refresh_browse_code_search(true);
+    }
+
+    /// 左侧文件搜索框内容变化时，在 Tree 模式下按需触发后台全分支文件列表加载。
+    pub(crate) fn on_browse_file_search_changed(&mut self) {
+        if self.browse.list_mode == BrowseListMode::Tree
+            && !self.browse_file_search.value.trim().is_empty()
+        {
+            self.load_browse_all_files();
+        }
+    }
+
+    /// 重新计算当前浏览文件/差异的所有搜索命中；`jump_to_match` 为真时自动滚动到命中处。
+    pub(crate) fn refresh_browse_code_search(&mut self, jump_to_match: bool) {
+        if !self.browse.code_search.open {
+            self.browse.code_search.matches.clear();
+            self.browse.code_search.current = 0;
+            return;
+        }
+        let query = self.browse_code_search.value.clone();
+        let case_sensitive = self.browse.code_search.case_sensitive;
+        let matches = match self.browse.view_mode {
+            BrowseViewMode::Content => self
+                .browse
+                .content
+                .as_deref()
+                .filter(|c| !(c.is_binary && c.lines.is_empty()))
+                .map(|c| {
+                    compute_browse_search_matches(
+                        c.lines.iter().enumerate().map(|(i, l)| (i, l.as_str())),
+                        &query,
+                        case_sensitive,
+                    )
+                })
+                .unwrap_or_default(),
+            BrowseViewMode::Diff => self
+                .browse
+                .diff
+                .as_deref()
+                .filter(|d| !(d.is_binary && d.lines.is_empty()))
+                .map(|d| {
+                    let model =
+                        crate::diff_render_model_for(Some(d), self.browse.diff_headers_expanded);
+                    let first = if self.browse.diff_headers_expanded {
+                        0
+                    } else {
+                        model.header_count
+                    };
+                    compute_browse_search_matches(
+                        d.lines
+                            .iter()
+                            .enumerate()
+                            .skip(first)
+                            .map(|(i, l)| (i, l.content.as_str())),
+                        &query,
+                        case_sensitive,
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        self.browse.code_search.matches = matches;
+        if self.browse.code_search.matches.is_empty() {
+            self.browse.code_search.current = 0;
+        } else if jump_to_match {
+            self.browse.code_search.current = 0;
+            self.scroll_to_browse_search_match();
+        } else if self.browse.code_search.current >= self.browse.code_search.matches.len() {
+            self.browse.code_search.current = 0;
+        }
+    }
+
+    /// 跳转到下一个/上一个搜索命中（循环回绕）。
+    pub(crate) fn navigate_browse_code_search(&mut self, forward: bool) {
+        let len = self.browse.code_search.matches.len();
+        if len == 0 {
+            return;
+        }
+        self.browse.code_search.current = if forward {
+            (self.browse.code_search.current + 1) % len
+        } else {
+            (self.browse.code_search.current + len - 1) % len
+        };
+        self.scroll_to_browse_search_match();
+    }
+
+    /// 将当前浏览内容/差异的虚拟列表滚动到活动搜索命中行居中位置。
+    fn scroll_to_browse_search_match(&self) {
+        let Some(hit) = self
+            .browse
+            .code_search
+            .matches
+            .get(self.browse.code_search.current)
+        else {
+            return;
+        };
+        match self.browse.view_mode {
+            BrowseViewMode::Content => {
+                self.uniform_scroll_handle("browse-content-scroll")
+                    .scroll_to_item(hit.row, ScrollStrategy::Center);
+            }
+            BrowseViewMode::Diff => {
+                let model = crate::diff_render_model_for(
+                    self.browse.diff.as_deref(),
+                    self.browse.diff_headers_expanded,
+                );
+                let visual_row = if model.header_count > 0 {
+                    if self.browse.diff_headers_expanded {
+                        hit.row + 1
+                    } else {
+                        1 + hit.row.saturating_sub(model.header_count)
+                    }
+                } else {
+                    hit.row
+                };
+                self.uniform_scroll_handle("browse-diff-scroll")
+                    .scroll_to_item(visual_row, ScrollStrategy::Center);
+            }
+        }
+    }
+
+    /// 二分查找某数据行的全部搜索命中区间及是否为当前聚焦命中（O(log N)）。
+    pub(crate) fn browse_search_ranges_for_row(&self, row: usize) -> Vec<(Range<usize>, bool)> {
+        if !self.browse.code_search.open || self.browse.code_search.matches.is_empty() {
+            return Vec::new();
+        }
+        let matches = &self.browse.code_search.matches;
+        let start = matches.partition_point(|m| m.row < row);
+        let current = self.browse.code_search.current;
+        let mut out = Vec::new();
+        for (offset, m) in matches[start..].iter().enumerate() {
+            if m.row != row {
+                break;
+            }
+            out.push((m.range.clone(), start + offset == current));
+        }
+        out
+    }
+
+    pub(crate) fn render_browse_view(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         floating_panel()
             .flex()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .child(match self.browse.list_mode {
-                BrowseListMode::Tree => self.render_browse_file_tree(cx).into_any_element(),
-                BrowseListMode::Compare => self.render_browse_compare_files(cx).into_any_element(),
+                BrowseListMode::Tree => self.render_browse_file_tree(window, cx).into_any_element(),
+                BrowseListMode::Compare => {
+                    self.render_browse_compare_files(window, cx).into_any_element()
+                }
             })
             .child(self.render_column_splitter(ResizeTarget::BrowseFiles, cx))
-            .child(self.render_browse_content_area(cx))
+            .child(self.render_browse_content_area(window, cx))
     }
 
-    /// 渲染左侧文件树浏览器。
-    fn render_browse_file_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染左侧文件树浏览器（含全分支文件名/路径搜索）。
+    fn render_browse_file_tree(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let target_display = self
             .browse
             .target
@@ -169,17 +399,46 @@ impl RepositoryView {
             })
             .unwrap_or_default();
 
+        let file_query = self.browse_file_search.value.trim().to_string();
+        let searching_files = !file_query.is_empty();
+        let target_oid = self.browse.target.as_ref().map(|t| t.commit_oid.as_str());
+        let search_results: Arc<Vec<BrowseEntry>> = if searching_files {
+            let matching = self
+                .browse
+                .all_files
+                .as_ref()
+                .filter(|(oid, _)| target_oid == Some(oid.as_str()))
+                .map(|(_, files)| filter_browse_all_files(files, &file_query))
+                .unwrap_or_default();
+            Arc::new(matching)
+        } else {
+            Arc::new(Vec::new())
+        };
+
         // 同一帧的行数和可见项必须共享快照，避免处理器在滚动期间重建整棵树。
-        let rows = Arc::new(flatten_browse_tree(
-            &self.browse.entries_by_dir,
-            &self.browse.expanded,
-        ));
-        let row_count = rows.len().max(1);
+        let rows = if searching_files {
+            Arc::new(Vec::new())
+        } else {
+            Arc::new(flatten_browse_tree(
+                &self.browse.entries_by_dir,
+                &self.browse.expanded,
+            ))
+        };
+        let row_count = if searching_files {
+            search_results.len().max(1)
+        } else {
+            rows.len().max(1)
+        };
         let has_target = self.browse.target.is_some();
-        let content_present = !rows.is_empty();
+        let content_present = if searching_files {
+            !search_results.is_empty()
+        } else {
+            !rows.is_empty()
+        };
         let handle = self.uniform_scroll_handle("browse-tree-scroll");
         let list_handle = handle.clone();
         let rows_snapshot = Arc::clone(&rows);
+        let search_snapshot = Arc::clone(&search_results);
 
         let content = div()
             .id("browse-tree-list")
@@ -196,6 +455,35 @@ impl RepositoryView {
                     "browse-tree-list",
                     row_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        if searching_files {
+                            return range
+                                .map(|index| {
+                                    if search_snapshot.is_empty() {
+                                        let detail = if !has_target {
+                                            khaslana::ui_i18n::text(messages::RESOLVING_REFERENCE)
+                                        } else if this.browse.loading_all_files
+                                            || this.browse.all_files.is_none()
+                                        {
+                                            khaslana::ui_i18n::text(messages::SEARCHING_FILES)
+                                        } else {
+                                            khaslana::ui_i18n::text(messages::NO_MATCHING_FILES)
+                                        };
+                                        return empty_state(
+                                            khaslana::ui_i18n::text(messages::FILE_TREE),
+                                            detail,
+                                        )
+                                        .into_any_element();
+                                    }
+                                    search_snapshot
+                                        .get(index)
+                                        .cloned()
+                                        .map(|entry| {
+                                            this.browse_search_file_row(entry, cx).into_any_element()
+                                        })
+                                        .unwrap_or_else(|| placeholder_row("").into_any_element())
+                                })
+                                .collect::<Vec<_>>();
+                        }
                         range
                             .map(|index| {
                                 if rows_snapshot.is_empty() {
@@ -227,6 +515,15 @@ impl RepositoryView {
                 .min_h(px(0.0)),
             )
             .into_any_element();
+
+        let section_title = if searching_files {
+            khaslana::ui_i18n::format(
+                messages::MATCHING_FILES_COUNT,
+                &[("count", &search_results.len().to_string())],
+            )
+        } else {
+            khaslana::ui_i18n::text(messages::FILE_TREE).to_string()
+        };
 
         div()
             .flex()
@@ -281,9 +578,38 @@ impl RepositoryView {
                     ))),
             )
             .child(
-                panel_section_header(khaslana::ui_i18n::text(messages::FILE_TREE))
+                panel_section_header(section_title)
                     .padding_x(ui_theme::SPACE_4)
                     .build(),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(ui_theme::SPACE_1))
+                    .px(px(ui_theme::SPACE_3))
+                    .py(px(ui_theme::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.input(FieldId::BrowseFileSearch, true, window, cx)),
+                    )
+                    .when(searching_files, |this| {
+                        this.child(
+                            icon_button(
+                                "browse-tree-file-search-clear".into(),
+                                ToolbarIcon::Close,
+                                khaslana::ui_i18n::text(messages::CLEAR_FILE_SEARCH),
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.browse_file_search.clear();
+                                cx.notify();
+                            })),
+                        )
+                    }),
             )
             .child(scrollable_uniform_frame(
                 "browse-tree-scroll",
@@ -293,6 +619,77 @@ impl RepositoryView {
                 content_present,
                 cx,
             ))
+    }
+
+    /// 渲染全分支文件搜索命中的平铺行（文件名 + 弱化相对父目录）。
+    fn browse_search_file_row(
+        &self,
+        entry: BrowseEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_selected = self
+            .browse
+            .selected_file
+            .as_deref()
+            .is_some_and(|selected| selected == Path::new(&entry.path));
+        let is_submodule = entry.kind == BrowseEntryKind::Submodule;
+        let path_for_click = PathBuf::from(&entry.path);
+        let tooltip_path = entry.path.clone();
+        let parent_dir = entry
+            .path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        let icon = if is_submodule { "📦" } else { "📄" };
+        let name_color = if is_submodule {
+            ui_theme::CONTENT_TERTIARY
+        } else {
+            ui_theme::CONTENT_PRIMARY
+        };
+
+        list_row_surface(format!("browse-search-row-{}", entry.path), is_selected)
+            .flex()
+            .flex_none()
+            .w_full()
+            .min_w(px(0.0))
+            .items_center()
+            .gap(px(ui_theme::SPACE_1))
+            .h(px(CHANGE_ROW_HEIGHT))
+            .px(px(ui_theme::SPACE_2))
+            .cursor_pointer()
+            .overflow_hidden()
+            .tooltip(move |_window, cx| tooltip_text(tooltip_path.clone(), cx))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.select_browse_file(path_for_click.clone());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(18.0))
+                    .text_size(px(13.0))
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(rgb(name_color))
+                    .whitespace_nowrap()
+                    .child(entry.name),
+            )
+            .when(!parent_dir.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(ui_theme::TYPE_META))
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(parent_dir),
+                )
+            })
     }
 
     /// 渲染文件树的一行。
@@ -386,8 +783,12 @@ impl RepositoryView {
             )
     }
 
-    /// 渲染右侧内容区域（内容/差异切换 + 视图）。
-    fn render_browse_content_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染右侧内容区域（内容/差异切换 + 页内搜索栏 + 视图）。
+    fn render_browse_content_area(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let show_ai_review = self.browse.list_mode == BrowseListMode::Compare;
         // AI 评审展开时占满右侧区域（替换内容/差异视图），收起时回底部
         // 单行条；生成中也可收起（进度显示在底部条）。
@@ -401,6 +802,9 @@ impl RepositoryView {
             .h_full()
             .bg(rgb(ui_theme::SURFACE_CANVAS))
             .child(self.render_browse_content_header(cx))
+            .when(!ai_review_full && self.browse.code_search.open, |this| {
+                this.child(self.render_browse_code_search_bar(window, cx))
+            })
             .child(if ai_review_full {
                 self.render_ai_review_panel(cx).into_any_element()
             } else {
@@ -422,7 +826,7 @@ impl RepositoryView {
             .child(self.render_encoding_dropdown(EncodingMenuTarget::Browse, cx))
     }
 
-    /// 右侧顶部栏：模式切换 + 编码按钮。
+    /// 右侧顶部栏：模式切换 + 搜索按钮 + 编码按钮。
     fn render_browse_content_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_path = self
             .browse
@@ -458,8 +862,268 @@ impl RepositoryView {
                             .child(self.browse_mode_segment(BrowseViewMode::Content, khaslana::ui_i18n::text(messages::CONTENT), cx))
                             .child(self.browse_mode_segment(BrowseViewMode::Diff, khaslana::ui_i18n::text(messages::DIFF), cx)),
                     )
+                    // 页内代码搜索按钮（Ctrl+F）
+                    .child(self.browse_code_search_toggle_button(cx))
                     // 编码按钮：两种模式都显示
                     .child(self.browse_encoding_button(cx)),
+            )
+    }
+
+    /// 页内搜索开关按钮（位于内容画布工具栏）。
+    fn browse_code_search_toggle_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.browse.code_search.open;
+        let icon_color = if active {
+            ui_theme::PRIMARY
+        } else {
+            ui_theme::CONTENT_SECONDARY
+        };
+        div()
+            .id("browse-code-search-toggle")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(ui_theme::SPACE_2))
+            .py(px(ui_theme::SPACE_1))
+            .rounded(px(ui_theme::RADIUS_XS))
+            .border_1()
+            .border_color(rgb(if active {
+                ui_theme::PRIMARY
+            } else {
+                ui_theme::BORDER_MUTED
+            }))
+            .bg(rgb(if active {
+                ui_theme::PRIMARY_SUBTLE
+            } else {
+                ui_theme::SURFACE_BASE
+            }))
+            .text_color(rgb(icon_color))
+            .text_size(px(ui_theme::TYPE_META))
+            .cursor_pointer()
+            .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
+            .tooltip(|_window, cx| {
+                tooltip_text(khaslana::ui_i18n::text(messages::SEARCH_IN_FILE_TOOLTIP), cx)
+            })
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.toggle_browse_code_search(window, cx);
+            }))
+            .child(toolbar_icon_with_size(ToolbarIcon::Search, icon_color, 13.0, 14.0))
+            .child(khaslana::ui_i18n::text(messages::SEARCH))
+    }
+
+    /// 页内代码/差异搜索条（支持 Enter/Shift+Enter、F3/Shift+F3、大小写切换与 Esc 关闭）。
+    fn render_browse_code_search_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query_empty = self.browse_code_search.value.is_empty();
+        let total = self.browse.code_search.matches.len();
+        let has_matches = total > 0;
+        let case_sensitive = self.browse.code_search.case_sensitive;
+        let counter_text = if query_empty {
+            String::new()
+        } else if has_matches {
+            khaslana::ui_i18n::format(
+                messages::MATCH_COUNTER,
+                &[
+                    ("current", &(self.browse.code_search.current + 1).to_string()),
+                    ("total", &total.to_string()),
+                ],
+            )
+        } else {
+            khaslana::ui_i18n::text(messages::NO_MATCHES).to_string()
+        };
+        let nav_icon_color = if has_matches {
+            ui_theme::CONTENT_PRIMARY
+        } else {
+            ui_theme::CONTENT_TERTIARY
+        };
+
+        div()
+            .id("browse-code-search-bar")
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(ui_theme::SPACE_2))
+            .px(px(ui_theme::SPACE_3))
+            .py(px(ui_theme::SPACE_2))
+            .border_b_1()
+            .border_color(rgb(ui_theme::BORDER_MUTED))
+            .bg(rgb(ui_theme::SURFACE_RAISED))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let control =
+                    event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                let alt = event.keystroke.modifiers.alt;
+                let shift = event.keystroke.modifiers.shift;
+                if key == "escape" && !control && !alt {
+                    this.close_browse_code_search();
+                    let viewer = match this.browse.view_mode {
+                        BrowseViewMode::Content => CodeViewerId::BrowseContent,
+                        BrowseViewMode::Diff => CodeViewerId::BrowseDiff,
+                    };
+                    if let Some(handle) = this.code_viewer_focus_handle(viewer) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if key == "enter"
+                    && shift
+                    && !control
+                    && !alt
+                    && !this.kit_field_has_ime_composition(FieldId::BrowseCodeSearch, window, cx)
+                {
+                    this.navigate_browse_code_search(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if key == "f3" && !control && !alt {
+                    this.navigate_browse_code_search(!shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .max_w(px(340.0))
+                    .child(self.input(FieldId::BrowseCodeSearch, true, window, cx)),
+            )
+            .when(!counter_text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .min_w(px(48.0))
+                        .text_size(px(ui_theme::TYPE_META))
+                        .font_family("Consolas")
+                        .text_color(rgb(if has_matches {
+                            ui_theme::CONTENT_SECONDARY
+                        } else {
+                            ui_theme::DESTRUCTIVE
+                        }))
+                        .child(counter_text),
+                )
+            })
+            .child(
+                div()
+                    .id("browse-code-search-case")
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ui_theme::RADIUS_XS))
+                    .border_1()
+                    .border_color(rgb(if case_sensitive {
+                        ui_theme::PRIMARY
+                    } else {
+                        ui_theme::BORDER_MUTED
+                    }))
+                    .bg(rgb(if case_sensitive {
+                        ui_theme::PRIMARY_SUBTLE
+                    } else {
+                        ui_theme::SURFACE_BASE
+                    }))
+                    .text_size(px(ui_theme::TYPE_META))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if case_sensitive {
+                        ui_theme::PRIMARY
+                    } else {
+                        ui_theme::CONTENT_SECONDARY
+                    }))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
+                    .tooltip(|_window, cx| {
+                        tooltip_text(khaslana::ui_i18n::text(messages::CASE_SENSITIVE), cx)
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_browse_code_search_case();
+                        cx.notify();
+                    }))
+                    .child("Aa"),
+            )
+            .child(
+                div()
+                    .id("browse-code-search-prev")
+                    .flex_none()
+                    .size(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ui_theme::RADIUS_XS))
+                    .when(has_matches, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
+                    })
+                    .tooltip(|_window, cx| {
+                        tooltip_text(khaslana::ui_i18n::text(messages::PREVIOUS_MATCH), cx)
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if has_matches {
+                            this.navigate_browse_code_search(false);
+                            cx.notify();
+                        }
+                    }))
+                    .child(toolbar_icon_with_size(
+                        ToolbarIcon::ArrowUp,
+                        nav_icon_color,
+                        14.0,
+                        16.0,
+                    )),
+            )
+            .child(
+                div()
+                    .id("browse-code-search-next")
+                    .flex_none()
+                    .size(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ui_theme::RADIUS_XS))
+                    .when(has_matches, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(rgb(ui_theme::STATE_HOVER)))
+                    })
+                    .tooltip(|_window, cx| {
+                        tooltip_text(khaslana::ui_i18n::text(messages::NEXT_MATCH), cx)
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if has_matches {
+                            this.navigate_browse_code_search(true);
+                            cx.notify();
+                        }
+                    }))
+                    .child(toolbar_icon_rotated(
+                        ToolbarIcon::ArrowUp,
+                        nav_icon_color,
+                        180.0,
+                    )),
+            )
+            .child(
+                icon_button(
+                    "browse-code-search-close".into(),
+                    ToolbarIcon::Close,
+                    khaslana::ui_i18n::text(messages::CLOSE_SEARCH),
+                    true,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_browse_code_search();
+                    let viewer = match this.browse.view_mode {
+                        BrowseViewMode::Content => CodeViewerId::BrowseContent,
+                        BrowseViewMode::Diff => CodeViewerId::BrowseDiff,
+                    };
+                    if let Some(handle) = this.code_viewer_focus_handle(viewer) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                })),
             )
     }
 
@@ -549,7 +1213,7 @@ impl RepositoryView {
         let content_present = content.is_some();
         let handle = self.uniform_scroll_handle("browse-content-scroll");
         let list_handle = handle.clone();
-        let entity = cx.entity();
+        let focus_handle = self.code_viewer_focus_handle(CodeViewerId::BrowseContent);
 
         let inner_content = div()
             .id("browse-content-list")
@@ -562,74 +1226,36 @@ impl RepositoryView {
             .font_family("Consolas")
             .text_size(px(ui_theme::TYPE_BODY))
             .bg(rgb(ui_theme::SURFACE_BASE))
-            // 内容区是只读代码画布，行选择继续使用拖选；不伪装成文本输入控件。
+            .when_some(focus_handle, |this, handle| this.track_focus(&handle))
+            .key_context("CodeViewer")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.code_viewer_key_down(CodeViewerId::BrowseContent, event, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                    let line_count = this
-                        .browse
-                        .content
-                        .as_ref()
-                        .map(|c| {
-                            if c.is_binary && c.lines.is_empty() {
-                                0
-                            } else {
-                                c.lines.len()
-                            }
-                        })
-                        .unwrap_or(0);
-                    if line_count == 0 {
-                        return;
-                    }
-                    let row = this.browse_row_for_mouse_y(event.position.y, line_count);
-                    this.browse.sel_start = Some(row);
-                    this.browse.sel_end = Some(row);
-                    this.browse.selecting = true;
-                    cx.notify();
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.code_viewer_mouse_down(CodeViewerId::BrowseContent, event, window, cx);
                 }),
             )
-            .on_mouse_move(
-                cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
-                    if !this.browse.selecting {
-                        return;
-                    }
-                    // 按住拖出内容区后释放鼠标时，mouse_up 不会经过本元素，
-                    // selecting 会卡在 true：此后纯 hover 也持续改选区。
-                    // 依赖事件自带的按键状态复位，与滚动条拖拽同一套模式。
-                    if !event.dragging() {
-                        this.browse.selecting = false;
-                        cx.notify();
-                        return;
-                    }
-                    let line_count = this
-                        .browse
-                        .content
-                        .as_ref()
-                        .map(|c| {
-                            if c.is_binary && c.lines.is_empty() {
-                                0
-                            } else {
-                                c.lines.len()
-                            }
-                        })
-                        .unwrap_or(0);
-                    if line_count == 0 {
-                        return;
-                    }
-                    let row = this.browse_row_for_mouse_y(event.position.y, line_count);
-                    if this.browse.sel_end != Some(row) {
-                        this.browse.sel_end = Some(row);
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.code_viewer_mouse_move(
+                    CodeViewerId::BrowseContent,
+                    "browse-content-scroll",
+                    BROWSE_ROW_HEIGHT,
+                    event,
+                    cx,
+                );
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    if this.browse.selecting {
-                        this.browse.selecting = false;
-                        cx.notify();
-                    }
+                cx.listener(|this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(CodeViewerId::BrowseContent, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(CodeViewerId::BrowseContent, cx);
                 }),
             )
             .child(
@@ -683,7 +1309,7 @@ impl RepositoryView {
             )
             .into_any_element();
 
-        let _ = (loading, entity);
+        let _ = loading;
         scrollable_uniform_frame(
             "browse-content-scroll",
             ScrollbarMode::Both,
@@ -694,9 +1320,14 @@ impl RepositoryView {
         )
     }
 
-    /// 渲染一行只读文件内容（带行号 + 语法高亮）。
+    /// 渲染一行只读文件内容（带行号 + 语法高亮 + 搜索高亮 + 字符级光标选区）。
     fn browse_content_line(&self, index: usize, text: String) -> impl IntoElement {
-        let selected = self.browse.is_row_selected(index);
+        let (selection_range, extends_to_eol) = self.code_selection.row_selection(
+            CodeViewerId::BrowseContent,
+            index,
+            text.len(),
+        );
+        let search_ranges = self.browse_search_ranges_for_row(index);
         div()
             .flex()
             .flex_none()
@@ -705,11 +1336,12 @@ impl RepositoryView {
             .items_start()
             .gap_2()
             .h(px(BROWSE_ROW_HEIGHT))
-            .when(selected, |this| this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG)))
+            .cursor_text()
             .child(
                 div()
                     .flex_none()
                     .w(px(40.0))
+                    .cursor_default()
                     .text_size(px(ui_theme::TYPE_META))
                     .text_color(rgb(ui_theme::CONTENT_TERTIARY))
                     .text_align(gpui::TextAlign::Right)
@@ -722,13 +1354,21 @@ impl RepositoryView {
                     .line_height(px(BROWSE_ROW_HEIGHT))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .cursor_text()
                     .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                    .child(crate::ui_helpers::syntax_styled_text(
+                    .child(SelectableCodeText::new(
+                        CodeViewerId::BrowseContent,
+                        index,
                         &text,
                         crate::ui_helpers::syntax_spans_for_line(
                             &self.browse.content_syntax,
                             index,
                         ),
+                        selection_range,
+                        extends_to_eol,
+                        search_ranges,
+                        self.code_selection.paint_seq,
+                        self.code_selection.geometries.clone(),
                     )),
             )
     }

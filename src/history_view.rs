@@ -423,7 +423,11 @@ impl RepositoryView {
                     .pt(px(2.0))
                     .text_size(px(11.0))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(text)
+                    .cursor_text()
+                    .child(gpui_kit::base::SelectableText::new(
+                        format!("history-commit-body-{}", commit.oid),
+                        text,
+                    ))
             }));
 
         // 内容区套用统一的自绘滚动条容器（与其他滚动区域一致的视觉与拖拽交互）。

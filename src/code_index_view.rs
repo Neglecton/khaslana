@@ -250,7 +250,11 @@ impl RepositoryView {
                                 .line_height(px(16.0))
                                 .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                                 .whitespace_normal()
-                                .child(display_config),
+                                .cursor_text()
+                                .child(gpui_kit::base::SelectableText::new(
+                                    "code-index-mcp-startup-command",
+                                    display_config,
+                                )),
                         )
                 })
             })

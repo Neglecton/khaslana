@@ -7,10 +7,11 @@ mod messages;
 //（短 oid + 作者 + 日期 + 摘要）+ 行号列 + 内容列，uniform_list 虚拟渲染，
 // 支持双向滚动条与编码切换；未提交行显示灰色「未提交」徽标。
 
+use crate::ui::code_selection::{CodeViewerId, SelectableCodeText};
 use crate::ui::theme::rgb;
 use gpui::{
-    Context, IntoElement, ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton,
-    MouseDownEvent, div, prelude::*, px, uniform_list,
+    Context, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, ListSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, div, prelude::*, px, uniform_list,
 };
 use khaslana::BlameView;
 
@@ -183,6 +184,7 @@ impl RepositoryView {
         let content_present = view.is_some();
         let handle = self.uniform_scroll_handle("blame-scroll");
         let list_handle = handle.clone();
+        let focus_handle = self.code_viewer_focus_handle(CodeViewerId::Blame);
 
         let inner_content = div()
             .id("blame-list")
@@ -198,6 +200,38 @@ impl RepositoryView {
             // 裁不住圆角，方角底色会盖住面板底部两角，这里显式补上。
             .rounded_b(px(ui_theme::RADIUS_PANEL))
             .bg(rgb(ui_theme::SURFACE_BASE))
+            .when_some(focus_handle, |this, handle| this.track_focus(&handle))
+            .key_context("CodeViewer")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.code_viewer_key_down(CodeViewerId::Blame, event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.code_viewer_mouse_down(CodeViewerId::Blame, event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.code_viewer_mouse_move(
+                    CodeViewerId::Blame,
+                    "blame-scroll",
+                    BLAME_ROW_HEIGHT,
+                    event,
+                    cx,
+                );
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(CodeViewerId::Blame, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.code_viewer_mouse_up(CodeViewerId::Blame, cx);
+                }),
+            )
             .child(
                 uniform_list(
                     "blame-list",
@@ -270,6 +304,7 @@ impl RepositoryView {
             .min_w(px(0.0))
             .items_center()
             .h(px(blame_columns_layout().2))
+            .cursor_text()
             // 未提交行整行以警告色打底，与已提交行明显区分；提交行使用基础 surface。
             .bg(rgb(visual.row_background))
             // 列 1：注释栏（微灰底侧栏）
@@ -281,6 +316,7 @@ impl RepositoryView {
                     .flex()
                     .items_center()
                     .justify_end()
+                    .cursor_default()
                     .w(px(BLAME_LINENO_WIDTH))
                     .h(px(BLAME_ROW_HEIGHT))
                     .pr(px(8.0))
@@ -288,18 +324,34 @@ impl RepositoryView {
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
                     .child((index + 1).to_string()),
             )
-            // 列 3：内容（左内边距与行号隔开；已提交行带语法高亮）
-            .child(
+            // 列 3：内容（左内边距与行号隔开；已提交行带语法高亮，支持光标选区复制）
+            .child({
+                let (selection_range, extends_to_eol) = self.code_selection.row_selection(
+                    CodeViewerId::Blame,
+                    index,
+                    text.len(),
+                );
                 div()
                     .flex_none()
                     .h(px(BLAME_ROW_HEIGHT))
                     .line_height(px(BLAME_ROW_HEIGHT))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .cursor_text()
                     .pl(px(8.0))
                     .text_color(rgb(visual.content_foreground))
-                    .child(crate::ui_helpers::syntax_styled_text(&text, syntax_spans)),
-            )
+                    .child(SelectableCodeText::new(
+                        CodeViewerId::Blame,
+                        index,
+                        &text,
+                        syntax_spans,
+                        selection_range,
+                        extends_to_eol,
+                        Vec::new(),
+                        self.code_selection.paint_seq,
+                        self.code_selection.geometries.clone(),
+                    ))
+            })
     }
 
     /// 注释栏：微灰底侧栏，块首行按「哈希 | 作者 | 日期 | 摘要」固定宽度
@@ -334,6 +386,7 @@ impl RepositoryView {
             .flex()
             .flex_none()
             .items_center()
+            .cursor_default()
             .gap_1()
             .w(px(BLAME_GUTTER_WIDTH))
             .h(px(BLAME_ROW_HEIGHT))

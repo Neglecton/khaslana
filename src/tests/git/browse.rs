@@ -380,3 +380,20 @@ fn browse_file_content_missing_path_errors() {
         .is_err()
     );
 }
+
+#[test]
+fn browse_all_files_returns_sorted_nested_files_for_branch_search() {
+    let (dir, svc) = build_repo();
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let feature = svc
+        .resolve_browse_target(&repo, "feature", BrowseRefKind::LocalBranch)
+        .unwrap();
+
+    let files = svc.browse_all_files(&repo, &feature.commit_oid).unwrap();
+    let paths: Vec<&str> = files.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["README.md", "src/lib.rs", "src/new.rs", "src/types/mod.rs"]
+    );
+    assert!(files.iter().all(|entry| entry.kind == BrowseEntryKind::File));
+}

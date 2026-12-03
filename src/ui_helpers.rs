@@ -709,6 +709,9 @@ pub(crate) fn diff_hunk_action_button(
         .text_color(rgb(ui_theme::PRIMARY))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _event, _window, cx| {
             action(this);
             cx.notify();
@@ -734,6 +737,9 @@ pub(crate) fn diff_hunk_danger_action_button(
         .text_color(rgb(ui_theme::FEEDBACK_ERROR_TEXT))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(ui_theme::FEEDBACK_ERROR_BG)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _event, _window, cx| {
             action(this);
             cx.notify();
@@ -1243,6 +1249,9 @@ pub(crate) fn diff_header_toggle(
         .text_color(rgb(COLOR_TEXT_MUTED))
         .cursor_pointer()
         .hover(|this| this.bg(rgb(COLOR_BLUE_SOFT)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _event, _window, cx| {
             match target {
                 DiffHeaderTarget::Worktree => this.toggle_diff_headers(),
@@ -1417,23 +1426,36 @@ pub(crate) fn diff_line(
     syntax: Option<&[SyntaxSpan]>,
     word_changes: Option<&[Range<usize>]>,
 ) -> impl IntoElement {
-    let (bg, fg, word_bg_token) = match kind {
-        DiffLineKind::Added => (
-            ui_theme::DIFF_ADDED_BG,
-            ui_theme::DIFF_ADDED_TEXT,
-            Some(ui_theme::DIFF_ADDED_WORD_BG),
-        ),
-        DiffLineKind::Removed => (
-            ui_theme::DIFF_REMOVED_BG,
-            ui_theme::DIFF_REMOVED_TEXT,
-            Some(ui_theme::DIFF_REMOVED_WORD_BG),
-        ),
-        DiffLineKind::Header => (ui_theme::DIFF_HEADER_BG, ui_theme::DIFF_HEADER_TEXT, None),
+    let is_hunk_header = kind == DiffLineKind::Header && content.starts_with("@@");
+    let word_bg_token = match kind {
+        DiffLineKind::Added => Some(ui_theme::DIFF_ADDED_WORD_BG),
+        DiffLineKind::Removed => Some(ui_theme::DIFF_REMOVED_WORD_BG),
+        DiffLineKind::Header | DiffLineKind::Context => None,
+    };
+    let syntax = if is_hunk_header { None } else { syntax };
+    let word_changes = if is_hunk_header { None } else { word_changes };
+    let code_el = diff_styled_text(&content, syntax, word_changes, word_bg_token);
+    diff_line_with_element(kind, old_lineno, new_lineno, is_hunk_header, code_el, None)
+}
+
+pub(crate) fn diff_line_with_element(
+    kind: DiffLineKind,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    is_hunk_header: bool,
+    code_element: gpui::AnyElement,
+    gutter_on_mouse_down: Option<
+        Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static>,
+    >,
+) -> impl IntoElement {
+    let (bg, fg) = match kind {
+        DiffLineKind::Added => (ui_theme::DIFF_ADDED_BG, ui_theme::DIFF_ADDED_TEXT),
+        DiffLineKind::Removed => (ui_theme::DIFF_REMOVED_BG, ui_theme::DIFF_REMOVED_TEXT),
+        DiffLineKind::Header => (ui_theme::DIFF_HEADER_BG, ui_theme::DIFF_HEADER_TEXT),
         // 上下文行与差异正文区同底色（`WB_DIFF_SURFACE`），代码区保持平整、
         // 不随面板悬浮感分色；行号列同理，否则 gutter 会出现一条色带。
-        DiffLineKind::Context => (ui_theme::WB_DIFF_SURFACE, ui_theme::CONTENT_PRIMARY, None),
+        DiffLineKind::Context => (ui_theme::WB_DIFF_SURFACE, ui_theme::CONTENT_PRIMARY),
     };
-    let is_hunk_header = kind == DiffLineKind::Header && content.starts_with("@@");
     let old_lineno = old_lineno.map(|line| line.to_string()).unwrap_or_default();
     let new_lineno = new_lineno.map(|line| line.to_string()).unwrap_or_default();
     // hunk 头的行号列与正文同底色，避免与行号列的底色形成色带断裂。
@@ -1442,10 +1464,21 @@ pub(crate) fn diff_line(
     } else {
         ui_theme::WB_DIFF_SURFACE
     };
-    // 语法高亮与词级背景只作用于正文行：文本色来自语法 span，行内变动词用高饱和底色突出，
-    // 整行背景仍按 kind 表达增删语义（GitHub 式）；hunk 头/文件头不受影响。
-    let syntax = if is_hunk_header { None } else { syntax };
-    let word_changes = if is_hunk_header { None } else { word_changes };
+
+    let gutter = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .cursor_default()
+        .when_some(gutter_on_mouse_down, |this, handler| {
+            this.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    handler(event, window, cx);
+                })
+        })
+        .child(diff_lineno(old_lineno, lineno_bg))
+        .child(diff_lineno(new_lineno, lineno_bg))
+        .child(diff_marker(&kind, is_hunk_header, bg));
 
     div()
         .flex()
@@ -1456,6 +1489,7 @@ pub(crate) fn diff_line(
         .line_height(px(DIFF_ROW_HEIGHT))
         .overflow_hidden()
         .items_center()
+        .cursor_text()
         .map(|this| {
             if is_hunk_header {
                 // hunk 分隔行：更明显的底色 + 上下边框，与整体底色拉开层次。
@@ -1468,9 +1502,7 @@ pub(crate) fn diff_line(
                 this.bg(rgb(bg)).text_color(rgb(fg))
             }
         })
-        .child(diff_lineno(old_lineno, lineno_bg))
-        .child(diff_lineno(new_lineno, lineno_bg))
-        .child(diff_marker(&kind, is_hunk_header, bg))
+        .child(gutter)
         .child(
             div()
                 .flex_none()
@@ -1479,6 +1511,7 @@ pub(crate) fn diff_line(
                 .overflow_hidden()
                 .px_2()
                 .whitespace_nowrap()
+                .cursor_text()
                 .map(|this| {
                     if is_hunk_header {
                         // 行号范围渲染为圆角小胶囊，进一步与正文区分。
@@ -1491,7 +1524,7 @@ pub(crate) fn diff_line(
                         this
                     }
                 })
-                .child(diff_styled_text(&content, syntax, word_changes, word_bg_token)),
+                .child(code_element),
         )
 }
 

@@ -250,6 +250,10 @@ theme_tokens! {
     125: WORKFLOW_META => 0x7888A6, 0xA0ADC5;
     126: WORKFLOW_SUCCESS_BG => 0xE5F8EC, 0x173D25;
     127: WORKFLOW_SUCCESS_TEXT => 0x2F9471, 0xA7F3B5;
+    // 代码搜索命中高亮（普通命中与当前聚焦命中，带透明度的 RGBA token 经 rgba() 解析）。
+    141: CODE_SEARCH_MATCH_BG => 0xF59E0B44, 0xF59E0B55;
+    142: CODE_SEARCH_CURRENT_BG => 0xF59E0B99, 0xF59E0BA8;
+    143: CODE_SEARCH_CURRENT_BORDER => 0xD97706, 0xFBBF24;
 }
 
 // ── 主色族 token（受 accent 预设动态控制）─────────────────
