@@ -17,6 +17,19 @@ pub(super) fn conflict_rail_visible(width: f32) -> bool {
     width >= 1100.0
 }
 
+/// 判断当前选中的冲突文件是否允许执行基于 Git 索引的操作（用 IDEA 解决、整文件接受当前/传入）。
+/// 仅当忙碌、未选中或已确认是「仅工作区冲突」（贮藏恢复无索引冲突阶段）时禁用；
+/// 即使内置文本编辑器加载失败进入 `load_errors`，也必须保留 IDEA 与整文件快捷解决入口。
+pub(super) fn conflict_allows_index_actions(
+    busy: bool,
+    selected_path: Option<&str>,
+    view: Option<&ConflictFileView>,
+) -> bool {
+    !busy
+        && selected_path.is_some()
+        && view.is_none_or(|v| v.kind != ConflictFileKind::WorktreeOnly)
+}
+
 fn files_are_resolved(snapshot: Option<&khaslana::RepositorySnapshot>) -> bool {
     snapshot.is_some_and(|s| s.conflicts.is_empty())
 }
@@ -27,9 +40,9 @@ mod tests;
 
 impl RepositoryView {
     pub(super) fn render_conflict_file_actions(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let external = !self.busy && self.conflict_workbench.selected_path.as_ref()
-            .and_then(|path| self.conflict_workbench.files.get(path))
-            .is_some_and(|view| view.kind != ConflictFileKind::WorktreeOnly);
+        let selected_path = self.conflict_workbench.selected_path.as_deref();
+        let view = selected_path.and_then(|path| self.conflict_workbench.files.get(path));
+        let external = conflict_allows_index_actions(self.busy, selected_path, view);
         div().flex().flex_wrap().items_center().justify_end().gap_2()
             .child(settings_command_button("conflict-file-idea", khaslana::ui_i18n::text(messages::RESOLVE_WITH_IDEA), SettingsButtonTone::Primary, external, cx)
                 .min_w(px(0.0)).px(px(10.0)).rounded(px(6.0))
@@ -92,11 +105,16 @@ impl RepositoryView {
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::ACCEPT_BOTH_CURRENT_FIRST), enabled, |this,_,_| this.apply_selected_conflict_resolution(ConflictBlockResolution::BothOursFirst), cx),
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::ACCEPT_BOTH_INCOMING_FIRST), enabled, |this,_,_| this.apply_selected_conflict_resolution(ConflictBlockResolution::BothTheirsFirst), cx),
         ];
+        let index_actions_allowed = conflict_allows_index_actions(
+            self.busy,
+            self.conflict_workbench.selected_path.as_deref(),
+            view,
+        );
         let mut more = vec![
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::SHOW_HIDE_COMMON_ANCESTOR), text, |this,_,_| this.conflict_workbench.show_base = !this.conflict_workbench.show_base, cx),
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::IGNORE_BLOCK_AND_KEEP_CURRENT_RESULT), enabled, |this,_,_| this.ignore_selected_conflict_block(), cx),
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::APPLY_TO_WORKING_TREE), enabled, |this,_,_| this.apply_selected_conflict_draft(false), cx),
-            self.conflict_menu_item(khaslana::ui_i18n::text(messages::RESOLVE_WITH_INTELLIJ_IDEA), view.is_some_and(|v| v.kind != ConflictFileKind::WorktreeOnly) && !self.busy,
+            self.conflict_menu_item(khaslana::ui_i18n::text(messages::RESOLVE_WITH_INTELLIJ_IDEA), index_actions_allowed,
                 |this,_,_| this.resolve_selected_conflict_with_intellij_idea(), cx),
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::UNDO_RESULT_EDIT), enabled, |this,window,cx| this.dispatch_conflict_history(false,window,cx), cx),
             self.conflict_menu_item(khaslana::ui_i18n::text(messages::REDO_RESULT_EDIT), enabled, |this,window,cx| this.dispatch_conflict_history(true,window,cx), cx),
@@ -110,7 +128,7 @@ impl RepositoryView {
                 }
             }, cx));
         }
-        if let Some(path) = self.conflict_workbench.selected_path.clone().filter(|_| view.is_some_and(|v| v.kind != ConflictFileKind::WorktreeOnly)) {
+        if let Some(path) = self.conflict_workbench.selected_path.clone().filter(|_| view.is_none_or(|v| v.kind != ConflictFileKind::WorktreeOnly)) {
             for (label,side) in [(khaslana::ui_i18n::text(messages::ACCEPT_CURRENT_FOR_ENTIRE_FILE),ConflictResolutionSide::Ours),(khaslana::ui_i18n::text(messages::ACCEPT_INCOMING_FOR_ENTIRE_FILE),ConflictResolutionSide::Theirs)] {
                 let path = path.clone();
                 more.push(self.conflict_menu_item(label, !self.busy, move |this,_,_| this.resolve_conflict_with_side(path.clone(), side), cx));
@@ -180,7 +198,7 @@ impl RepositoryView {
         let columns=div().flex().flex_col().flex_1().min_w(px(0.0)).min_h(px(0.0))
             .child(div().h(px(52.0)).flex_none().px_4().flex().flex_col().justify_center().gap_1().bg(rgb(theme::PRIMARY_SUBTLE))
                 .child(div().flex().justify_between().text_size(px(13.0)).text_color(rgb(theme::CONTENT_PRIMARY)).child(khaslana::ui_i18n::text(messages::MERGE_RESULT)).child(div().text_size(px(11.0)).text_color(rgb(theme::PRIMARY)).child(khaslana::ui_i18n::text(messages::EDITABLE))))
-                .child(div().text_size(px(11.0)).text_color(rgb(theme::CONTENT_SECONDARY)).child(khaslana::ui_i18n::text(messages::UTF_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED))))
+                .child(div().text_size(px(11.0)).text_color(rgb(theme::CONTENT_SECONDARY)).child(khaslana::ui_i18n::format(messages::ENCODING_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED, &[("encoding", view.encoding_label())]))))
             .child(self.render_single_conflict_editor());
         let document=if self.conflict_workbench.show_base {
             let base=div().size_full().min_h(px(0.0)).flex().flex_col().border_t_1().border_color(rgb(theme::BORDER_MUTED))

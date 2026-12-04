@@ -1051,6 +1051,7 @@ fn sample_conflict_view(path: &str) -> ConflictFileView {
     ConflictFileView {
         path: path.to_string(),
         kind: ConflictFileKind::Text,
+        encoding: Some("UTF-8".to_string()),
         draft: "main\n".to_string(),
         ours_text: "main\n".to_string(),
         theirs_text: "feature\n".to_string(),

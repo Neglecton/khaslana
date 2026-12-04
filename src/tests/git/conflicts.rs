@@ -597,3 +597,211 @@ fn conflict_sources_keep_original_versions_and_map_after_non_conflicting_inserti
         assert_eq!(&view.theirs_text[block.theirs_start..block.theirs_end], block.theirs);
     }
 }
+
+fn create_bytes_conflict(
+    path: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+) -> (TempDir, Repository, GitService) {
+    let (dir, mut repo, service) = git_support::init_repo();
+    let full = dir.path().join(path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&full, base).unwrap();
+    git_support::commit_all(&repo, "base");
+
+    service
+        .create_branch(&mut repo, &BranchName::new("feature"))
+        .unwrap();
+    service
+        .checkout_branch(&mut repo, &BranchName::new("feature"))
+        .unwrap();
+    fs::write(&full, theirs).unwrap();
+    git_support::commit_all(&repo, "feature");
+
+    service
+        .checkout_branch(&mut repo, &BranchName::new("main"))
+        .unwrap();
+    fs::write(&full, ours).unwrap();
+    git_support::commit_all(&repo, "main");
+
+    let error = service
+        .merge_branch(&mut repo, &BranchName::new("feature"))
+        .unwrap_err();
+    assert!(matches!(error, GitError::Conflicts(_)));
+    (dir, repo, service)
+}
+
+#[test]
+fn gbk_properties_conflict_opens_in_visual_editor_and_saves_in_gbk() {
+    let path = "src/main/resources/config.properties";
+    let base_text = "# 数据库配置\nspring.datasource.url=jdbc:mysql://127.0.0.1:3306/app\ndb.remark=默认库\n";
+    let ours_text = "# 数据库配置\nspring.datasource.url=jdbc:mysql://10.0.0.1:3306/app\ndb.remark=主库\n";
+    let theirs_text = "# 数据库配置\nspring.datasource.url=jdbc:mysql://192.168.1.1:3306/app\ndb.remark=从库\n";
+
+    let (base_bytes, _, base_err) = GB18030.encode(base_text);
+    let (ours_bytes, _, ours_err) = GB18030.encode(ours_text);
+    let (theirs_bytes, _, theirs_err) = GB18030.encode(theirs_text);
+    assert!(!base_err && !ours_err && !theirs_err);
+
+    let (dir, mut repo, service) =
+        create_bytes_conflict(path, &base_bytes, &ours_bytes, &theirs_bytes);
+
+    let mut view = service.conflict_file_view(&repo, Path::new(path)).unwrap();
+    assert_eq!(view.kind, crate::ConflictFileKind::Text);
+    assert_eq!(view.encoding.as_deref(), Some("GB18030/GBK"));
+    assert_eq!(view.ours_text, ours_text);
+    assert_eq!(view.theirs_text, theirs_text);
+    assert_eq!(view.blocks.len(), 1);
+    assert!(view.blocks[0].ours.contains("主库"));
+    assert!(view.blocks[0].theirs.contains("从库"));
+
+    // AI 合并建议读取的 diff3 文本同样应按 GB18030 解码成功。
+    let diff3 = service.conflict_diff3_text(&repo, Path::new(path)).unwrap();
+    assert!(diff3.contains("<<<<<<< OURS"));
+    assert!(diff3.contains("主库"));
+    assert!(diff3.contains("从库"));
+
+    // 应用并解决后，工作区落盘字节必须保持 GB18030 编码，不能悄悄变成 UTF-8。
+    view.apply_block_resolution(0, crate::ConflictBlockResolution::Theirs);
+    let snapshot = service
+        .apply_conflict_draft_and_resolve(&mut repo, Path::new(path), &view.draft)
+        .unwrap();
+    assert!(snapshot.conflicts.is_empty());
+    let written = fs::read(dir.path().join(path)).unwrap();
+    assert_eq!(written, theirs_bytes.as_ref());
+    assert!(std::str::from_utf8(&written).is_err());
+}
+
+#[test]
+fn windows1252_properties_conflict_decodes_and_rejects_unmappable_save() {
+    let path = "config.properties";
+    let base_text = "greeting=café\ncity=Köln\n";
+    let ours_text = "greeting=café\ncity=München\n";
+    let theirs_text = "greeting=café\ncity=Zürich\n";
+
+    let (base_bytes, _, base_err) = WINDOWS_1252.encode(base_text);
+    let (ours_bytes, _, ours_err) = WINDOWS_1252.encode(ours_text);
+    let (theirs_bytes, _, theirs_err) = WINDOWS_1252.encode(theirs_text);
+    assert!(!base_err && !ours_err && !theirs_err);
+
+    let (dir, mut repo, service) =
+        create_bytes_conflict(path, &base_bytes, &ours_bytes, &theirs_bytes);
+
+    let mut view = service.conflict_file_view(&repo, Path::new(path)).unwrap();
+    assert_eq!(view.kind, crate::ConflictFileKind::Text);
+    assert_eq!(view.encoding.as_deref(), Some("windows-1252"));
+    assert_eq!(view.ours_text, ours_text);
+    assert_eq!(view.theirs_text, theirs_text);
+
+    // 写入包含无法用 windows-1252 表示的汉字时，必须拒绝写盘，不能写出 &#xxxx; 实体。
+    let err = service
+        .apply_conflict_draft(&mut repo, Path::new(path), "greeting=café\ncity=北京\n")
+        .unwrap_err();
+    assert!(err.is_message(
+        domain_ui_resources::CONFLICT_DRAFT_CONTAINS_UNMAPPABLE_CHARACTERS_FOR_ENCODING.key
+    ));
+    assert!(err.display_in(crate::language::Language::ZhCn).contains("windows-1252"));
+    assert!(err.display_in(crate::language::Language::En).contains("windows-1252"));
+
+    // 正常选择传入侧后，落盘字节必须与原 windows-1252 一致。
+    view.apply_block_resolution(0, crate::ConflictBlockResolution::Theirs);
+    let snapshot = service
+        .apply_conflict_draft_and_resolve(&mut repo, Path::new(path), &view.draft)
+        .unwrap();
+    assert!(snapshot.conflicts.is_empty());
+    assert_eq!(fs::read(dir.path().join(path)).unwrap(), theirs_bytes.as_ref());
+}
+
+#[test]
+fn big5_conflict_decodes_and_writes_back_in_big5() {
+    let path = "messages.properties";
+    let base_text = "title=中文設定\nmode=預設\n";
+    let ours_text = "title=中文設定\nmode=主要\n";
+    let theirs_text = "title=中文設定\nmode=備援\n";
+
+    let (base_bytes, _, base_err) = BIG5.encode(base_text);
+    let (ours_bytes, _, ours_err) = BIG5.encode(ours_text);
+    let (theirs_bytes, _, theirs_err) = BIG5.encode(theirs_text);
+    assert!(!base_err && !ours_err && !theirs_err);
+
+    let (dir, mut repo, service) =
+        create_bytes_conflict(path, &base_bytes, &ours_bytes, &theirs_bytes);
+
+    let mut view = service.conflict_file_view(&repo, Path::new(path)).unwrap();
+    assert_eq!(view.kind, crate::ConflictFileKind::Text);
+    assert_eq!(view.encoding.as_deref(), Some("Big5"));
+    assert_eq!(view.ours_text, ours_text);
+    assert_eq!(view.theirs_text, theirs_text);
+
+    view.apply_block_resolution(0, crate::ConflictBlockResolution::Ours);
+    service
+        .apply_conflict_draft_and_resolve(&mut repo, Path::new(path), &view.draft)
+        .unwrap();
+    assert_eq!(fs::read(dir.path().join(path)).unwrap(), ours_bytes.as_ref());
+}
+
+#[test]
+fn mixed_utf8_and_gbk_conflict_falls_back_gracefully_and_allows_idea() {
+    let path = "mixed.properties";
+    let base_bytes = b"key=base\n";
+    let ours_bytes = "key=主分支配置\n".as_bytes();
+    let (theirs_bytes, _, err) = GB18030.encode("key=特性分支配置\n");
+    assert!(!err);
+
+    let (dir, mut repo, service) =
+        create_bytes_conflict(path, base_bytes, ours_bytes, &theirs_bytes);
+
+    // 跨编码冲突不应返回 Err 卡死工作台，而应降级为 Unsupported 视图以保留快捷解决与 IDEA。
+    let view = service.conflict_file_view(&repo, Path::new(path)).unwrap();
+    assert_eq!(view.kind, crate::ConflictFileKind::Unsupported);
+    assert!(view.encoding.is_none());
+    let reason = view.fallback_reason.as_deref().unwrap();
+    assert_eq!(
+        crate::ui_i18n::message_key(reason).as_deref(),
+        Some(domain_ui_resources::CONFLICT_TEXT_ENCODING_UNSUPPORTED_USE_EXTERNAL_OR_QUICK_RESOLUTION.key)
+    );
+    assert!(
+        crate::ui_i18n::resolve_in(crate::language::Language::ZhCn, reason)
+            .contains("IntelliJ IDEA")
+    );
+    assert!(
+        crate::ui_i18n::resolve_in(crate::language::Language::En, reason)
+            .contains("IntelliJ IDEA")
+    );
+
+    // AI 合并建议对混编码返回明确本地化错误。
+    let ai_err = service
+        .conflict_diff3_text(&repo, Path::new(path))
+        .unwrap_err();
+    assert!(ai_err.is_message(
+        domain_ui_resources::UNSUPPORTED_CONFLICT_TEXT_ENCODING_AI_MERGE_UNAVAILABLE.key
+    ));
+
+    // IDEA 外部合并直接读写原始字节，跨编码冲突下仍应能正常调用并完成解决。
+    let tool = fake_idea_tool(dir.path(), "copy_theirs");
+    let _env = IdeaEnvGuard::set(&tool);
+    let snapshot = service
+        .resolve_conflict_with_intellij_idea(&mut repo, Path::new(path))
+        .unwrap();
+    assert!(snapshot.conflicts.is_empty());
+    assert_eq!(fs::read(dir.path().join(path)).unwrap(), theirs_bytes.as_ref());
+}
+
+#[test]
+fn non_utf8_worktree_only_stash_conflict_loads_without_utf8_error() {
+    let (dir, repo, service) = git_support::init_repo();
+    let (gbk_markers, _, err) = GB18030.encode(
+        "<<<<<<< Updated upstream\n配置=旧值\n=======\n配置=新值\n>>>>>>> Stashed changes\n",
+    );
+    assert!(!err);
+    fs::write(dir.path().join("config.properties"), &gbk_markers).unwrap();
+
+    let view = service
+        .conflict_file_view(&repo, Path::new("config.properties"))
+        .unwrap();
+    assert_eq!(view.kind, crate::ConflictFileKind::WorktreeOnly);
+    assert!(view.fallback_reason.is_some());
+}

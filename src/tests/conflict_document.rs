@@ -13,6 +13,7 @@ fn view() -> ConflictFileView {
         }
     }).collect();
     ConflictFileView { path: "file.txt".into(), kind: ConflictFileKind::Text,
+        encoding: Some("UTF-8".into()),
         ours_text: draft.clone(), theirs_text: draft.clone(), draft,
         blocks, draft_status: ConflictDraftStatus::Clean, fallback_reason: None }
 }

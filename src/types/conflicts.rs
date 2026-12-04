@@ -82,6 +82,9 @@ impl ConflictBlock {
 pub struct ConflictFileView {
     pub path: String,
     pub kind: ConflictFileKind,
+    /// 文本冲突解码后记录的原文件编码展示标签（如 `"UTF-8"`、`"GB18030/GBK"`），
+    /// 非文本或降级视图为 `None`。
+    pub encoding: Option<String>,
     pub draft: String,
     pub ours_text: String,
     pub theirs_text: String,
@@ -91,6 +94,9 @@ pub struct ConflictFileView {
 }
 
 impl ConflictFileView {
+    pub fn encoding_label(&self) -> &str {
+        self.encoding.as_deref().unwrap_or("UTF-8")
+    }
     pub fn unresolved_block_count(&self) -> usize {
         self.blocks
             .iter()
@@ -366,6 +372,7 @@ mod tests {
         ConflictFileView {
             path: "f".into(),
             kind: ConflictFileKind::Text,
+            encoding: Some("UTF-8".into()),
             draft: "ab".into(),
             ours_text: "a".into(),
             theirs_text: "b".into(),
@@ -420,6 +427,7 @@ mod tests {
         let mut view = ConflictFileView {
             path: "f".into(),
             kind: ConflictFileKind::Text,
+            encoding: Some("UTF-8".into()),
             draft: "AA\nmid\nBB\n".into(),
             ours_text: "AA\nmid\nBB\n".into(),
             theirs_text: "XX\nmid\nBB\n".into(),
@@ -515,6 +523,7 @@ mod tests {
         let mut view = ConflictFileView {
             path: "f".into(),
             kind: ConflictFileKind::Text,
+            encoding: Some("UTF-8".into()),
             draft: "XabY".into(),
             ours_text: String::new(),
             theirs_text: String::new(),

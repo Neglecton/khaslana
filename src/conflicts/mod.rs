@@ -312,17 +312,26 @@ impl RepositoryView {
                 Some(view) => self
                     .render_fallback_conflict_detail(view, cx)
                     .into_any_element(),
-                None => div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(selected_path.as_ref().map(|path|
-                        self.conflict_workbench.load_errors.get(path).map(|e| khaslana::ui_i18n::format(messages::READ_FAILED_E_SELECT_THIS_FILE_AGAIN_TO_RETRY, &[("e", &(e).to_string())]))
-                            .unwrap_or_else(|| khaslana::ui_i18n::text(messages::READING_THREE_WAY_VERSIONS).into()))
-                        .unwrap_or_else(|| khaslana::ui_i18n::text(messages::SELECT_A_CONFLICT_FILE).into()))
-                    .into_any_element(),
+                None => match selected_path
+                    .as_ref()
+                    .and_then(|path| self.conflict_workbench.load_errors.get(path).map(|error| (path.clone(), error.clone())))
+                {
+                    Some((path, error)) => self
+                        .render_conflict_load_error_detail(path, &error, cx)
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .child(if selected_path.is_some() {
+                            khaslana::ui_i18n::text(messages::READING_THREE_WAY_VERSIONS)
+                        } else {
+                            khaslana::ui_i18n::text(messages::SELECT_A_CONFLICT_FILE)
+                        })
+                        .into_any_element(),
+                },
             })
     }
 
@@ -334,6 +343,79 @@ impl RepositoryView {
         self.render_approved_text_conflict(view, cx)
     }
 
+    fn render_conflict_quick_resolution_buttons(
+        &self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let path_for_ours = path.clone();
+        let path_for_theirs = path.clone();
+        let path_for_mark = path;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(self.button(
+                khaslana::ui_i18n::text(messages::CURRENT_VERSION),
+                !self.busy,
+                move |this, _, _| {
+                    this.resolve_conflict_with_side(
+                        path_for_ours.clone(),
+                        ConflictResolutionSide::Ours,
+                    )
+                },
+                cx,
+            ))
+            .child(self.button(
+                khaslana::ui_i18n::text(messages::INCOMING_VERSION),
+                !self.busy,
+                move |this, _, _| {
+                    this.resolve_conflict_with_side(
+                        path_for_theirs.clone(),
+                        ConflictResolutionSide::Theirs,
+                    )
+                },
+                cx,
+            ))
+            .child(self.primary_button(
+                khaslana::ui_i18n::text(messages::MARK_RESOLVED),
+                !self.busy,
+                move |this, _, _| this.mark_conflict_resolved(path_for_mark.clone()),
+                cx,
+            ))
+    }
+
+    fn render_conflict_load_error_detail(
+        &self,
+        path: String,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                    .bg(rgb(ui_theme::SURFACE_SUNKEN))
+                    .text_size(px(ui_theme::TYPE_BODY))
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .child(khaslana::ui_i18n::format(
+                        messages::READ_FAILED_E_SELECT_THIS_FILE_AGAIN_TO_RETRY,
+                        &[("e", &khaslana::ui_i18n::resolve(error))],
+                    )),
+            )
+            .child(self.render_conflict_quick_resolution_buttons(path, cx))
+            .into_any_element()
+    }
+
     fn render_fallback_conflict_detail(
         &self,
         view: &ConflictFileView,
@@ -342,10 +424,15 @@ impl RepositoryView {
         let Some(path) = self.conflict_workbench.selected_path.clone() else {
             return div().into_any_element();
         };
-        let path_for_ours = path.clone();
-        let path_for_theirs = path.clone();
-        let path_for_mark = path.clone();
         let path_for_directory = path.clone();
+        let fallback_text = view
+            .fallback_reason
+            .as_deref()
+            .map(khaslana::ui_i18n::resolve)
+            .unwrap_or_else(|| {
+                khaslana::ui_i18n::text(messages::VISUAL_TEXT_EDITING_IS_NOT_SUPPORTED_FOR_THIS_CONFLICT)
+                    .into()
+            });
 
         div()
             .flex()
@@ -363,11 +450,7 @@ impl RepositoryView {
                     .bg(rgb(ui_theme::SURFACE_SUNKEN))
                     .text_size(px(ui_theme::TYPE_BODY))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(
-                        view.fallback_reason
-                            .clone()
-                            .unwrap_or_else(|| khaslana::ui_i18n::text(messages::VISUAL_TEXT_EDITING_IS_NOT_SUPPORTED_FOR_THIS_CONFLICT).into()),
-                    ),
+                    .child(fallback_text),
             )
             .when(view.kind == ConflictFileKind::WorktreeOnly, |this| {
                 this.child(self.button(
@@ -379,40 +462,9 @@ impl RepositoryView {
                     cx,
                 ))
             })
-            .when(view.kind != ConflictFileKind::WorktreeOnly, |this| this.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(self.button(
-                        khaslana::ui_i18n::text(messages::CURRENT_VERSION),
-                        !self.busy,
-                        move |this, _, _| {
-                            this.resolve_conflict_with_side(
-                                path_for_ours.clone(),
-                                ConflictResolutionSide::Ours,
-                            )
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        khaslana::ui_i18n::text(messages::INCOMING_VERSION),
-                        !self.busy,
-                        move |this, _, _| {
-                            this.resolve_conflict_with_side(
-                                path_for_theirs.clone(),
-                                ConflictResolutionSide::Theirs,
-                            )
-                        },
-                        cx,
-                    ))
-                    .child(self.primary_button(
-                        khaslana::ui_i18n::text(messages::MARK_RESOLVED),
-                        !self.busy,
-                        move |this, _, _| this.mark_conflict_resolved(path_for_mark.clone()),
-                        cx,
-                    )),
-            ))
+            .when(view.kind != ConflictFileKind::WorktreeOnly, |this| {
+                this.child(self.render_conflict_quick_resolution_buttons(path, cx))
+            })
             .into_any_element()
     }
 
@@ -540,7 +592,10 @@ impl RepositoryView {
         let Some(path) = self.conflict_workbench.selected_path.clone() else {
             return;
         };
-        if !self.conflict_workbench.files.contains_key(&path)
+        let Some(view) = self.conflict_workbench.files.get(&path) else {
+            return;
+        };
+        if view.kind == ConflictFileKind::WorktreeOnly
             || self
                 .conflict_workbench
                 .external_merge_auto_opened
