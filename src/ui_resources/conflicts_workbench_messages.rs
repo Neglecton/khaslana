@@ -40,7 +40,7 @@ pub const AI_MERGE_SUGGESTION: UiMessage = UiMessage::new("views.conflicts.workb
 pub const MORE: UiMessage = UiMessage::new("views.conflicts.workbench.more", "更多", "More");
 pub const MERGE_RESULT: UiMessage = UiMessage::new("views.conflicts.workbench.merge_result", "合并结果", "Merge result");
 pub const EDITABLE: UiMessage = UiMessage::new("views.conflicts.workbench.editable", "可编辑", "Editable");
-pub const UTF_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED: UiMessage = UiMessage::new("views.conflicts.workbench.utf_read_only_candidates_only_result_content_is_saved", "UTF-8 · 候选只读 · 实际保存结果内容", "UTF-8 · Read-only candidates · Only result content is saved");
+pub const ENCODING_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED: UiMessage = UiMessage::new("views.conflicts.workbench.encoding_read_only_candidates_only_result_content_is_saved", "{encoding} · 候选只读 · 实际保存结果内容", "{encoding} · Read-only candidates · Only result content is saved");
 pub const COMMON_ANCESTOR_CURRENT_BLOCK_READ_ONLY: UiMessage = UiMessage::new("views.conflicts.workbench.common_ancestor_current_block_read_only", "共同祖先 · 当前块 · 只读", "Common ancestor · Current block · Read-only");
 pub const RESULT_IS_ALWAYS_EDITABLE_CANDIDATES_ARE_NEVER_SAVED_CTRL_Z: UiMessage = UiMessage::new("views.conflicts.workbench.result_is_always_editable_candidates_are_never_saved_ctrl_z", "结果始终可编辑 · 候选不会混入保存内容 · Ctrl+Z 撤销", "Result is always editable · Candidates are never saved · Ctrl+Z Undo");
 pub const APPLY_AND_MARK_RESOLVED: UiMessage = UiMessage::new("views.conflicts.workbench.apply_and_mark_resolved", "应用并标记已解决", "Apply and mark resolved");
@@ -86,7 +86,7 @@ const ALL_MESSAGES: &[UiMessage] = &[
     MORE,
     MERGE_RESULT,
     EDITABLE,
-    UTF_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED,
+    ENCODING_READ_ONLY_CANDIDATES_ONLY_RESULT_CONTENT_IS_SAVED,
     COMMON_ANCESTOR_CURRENT_BLOCK_READ_ONLY,
     RESULT_IS_ALWAYS_EDITABLE_CANDIDATES_ARE_NEVER_SAVED_CTRL_Z,
     APPLY_AND_MARK_RESOLVED,

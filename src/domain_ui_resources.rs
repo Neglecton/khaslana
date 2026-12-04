@@ -145,6 +145,9 @@ pub const RESTORING_THE_STASH_WROTE_CONFLICT_MARKERS_TO_THE_WORKING_TREE_BUT_THE
 pub const THREE_WAY_TEXT_IS_MISSING_FOR_THIS_CONFLICT_USE_THE_QUICK_RESOLUTION_BUTTONS: UiMessage = UiMessage::new("domain.three_way_text_is_missing_for_this_conflict_use_the_quick_resolution_buttons", "该冲突缺少三方文本内容，请使用快捷解决按钮", "Three-way text is missing for this conflict; use the quick resolution buttons");
 pub const THE_TEXT_MERGE_EDITOR_CANNOT_OPEN_THIS_CONFLICT_FILE: UiMessage = UiMessage::new("domain.the_text_merge_editor_cannot_open_this_conflict_file", "该冲突文件不能使用文本合并编辑器", "The text merge editor cannot open this conflict file");
 pub const THIS_CONFLICT_FILE_IS_NOT_UTF_8_TEXT_THE_VISUAL_EDITOR_IS_UNAVAILABLE: UiMessage = UiMessage::new("domain.this_conflict_file_is_not_utf_8_text_the_visual_editor_is_unavailable", "该冲突文件不是 UTF-8 文本，暂不能使用可视化编辑器", "This conflict file is not UTF-8 text; the visual editor is unavailable");
+pub const CONFLICT_TEXT_ENCODING_UNSUPPORTED_USE_EXTERNAL_OR_QUICK_RESOLUTION: UiMessage = UiMessage::new("domain.conflict_text_encoding_unsupported_use_external_or_quick_resolution", "该冲突文件的文本编码无法在内置编辑器中安全解码，请使用 IntelliJ IDEA 或快捷解决按钮", "This conflict file's text encoding cannot be safely decoded in the built-in editor; use IntelliJ IDEA or the quick resolution buttons");
+pub const CONFLICT_DRAFT_CONTAINS_UNMAPPABLE_CHARACTERS_FOR_ENCODING: UiMessage = UiMessage::new("domain.conflict_draft_contains_unmappable_characters_for_encoding", "合并结果包含无法以 {encoding} 编码保存的字符，请修改内容或使用外部工具解决", "The merge result contains characters that cannot be encoded as {encoding}; edit the content or resolve with an external tool");
+pub const UNSUPPORTED_CONFLICT_TEXT_ENCODING_AI_MERGE_UNAVAILABLE: UiMessage = UiMessage::new("domain.unsupported_conflict_text_encoding_ai_merge_unavailable", "该冲突文件的文本编码暂不支持安全解码，无法生成 AI 合并建议", "This conflict file's text encoding cannot be safely decoded; AI merge suggestions are unavailable");
 pub const THE_CONFLICT_STAGE_IS_NO_LONGER_VALID: UiMessage = UiMessage::new("domain.the_conflict_stage_is_no_longer_valid", "冲突阶段已失效", "The conflict stage is no longer valid");
 pub const THE_CONFLICT_VERSION_IS_NOT_UTF_8_TEXT: UiMessage = UiMessage::new("domain.the_conflict_version_is_not_utf_8_text", "冲突版本不是 UTF-8 文本", "The conflict version is not UTF-8 text");
 pub const CANNOT_GENERATE_AI_MERGE_SUGGESTIONS: UiMessage = UiMessage::new("domain.cannot_generate_ai_merge_suggestions", "不能生成 AI 合并建议", "cannot generate AI merge suggestions");
@@ -849,6 +852,9 @@ pub const ALL: &[UiMessage] = &[
     THREE_WAY_TEXT_IS_MISSING_FOR_THIS_CONFLICT_USE_THE_QUICK_RESOLUTION_BUTTONS,
     THE_TEXT_MERGE_EDITOR_CANNOT_OPEN_THIS_CONFLICT_FILE,
     THIS_CONFLICT_FILE_IS_NOT_UTF_8_TEXT_THE_VISUAL_EDITOR_IS_UNAVAILABLE,
+    CONFLICT_TEXT_ENCODING_UNSUPPORTED_USE_EXTERNAL_OR_QUICK_RESOLUTION,
+    CONFLICT_DRAFT_CONTAINS_UNMAPPABLE_CHARACTERS_FOR_ENCODING,
+    UNSUPPORTED_CONFLICT_TEXT_ENCODING_AI_MERGE_UNAVAILABLE,
     THE_CONFLICT_STAGE_IS_NO_LONGER_VALID,
     THE_CONFLICT_VERSION_IS_NOT_UTF_8_TEXT,
     CANNOT_GENERATE_AI_MERGE_SUGGESTIONS,

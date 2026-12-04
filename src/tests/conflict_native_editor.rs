@@ -8,7 +8,7 @@ fn utf16_offsets_never_split_surrogate_pairs() {
 
 fn fixture() -> ConflictFileView {
     let draft=format!("head\nbase\n{}tail\n",(0..80).map(|i|format!("context {i}\n")).collect::<String>());
-    ConflictFileView {path:"file.rs".into(),kind:khaslana::ConflictFileKind::Text,ours_text:draft.clone(),theirs_text:draft.clone(),draft,
+    ConflictFileView {path:"file.rs".into(),kind:khaslana::ConflictFileKind::Text,encoding:Some("UTF-8".into()),ours_text:draft.clone(),theirs_text:draft.clone(),draft,
         blocks:vec![khaslana::ConflictBlock {base:Some("base\n".into()),ours:"ours\n".into(),theirs:"theirs\nextra\n".into(),start:5,end:10,ours_start:5,ours_end:10,theirs_start:5,theirs_end:10,status:ConflictBlockStatus::Unresolved,has_manual_edits:false}],
         draft_status:khaslana::ConflictDraftStatus::Clean,fallback_reason:None}
 }

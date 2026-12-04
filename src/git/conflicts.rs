@@ -3,6 +3,8 @@ use std::fs;
 use std::path::Path;
 use std::str;
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::{BIG5, Encoding, GB18030, GBK, UTF_8, WINDOWS_1252};
 use git2::build::CheckoutBuilder;
 use git2::{ErrorCode, MergeFileOptions, Repository};
 
@@ -29,21 +31,24 @@ impl GitService {
             let workdir = repo
                 .workdir()
                 .ok_or_else(|| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::A_BARE_REPOSITORY_HAS_NO_WORKING_TREE, &[])))?;
-            let content = fs::read_to_string(workdir.join(path))?;
+            let raw = fs::read(workdir.join(path))?;
+            let content = String::from_utf8_lossy(&raw);
             if !super::stash::has_complete_conflict_markers(&content) {
                 return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THIS_FILE_HAS_NO_CONFLICTS, &[("git_path", &format!("{}", git_path))])));
             }
             return Ok(ConflictFileView {
                 path: git_path,
                 kind: ConflictFileKind::WorktreeOnly,
+                encoding: None,
                 draft: String::new(),
                 ours_text: String::new(),
                 theirs_text: String::new(),
                 blocks: Vec::new(),
                 draft_status: ConflictDraftStatus::Clean,
-                fallback_reason: Some(
-                    crate::ui_i18n::text(domain_ui_resources::RESTORING_THE_STASH_WROTE_CONFLICT_MARKERS_TO_THE_WORKING_TREE_BUT_THE_GIT_INDEX_HAS).into(),
-                ),
+                fallback_reason: Some(crate::ui_i18n::encode(
+                    domain_ui_resources::RESTORING_THE_STASH_WROTE_CONFLICT_MARKERS_TO_THE_WORKING_TREE_BUT_THE_GIT_INDEX_HAS,
+                    &[],
+                )),
             });
         }
 
@@ -51,48 +56,74 @@ impl GitService {
             ConflictMergeText::Unsupported => Ok(ConflictFileView {
                 path: git_path,
                 kind: ConflictFileKind::Unsupported,
+                encoding: None,
                 draft: String::new(),
                 ours_text: String::new(),
                 theirs_text: String::new(),
                 blocks: Vec::new(),
                 draft_status: ConflictDraftStatus::Clean,
-                fallback_reason: Some(crate::ui_i18n::text(domain_ui_resources::THREE_WAY_TEXT_IS_MISSING_FOR_THIS_CONFLICT_USE_THE_QUICK_RESOLUTION_BUTTONS).into()),
+                fallback_reason: Some(crate::ui_i18n::encode(
+                    domain_ui_resources::THREE_WAY_TEXT_IS_MISSING_FOR_THIS_CONFLICT_USE_THE_QUICK_RESOLUTION_BUTTONS,
+                    &[],
+                )),
             }),
             ConflictMergeText::Binary => Ok(ConflictFileView {
                 path: git_path,
                 kind: ConflictFileKind::Binary,
+                encoding: None,
                 draft: String::new(),
                 ours_text: String::new(),
                 theirs_text: String::new(),
                 blocks: Vec::new(),
                 draft_status: ConflictDraftStatus::Clean,
-                fallback_reason: Some(crate::ui_i18n::text(domain_ui_resources::THE_TEXT_MERGE_EDITOR_CANNOT_OPEN_THIS_CONFLICT_FILE).into()),
+                fallback_reason: Some(crate::ui_i18n::encode(
+                    domain_ui_resources::THE_TEXT_MERGE_EDITOR_CANNOT_OPEN_THIS_CONFLICT_FILE,
+                    &[],
+                )),
             }),
             ConflictMergeText::Text(merged_bytes) => {
-                let merged_text = str::from_utf8(&merged_bytes).map_err(|_| {
-                    GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THIS_CONFLICT_FILE_IS_NOT_UTF_8_TEXT_THE_VISUAL_EDITOR_IS_UNAVAILABLE, &[]))
-                })?;
-                let (draft, projected_ours, projected_theirs, mut blocks) =
-                    parse_diff3_conflict_text(merged_text)?;
-
                 // diff3 的上下文已经合入两侧非冲突修改，不能冒充原始版本。
                 // 三栏必须从索引 blob 读取原文，再以 diff 行映射定位各冲突块。
                 let conflict = conflict_for_path(&repo.index()?, path)?;
-                let read_side = |entry: Option<&git2::IndexEntry>| -> Result<String> {
-                    let entry = entry.ok_or_else(|| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_CONFLICT_STAGE_IS_NO_LONGER_VALID, &[])))?;
-                    let blob = repo.find_blob(entry.id)?;
-                    str::from_utf8(blob.content())
-                        .map(str::to_owned)
-                        .map_err(|_| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_CONFLICT_VERSION_IS_NOT_UTF_8_TEXT, &[])))
+                let read_stage_bytes = |entry: Option<&git2::IndexEntry>| -> Result<Vec<u8>> {
+                    let entry = entry.ok_or_else(|| {
+                        GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                            domain_ui_resources::THE_CONFLICT_STAGE_IS_NO_LONGER_VALID,
+                            &[],
+                        ))
+                    })?;
+                    Ok(repo.find_blob(entry.id)?.content().to_vec())
                 };
-                let ours_text = read_side(conflict.our.as_ref())?;
-                let theirs_text = read_side(conflict.their.as_ref())?;
+                let ancestor_bytes = read_stage_bytes(conflict.ancestor.as_ref())?;
+                let ours_bytes = read_stage_bytes(conflict.our.as_ref())?;
+                let theirs_bytes = read_stage_bytes(conflict.their.as_ref())?;
+
+                // 编码探测以三方原始 blob 为准，保证与保存回写时的探测结果严格一致；
+                // 若无法安全无损解码（如混编码冲突），返回降级视图而非 Err，保留 IDEA 与整文件解决入口。
+                let Some(encoding) = detect_conflict_text_encoding(&[
+                    &ancestor_bytes,
+                    &ours_bytes,
+                    &theirs_bytes,
+                ]) else {
+                    return Ok(encoding_fallback_conflict_view(git_path));
+                };
+                let (Some(merged_text), Some(ours_text), Some(theirs_text)) = (
+                    decode_conflict_bytes_lossless(&merged_bytes, encoding),
+                    decode_conflict_bytes_lossless(&ours_bytes, encoding),
+                    decode_conflict_bytes_lossless(&theirs_bytes, encoding),
+                ) else {
+                    return Ok(encoding_fallback_conflict_view(git_path));
+                };
+
+                let (draft, projected_ours, projected_theirs, mut blocks) =
+                    parse_diff3_conflict_text(&merged_text)?;
                 side_ranges::map_side_ranges(&projected_ours, &ours_text, &mut blocks, true)?;
                 side_ranges::map_side_ranges(&projected_theirs, &theirs_text, &mut blocks, false)?;
 
                 Ok(ConflictFileView {
                     path: git_path,
                     kind: ConflictFileKind::Text,
+                    encoding: Some(conflict_encoding_label(encoding).to_string()),
                     draft,
                     ours_text,
                     theirs_text,
@@ -112,9 +143,16 @@ impl GitService {
             ConflictMergeText::Unsupported => Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THREE_WAY_TEXT_IS_MISSING_FOR_THIS_CONFLICT_AI_MERGE_SUGGESTIONS_ARE_UNAVAILABLE, &[]))),
             ConflictMergeText::Binary => Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::BINARY_CONFLICT_FILES_DO_NOT_SUPPORT_AI_MERGE_SUGGESTIONS_USE_THE_QUICK_RESOLUTION_BU, &[]))),
             ConflictMergeText::Text(bytes) => {
-                str::from_utf8(&bytes).map(str::to_string).map_err(|_| {
-                    GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THIS_CONFLICT_FILE_IS_NOT_UTF_8_TEXT_AI_MERGE_SUGGESTIONS_ARE_UNAVAILABLE, &[]))
-                })
+                let conflict = conflict_for_path(&repo.index()?, path)?;
+                let encoding = detect_conflict_stage_encoding(repo, &conflict)?;
+                encoding
+                    .and_then(|enc| decode_conflict_bytes_lossless(&bytes, enc))
+                    .ok_or_else(|| {
+                        GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                            domain_ui_resources::UNSUPPORTED_CONFLICT_TEXT_ENCODING_AI_MERGE_UNAVAILABLE,
+                            &[],
+                        ))
+                    })
             }
         }
     }
@@ -128,8 +166,9 @@ impl GitService {
         ensure_worktree_relative_path(path, crate::ui_i18n::text(domain_ui_resources::CANNOT_APPLY_THE_CONFLICT_DRAFT))?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::APPLYING_CONFLICT_DRAFT).into()));
-        conflict_for_path(&repo.index()?, path)?;
-        write_conflict_draft(repo, path, draft)?;
+        let conflict = conflict_for_path(&repo.index()?, path)?;
+        let encoding = detect_conflict_stage_encoding(repo, &conflict)?.unwrap_or(UTF_8);
+        write_conflict_draft_with_encoding(repo, path, draft, encoding)?;
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::text(domain_ui_resources::CONFLICT_DRAFT_APPLIED_TO_THE_WORKING_TREE).into()));
         self.snapshot_after_operation(repo)
@@ -144,8 +183,9 @@ impl GitService {
         ensure_worktree_relative_path(path, crate::ui_i18n::text(domain_ui_resources::CANNOT_APPLY_AND_RESOLVE_THE_CONFLICT))?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::APPLYING_RESULT_AND_MARKING_CONFLICT_AS_RESOLVED).into()));
-        conflict_for_path(&repo.index()?, path)?;
-        write_conflict_draft(repo, path, draft)?;
+        let conflict = conflict_for_path(&repo.index()?, path)?;
+        let encoding = detect_conflict_stage_encoding(repo, &conflict)?.unwrap_or(UTF_8);
+        write_conflict_draft_with_encoding(repo, path, draft, encoding)?;
         let snapshot = self.mark_conflict_resolved_inner(repo, path)?;
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::text(domain_ui_resources::CONFLICT_RESULT_APPLIED_AND_MARKED_AS_RESOLVED).into()));
@@ -339,8 +379,218 @@ fn diff3_merge_text(repo: &Repository, path: &Path) -> Result<ConflictMergeText>
     Ok(ConflictMergeText::Text(merged.content().to_vec()))
 }
 
-fn write_conflict_draft(repo: &Repository, path: &Path, draft: &str) -> Result<()> {
-    write_conflict_result_bytes(repo, path, draft.as_bytes())
+fn encoding_fallback_conflict_view(git_path: String) -> ConflictFileView {
+    ConflictFileView {
+        path: git_path,
+        kind: ConflictFileKind::Unsupported,
+        encoding: None,
+        draft: String::new(),
+        ours_text: String::new(),
+        theirs_text: String::new(),
+        blocks: Vec::new(),
+        draft_status: ConflictDraftStatus::Clean,
+        fallback_reason: Some(crate::ui_i18n::encode(
+            domain_ui_resources::CONFLICT_TEXT_ENCODING_UNSUPPORTED_USE_EXTERNAL_OR_QUICK_RESOLUTION,
+            &[],
+        )),
+    }
+}
+
+fn conflict_encoding_label(encoding: &'static Encoding) -> &'static str {
+    if encoding == UTF_8 {
+        "UTF-8"
+    } else if encoding == GB18030 || encoding == GBK {
+        "GB18030/GBK"
+    } else if encoding == BIG5 {
+        "Big5"
+    } else {
+        encoding.name()
+    }
+}
+
+fn detect_conflict_stage_encoding(
+    repo: &Repository,
+    conflict: &git2::IndexConflict,
+) -> Result<Option<&'static Encoding>> {
+    let mut blobs = Vec::with_capacity(3);
+    for entry in [&conflict.ancestor, &conflict.our, &conflict.their]
+        .into_iter()
+        .flatten()
+    {
+        if entry.mode != 0 && !entry.id.is_zero() {
+            blobs.push(repo.find_blob(entry.id)?.content().to_vec());
+        }
+    }
+    if blobs.is_empty() {
+        return Ok(Some(UTF_8));
+    }
+    let samples: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+    Ok(detect_conflict_text_encoding(&samples))
+}
+
+/// 识别带有强烈 UTF-8 特征的非 ASCII 样本，避免一侧 UTF-8、另一侧传统编码的
+/// 混编码冲突被强行按传统编码解码成乱码。
+fn has_strong_utf8_signal(bytes: &[u8]) -> bool {
+    if bytes.is_ascii() {
+        return false;
+    }
+    let Ok(text) = str::from_utf8(bytes) else {
+        return false;
+    };
+    text.starts_with('\u{FEFF}')
+        || text.chars().any(|ch| ch >= '\u{0800}')
+        || text.chars().filter(|ch| !ch.is_ascii()).count() >= 3
+}
+
+/// 严格解码并校验无损回写能力：不能出现 U+FFFD，且重新编码时不能产生不可映射字符。
+fn decode_conflict_bytes_lossless(bytes: &[u8], encoding: &'static Encoding) -> Option<String> {
+    if encoding == UTF_8 {
+        return str::from_utf8(bytes).ok().map(str::to_owned);
+    }
+    if encoding.output_encoding() != encoding {
+        return None;
+    }
+    let decoded = encoding.decode_without_bom_handling_and_without_replacement(bytes)?;
+    let (_, _, had_unmappable) = encoding.encode(&decoded);
+    if had_unmappable {
+        return None;
+    }
+    Some(decoded.into_owned())
+}
+
+fn all_samples_lossless(samples: &[&[u8]], encoding: &'static Encoding) -> bool {
+    samples
+        .iter()
+        .all(|bytes| decode_conflict_bytes_lossless(bytes, encoding).is_some())
+}
+
+/// 统计双高字节（>= 0xA1, >= 0xA1）解码为 CJK 汉字或中文标点的数量。
+/// 仅在已确认无损解码的前提下调用，用于把仅含少量中文的配置文件从 chardetng
+/// 默认回退的 Windows-1252 中区分出来，同时不误判德/法语重音字母（如 `ü` + `n`）。
+fn double_high_byte_cjk_score(samples: &[&[u8]], encoding: &'static Encoding) -> usize {
+    let mut score = 0usize;
+    for &bytes in samples {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            if b0 < 0x80 {
+                i += 1;
+                continue;
+            }
+            if encoding == GB18030
+                && i + 3 < bytes.len()
+                && (0x30..=0x39).contains(&bytes[i + 1])
+            {
+                i += 4;
+                continue;
+            }
+            if i + 1 < bytes.len() {
+                if b0 >= 0xA1
+                    && bytes[i + 1] >= 0xA1
+                    && let Some(decoded) =
+                        encoding.decode_without_bom_handling_and_without_replacement(&bytes[i..i + 2])
+                    && decoded.chars().count() == 1
+                    && decoded.chars().all(|ch| {
+                        matches!(
+                            ch as u32,
+                            0x3000..=0x303F
+                                | 0x3400..=0x4DBF
+                                | 0x4E00..=0x9FFF
+                                | 0xF900..=0xFAFF
+                                | 0xFF00..=0xFFEF
+                        )
+                    })
+                {
+                    score += 1;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    score
+}
+
+fn detect_conflict_text_encoding(samples: &[&[u8]]) -> Option<&'static Encoding> {
+    if samples.iter().all(|bytes| str::from_utf8(bytes).is_ok()) {
+        return Some(UTF_8);
+    }
+    if samples.iter().any(|bytes| has_strong_utf8_signal(bytes)) {
+        return None;
+    }
+
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    for &bytes in samples {
+        detector.feed(bytes, false);
+    }
+    detector.feed(&[], true);
+    let guessed = detector.guess(None, Utf8Detection::Deny);
+
+    if guessed == GB18030 || guessed == GBK {
+        if all_samples_lossless(samples, GB18030) {
+            return Some(GB18030);
+        }
+    } else if guessed == BIG5 {
+        if all_samples_lossless(samples, BIG5) {
+            return Some(BIG5);
+        }
+    } else if guessed == WINDOWS_1252 || guessed == UTF_8 {
+        let gb18030_score = if all_samples_lossless(samples, GB18030) {
+            double_high_byte_cjk_score(samples, GB18030)
+        } else {
+            0
+        };
+        let big5_score = if all_samples_lossless(samples, BIG5) {
+            double_high_byte_cjk_score(samples, BIG5)
+        } else {
+            0
+        };
+        if gb18030_score >= big5_score && gb18030_score > 0 {
+            return Some(GB18030);
+        }
+        if big5_score > 0 {
+            return Some(BIG5);
+        }
+        if guessed == WINDOWS_1252 && all_samples_lossless(samples, WINDOWS_1252) {
+            return Some(WINDOWS_1252);
+        }
+    } else if all_samples_lossless(samples, guessed) {
+        return Some(guessed);
+    }
+
+    for fallback in [GB18030, BIG5] {
+        if all_samples_lossless(samples, fallback)
+            && double_high_byte_cjk_score(samples, fallback) > 0
+        {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn encode_conflict_draft(draft: &str, encoding: &'static Encoding) -> Result<Vec<u8>> {
+    if encoding == UTF_8 {
+        return Ok(draft.as_bytes().to_vec());
+    }
+    let (encoded, _, had_unmappable) = encoding.encode(draft);
+    if had_unmappable {
+        return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+            domain_ui_resources::CONFLICT_DRAFT_CONTAINS_UNMAPPABLE_CHARACTERS_FOR_ENCODING,
+            &[("encoding", conflict_encoding_label(encoding))],
+        )));
+    }
+    Ok(encoded.into_owned())
+}
+
+fn write_conflict_draft_with_encoding(
+    repo: &Repository,
+    path: &Path,
+    draft: &str,
+    encoding: &'static Encoding,
+) -> Result<()> {
+    let encoded = encode_conflict_draft(draft, encoding)?;
+    write_conflict_result_bytes(repo, path, &encoded)
 }
 
 fn write_conflict_result_bytes(repo: &Repository, path: &Path, result: &[u8]) -> Result<()> {
