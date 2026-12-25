@@ -68,6 +68,7 @@ impl GitService {
         annotated: &AnnotatedCommit<'_>,
         label: &str,
     ) -> Result<()> {
+        super::preflight_worktree_write(repo)?;
         self.ensure_clean_for_merge(repo)?;
         let (analysis, _preference) = repo.merge_analysis(&[annotated])?;
 
@@ -112,6 +113,8 @@ impl GitService {
         if !merge_in_progress(repo) {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::NO_MERGE_IS_CURRENTLY_IN_PROGRESS, &[])));
         }
+        // GitService::commit 在合并状态下走此分支，也必须先验证仓库和 HEAD。
+        super::checked_head(repo)?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::COMPLETING_MERGE).into()));
         let mut merge_head_ids = Vec::new();
@@ -132,6 +135,7 @@ impl GitService {
 
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::ABORTING_MERGE).into()));
+        super::preflight_worktree_write(repo)?;
         let head = repo.head()?.peel_to_commit()?;
         reset_preserving_locked_directories(repo, head.as_object(), ResetType::Hard)?;
         drop(head);
@@ -170,6 +174,7 @@ impl GitService {
         if index.has_conflicts() {
             return Err(GitError::Conflicts(self.conflicts(repo)?));
         }
+        super::submodule::check_index(repo)?;
         let tree_id = index.write_tree()?;
         if merge_head_ids.is_empty() {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::MERGE_STATE_IS_MISSING_MERGE_HEAD_CANNOT_COMPLETE_THE_MERGE, &[])));
@@ -212,7 +217,9 @@ pub(super) fn merge_message(repo: &Repository) -> Option<String> {
 }
 
 fn fast_forward(repo: &Repository, annotated: &AnnotatedCommit<'_>) -> Result<()> {
-    let refname = repo.head()?.name().map_err(GitError::from)?.to_string();
+    let head = repo.head()?;
+    super::open_config::check_resolved_branch(repo, &head)?;
+    let refname = head.name().map_err(GitError::from)?.to_string();
     let target = repo.find_object(annotated.id(), None)?;
     let mut checkout = CheckoutBuilder::new();
     checkout.safe();

@@ -87,6 +87,7 @@ impl ReviewIndex {
     ) -> Result<String> {
         let args: Value = serde_json::from_str(arguments)
             .map_err(|error| GitError::Message(index_format!(language, "参数解析失败：{error}", "Failed to parse arguments: {error}")))?;
+        let oid = crate::git::object_id::full_oid(repo.object_format(), &self.commit)?;
         let db = self.ensure(cancelled, language)?;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = (args["limit"].as_u64().unwrap_or(15) as usize).clamp(1, 50);
@@ -118,7 +119,6 @@ impl ReviewIndex {
                         .map_err(|error| GitError::Message(error.to_string()))?;
                     value.as_object_mut().unwrap().remove("callers");
                     value.as_object_mut().unwrap().remove("callees");
-                    let oid = git2::Oid::from_str(&self.commit)?;
                     let tree = repo.find_commit(oid)?.tree()?;
                     let entry = tree.get_path(std::path::Path::new(&detail.file_path))?;
                     let blob = repo.find_blob(entry.id())?;
@@ -188,7 +188,7 @@ impl ReviewIndex {
             }
             _ => return Err(GitError::Message(index_format!(language, "未知索引工具 {name}", "Unknown index tool {name}"))),
         };
-        value["target_commit"] = json!(self.commit);
+        value["target_commit"] = json!(oid.to_string());
         value["coverage_note"] = json!(
             localized(language, "索引与源码均对应 target_commit；解析和调用关系是尽力推断。部分覆盖时回读目标提交源码，不能把空结果当作不存在。", "Index and source both correspond to target_commit. Parsing and call edges are best-effort. Read target-commit source for partial coverage; empty results do not prove absence.")
         );

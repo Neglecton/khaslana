@@ -16,8 +16,15 @@ use super::store::{CodeIndexMeta, CodeIndexStore, open_read_only_if_exists};
 use super::{Extractor, MAX_INDEX_FILES, PARSE_MAX_BYTES};
 use crate::types::Result;
 
+// 目录名和快照元数据只使用已确认存在的提交。旧缓存命中也不能跳过对象检查。
+fn review_commit(repo_path: &Path, commit: &str) -> Result<git2::Oid> {
+    let repo = crate::GitService::open_repository(repo_path)?;
+    let oid = crate::git::object_id::full_oid(repo.object_format(), commit)?;
+    Ok(repo.find_commit(oid)?.id())
+}
+
 pub fn commit_index_path(data_dir: &Path, repo_path: &Path, commit: &str) -> Result<PathBuf> {
-    let oid = git2::Oid::from_str(commit).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::INVALID_REVIEW_COMMIT, &[("error", &format!("{}", error))])))?;
+    let oid = review_commit(repo_path, commit)?;
     let path = data_dir
         .join("code-index-snapshots")
         .join(crate::ai::review_store::repo_key(
@@ -37,6 +44,8 @@ pub fn ensure_commit_index(
     cancelled: &AtomicBool,
 ) -> Result<bool> {
     if cancelled.load(Ordering::Relaxed) { return Ok(false); }
+    let canonical = review_commit(repo_path, commit)?.to_string();
+    let commit = canonical.as_str();
     // 已有快照的只读复用不必排队等待其他仓库的全量任务。
     if commit_index_ready(repo_path, commit, db_path)? { return Ok(!cancelled.load(Ordering::Relaxed)); }
     // 同提交并发评审共用建库锁；只串行化快照构建，不占用 Git 工作区锁。
@@ -94,8 +103,8 @@ fn build_commit_index(
     db_path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<bool> {
-    let repo = git2::Repository::open(repo_path)?;
-    let oid = git2::Oid::from_str(commit).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::INVALID_REVIEW_COMMIT, &[("error", &format!("{}", error))])))?;
+    let repo = crate::GitService::open_repository(repo_path)?;
+    let oid = crate::git::object_id::full_oid(repo.object_format(), commit)?;
     let tree = repo.find_commit(oid)?.tree()?;
     let mut files = Vec::new();
     let mut parsed = Vec::new();

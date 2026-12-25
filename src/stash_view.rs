@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ui::theme::rgb;
-use git2::Repository;
 use gpui::{Context, IntoElement, ListSizingBehavior, Window, div, prelude::*, px, uniform_list};
 use khaslana::{FileDiff, StashFileChange};
 
@@ -207,7 +206,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = khaslana::GitService::open_repository(repo_path)?;
                 let files = service.stash_files(&repo, &stash_oid)?;
                 perf_log(
                     "stash.files",
@@ -287,7 +286,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = khaslana::GitService::open_repository(repo_path)?;
                 let diff = service.stash_file_diff_with_options(
                     &repo,
                     &stash_oid,

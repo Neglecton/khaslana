@@ -9,7 +9,7 @@
 use crate::*;
 // 复用 repository_operations 挂载的操作反馈资源，避免重复编译同一文件。
 use crate::repository_operations::feedback_messages;
-use khaslana::ui_i18n::{encode, format, text_in, format_in};
+use khaslana::ui_i18n::{encode, format};
 use khaslana::{OperationEvent, ProgressEmitter, RepoPath};
 
 #[cfg(test)]
@@ -38,28 +38,6 @@ pub(crate) struct CloneTask {
     /// 用户已请求取消：终态事件据此静默收尾，不弹错误。
     pub(crate) cancelled: bool,
     pub(crate) cancel_flag: Arc<AtomicBool>,
-    /// 失败时刻目标目录是否存在（残留）：重试只清理本任务产生的残留，
-    /// 失败后外部新建的同名目录受 TARGET_EXISTS 保护，不得删除。
-    pub(crate) leftover_at_failure: bool,
-}
-
-/// 重试前的残留清理决策（纯函数，便于回归测试）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CloneRetryCleanup {
-    /// 目录是本任务失败留下的残留：重试前删除。
-    RemoveLeftover,
-    /// 目录不存在：直接克隆。
-    NoCleanup,
-    /// 失败时不存在、现在却存在：外部新建内容，禁止删除，按目标已存在报错。
-    BlockTargetExists,
-}
-
-pub(crate) fn clone_retry_cleanup(leftover_at_failure: bool, exists_now: bool) -> CloneRetryCleanup {
-    match (leftover_at_failure, exists_now) {
-        (_, false) => CloneRetryCleanup::NoCleanup,
-        (true, true) => CloneRetryCleanup::RemoveLeftover,
-        (false, true) => CloneRetryCleanup::BlockTargetExists,
-    }
 }
 
 /// 克隆进度桥：与 `TabProgress` 不同，不写 tab status，数字保留给进度条。
@@ -91,20 +69,6 @@ impl ProgressEmitter for CloneProgressEmitter {
             &self.tx,
             UiEvent::CloneProgress { task_id: self.task_id, message, done, total },
         );
-    }
-}
-
-/// 尽力清理失败/取消留下的半成品目录。
-///
-/// 调用前提：目标目录在首次发起克隆前不存在（表单 TARGET_EXISTS 校验），
-/// 因此现存的目录只能是本任务产生的残留。这不是对已打开仓库的工作区操作，
-/// 不走 worktree_compat 包装；删除失败（如 Windows 文件占用）仅记录日志，
-/// 重试路径会再次尝试并把失败原因报给用户。
-fn cleanup_partial_clone(path: &Path) {
-    if path.exists()
-        && let Err(err) = std::fs::remove_dir_all(path)
-    {
-        tracing::warn!("清理克隆残留目录失败 {}: {err}", path.display());
     }
 }
 
@@ -156,15 +120,13 @@ impl RepositoryView {
             error: None,
             cancelled: false,
             cancel_flag: cancel_flag.clone(),
-            leftover_at_failure: false,
         });
         self.last_error = None;
         // 克隆弹窗保持打开，渲染随任务状态切到进度态；不 close_popups。
-        self.spawn_clone_attempt(id, url, path, options, cancel_flag, false);
+        self.spawn_clone_attempt(id, url, path, options, cancel_flag);
     }
 
-    /// 失败后就地重试：分配新任务 id（旧_attempt 的迟到事件按 id 丢弃），
-    /// 先按残留决策清理目标目录再重新克隆。
+    /// 重试分配新 id，旧任务的迟到事件不影响本次克隆。
     pub(crate) fn retry_clone(&mut self) {
         let Some(task) = self.clone_task.as_ref() else {
             return;
@@ -175,8 +137,7 @@ impl RepositoryView {
         let url = task.url.clone();
         let path = task.path.clone();
         let options = task.options;
-        let cleanup = clone_retry_cleanup(task.leftover_at_failure, path.exists());
-        if cleanup == CloneRetryCleanup::BlockTargetExists {
+        if path.exists() {
             if let Some(task) = self.clone_task.as_mut() {
                 task.error = Some(encode(feedback_messages::TARGET_EXISTS, &[]));
             }
@@ -194,17 +155,9 @@ impl RepositoryView {
             task.error = None;
             task.cancelled = false;
             task.cancel_flag = cancel_flag.clone();
-            task.leftover_at_failure = false;
         }
         self.last_error = None;
-        self.spawn_clone_attempt(
-            id,
-            url,
-            path,
-            options,
-            cancel_flag,
-            cleanup == CloneRetryCleanup::RemoveLeftover,
-        );
+        self.spawn_clone_attempt(id, url, path, options, cancel_flag);
     }
 
     /// 取消克隆（进行中关闭弹窗/Esc/取消按钮）。
@@ -222,16 +175,9 @@ impl RepositoryView {
         }
     }
 
-    /// 失败后用户关闭弹窗放弃重试：释放任务槽并尽力清理残留目录。
-    /// 弹窗本体的关闭（置空 active_dialog、焦点恢复）由 close_dialog 常规路径完成。
+    /// 临时目录由后台任务持有，失败时出现在目标位置的内容不能视作残留。
     pub(crate) fn dismiss_failed_clone(&mut self) {
-        let Some(task) = self.clone_task.take() else {
-            return;
-        };
-        if task.leftover_at_failure && task.path.exists() {
-            let path = task.path;
-            self.tasks.spawn(TaskKind::Short, move || cleanup_partial_clone(&path));
-        }
+        self.clone_task = None;
     }
 
     fn spawn_clone_attempt(
@@ -241,49 +187,29 @@ impl RepositoryView {
         path: PathBuf,
         options: khaslana::CloneOptions,
         cancel_flag: Arc<AtomicBool>,
-        cleanup_leftover: bool,
     ) {
         let service = self.service_for_clone(task_id, cancel_flag.clone());
         let tx = self.tx.clone();
-        // 错误文案语言在任务启动时快照，后台不重读全局语言偏好。
         let language = self.ui_language;
         self.tasks.spawn(TaskKind::Long, move || {
-            if cleanup_leftover && path.exists() {
-                if let Err(err) = std::fs::remove_dir_all(&path) {
-                    let error = format_in(
-                        language,
-                        feedback_messages::CLONE_CLEANUP_FAILED,
-                        &[("error", &err.to_string())],
-                    );
-                    send_ui_event(&tx, UiEvent::CloneFailed { task_id, error, cancelled: false });
-                    return;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                service.clone_repo_with_options(&url, &RepoPath::new(path), options)
+            }))
+            .map_err(tasks::panic_message)
+            .and_then(|result| result.map_err(|err| match err {
+                khaslana::GitError::Localized(message) => {
+                    let args: Vec<_> = message.args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    encode(message.message, &args)
                 }
-            }
-            let result =
-                service.clone_repo_with_options(&url, &RepoPath::new(path.clone()), options);
-            // 取消与否按 flag 判定，不从错误译文反推业务分支。
-            if cancel_flag.load(Ordering::Relaxed) {
-                cleanup_partial_clone(&path);
-                let error = text_in(
-                    language,
-                    khaslana::types::domain_ui_resources::CLONE_CANCELLED,
-                )
-                .to_string();
-                send_ui_event(&tx, UiEvent::CloneFailed { task_id, error, cancelled: true });
-                return;
-            }
-            match result {
-                Ok(snapshot) => {
-                    send_ui_event(&tx, UiEvent::CloneFinished { task_id, snapshot });
-                }
-                Err(err) => {
-                    cleanup_partial_clone(&path);
-                    send_ui_event(
-                        &tx,
-                        UiEvent::CloneFailed { task_id, error: err.display_in(language), cancelled: false },
-                    );
-                }
-            }
+                other => other.display_in(language),
+            }));
+            let event = match result {
+                Ok(snapshot) => UiEvent::CloneFinished { task_id, snapshot },
+                Err(error) => UiEvent::CloneFailed {
+                    task_id, error, cancelled: cancel_flag.load(Ordering::Relaxed),
+                },
+            };
+            send_ui_event(&tx, event);
         });
     }
 
@@ -316,7 +242,11 @@ impl RepositoryView {
         let Some(task) = self.clone_task.as_ref() else {
             return;
         };
-        if task.id != task_id {
+        if task.id != task_id || task.phase != ClonePhase::Running {
+            return;
+        }
+        if task.cancelled {
+            self.clone_task = None;
             return;
         }
         let path = task.path.clone();
@@ -348,7 +278,7 @@ impl RepositoryView {
         let Some(task) = self.clone_task.as_mut() else {
             return;
         };
-        if task.id != task_id {
+        if task.id != task_id || task.phase != ClonePhase::Running {
             return;
         }
         if cancelled || task.cancelled {
@@ -358,7 +288,6 @@ impl RepositoryView {
         }
         task.phase = ClonePhase::Failed;
         task.error = Some(error);
-        task.leftover_at_failure = task.path.exists();
         // 正常路径弹窗保持打开；若已被其他流程置空则重新打开承载错误与重试。
         // SSH 主机验证弹窗（VerifySshHost）不覆盖——它响应后会恢复克隆弹窗。
         if self.active_dialog.is_none() {

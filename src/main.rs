@@ -44,6 +44,10 @@ mod ssh_credentials;
 mod stash_view;
 mod submodule_view;
 mod system;
+#[cfg(windows)]
+mod system_integration;
+#[cfg(windows)]
+mod repository_directory;
 mod taskbar_progress;
 mod tasks;
 mod text_input;
@@ -822,6 +826,8 @@ pub(crate) enum SettingsCategory {
     /// 代码索引：per-仓库开关、索引状态与重建/删除入口。
     CodeIndex,
     Theme,
+    #[cfg(windows)]
+    SystemIntegration,
     Update,
     Shortcuts,
     /// 「关于」页：无设置项，展示当前版本号、发布渠道与版本说明。
@@ -854,6 +860,8 @@ impl CheckoutTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DialogState {
     CloneRepo,
+    #[cfg(windows)]
+    ConfirmInitDirectory { request_id: u64, path: PathBuf },
     CreateBranch,
     CreateRecoveryBranch,
     RenameBranch {
@@ -2461,6 +2469,12 @@ impl RepositoryLoading {
 #[derive(Clone, Debug)]
 pub(crate) enum UiEvent {
     UiTick,
+    #[cfg(windows)]
+    ExternalLaunch { directories: Vec<PathBuf> },
+    #[cfg(windows)]
+    DirectoryChecked(repository_directory::DirectoryChecked),
+    #[cfg(windows)]
+    ExplorerMenuUpdated(system_integration::MenuResult),
     SshUi(repository_ssh_ui::SshUiEvent),
     /// Git 配置页加载完成（request_id 代际守卫，迟到结果丢弃）。
     GitConfigLoaded {
@@ -3646,6 +3660,12 @@ pub(crate) struct RepositoryView {
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     tasks: TaskExecutor,
+    #[cfg(windows)]
+    explorer_menu: system_integration::ExplorerMenu,
+    #[cfg(windows)]
+    directory_requests: repository_directory::DirectoryRequests,
+    #[cfg(windows)]
+    main_window: Option<tray::MainWindow>,
     storage: Arc<khaslana::AppStorage>,
     credential_store: Arc<KeyringCredentialStore>,
     ssh_ui: repository_ssh_ui::SshUiState,
@@ -4394,18 +4414,16 @@ fn now_epoch_secs() -> i64 {
 static REPO_PATH_CACHE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
 fn normalize_repo_path(path: &Path) -> String {
-    let mut guard = REPO_PATH_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(cached) = cache.get(path) {
+    let cache = || REPO_PATH_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache().as_ref().and_then(|paths| paths.get(path)) {
         return cached.clone();
     }
+    // 外部目录可能在网络盘上，后台解析时不能持有渲染线程也要读取的缓存锁。
     let normalized = fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_lowercase();
-    cache.insert(path.to_path_buf(), normalized.clone());
+    cache().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), normalized.clone());
     normalized
 }
 
@@ -4722,9 +4740,11 @@ fn dedupe_repo_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// 仓库切换下拉顶部的固定功能项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RepoSwitcherAction {
-    /// 克隆仓库，排第一。
+    /// 新建本地仓库，排第一。
+    Create,
+    /// 克隆仓库，排第二。
     Clone,
-    /// 打开本地仓库，排第二。
+    /// 打开本地仓库，排第三。
     Open,
 }
 
@@ -4765,7 +4785,7 @@ pub(crate) struct RepoSwitcherRecentInput {
 /// 仓库切换下拉的三区结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RepoSwitcherSections {
-    /// 固定功能区：克隆、打开。
+    /// 固定功能区：新建、克隆、打开。
     pub actions: Vec<RepoSwitcherAction>,
     /// “打开项目”区：活动仓库置顶，其余已打开 tab 按最后活动时间倒序。
     pub open: Vec<RepoSwitcherRepo>,
@@ -4783,7 +4803,11 @@ pub(crate) fn build_repo_switcher_sections(
     mut tabs: Vec<RepoSwitcherTabInput>,
     recent: Vec<RepoSwitcherRecentInput>,
 ) -> RepoSwitcherSections {
-    let actions = vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open];
+    let actions = vec![
+        RepoSwitcherAction::Create,
+        RepoSwitcherAction::Clone,
+        RepoSwitcherAction::Open,
+    ];
 
     // 活动仓库置顶，其余按最后活动时间倒序。
     tabs.sort_by(|a, b| {
@@ -5162,20 +5186,28 @@ fn register_shortcut_listeners(cx: &mut App, weak: WeakEntity<RepositoryView>) {
 }
 
 fn main() {
-    let storage_migration = khaslana::storage::migrate_klado_data_at_startup();
     // MCP 无头模式：`klado mcp [仓库路径]` 供外部 AI 工具（Claude Code /
     // Cursor / ZCode 等）挂载，查询本机已索引仓库的代码知识图谱。仓库路径
     // 可选：带=单仓库模式；不带=多仓库模式（工具按 repo 参数解析目标仓库）。
     // 必须先于 GUI 启动判断；此分支不初始化 stdout 版日志（tracing 默认写
     // stdout 会污染协议流），MCP 内部进度一律走 stderr。
-    let mut args = std::env::args().skip(1);
-    let mode = args.next();
-    if mode.as_deref() == Some("mcp") {
-        let repo = args.next();
-        let code = khaslana::code_index::mcp::run(repo.as_deref().map(std::path::Path::new));
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|mode| mode == "mcp") {
+        let _ = khaslana::storage::migrate_klado_data_at_startup();
+        let repo = args.nth(1);
+        let code = khaslana::code_index::mcp::run(repo.as_deref().map(Path::new));
         std::process::exit(code);
     }
 
+    let complete_migration = args.peek().is_some_and(|mode| mode == "--complete-klado-migration");
+    // 普通重复启动无需打开或迁移数据库。安装器单独要求的迁移仍需完成。
+    #[cfg(windows)]
+    let launch = match system::launch::prepare(args) {
+        Ok(None) if !complete_migration => return,
+        Ok(launch) => launch,
+        Err(error) => system::launch::fail(error),
+    };
+    let storage_migration = khaslana::storage::migrate_klado_data_at_startup();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()
@@ -5183,22 +5215,28 @@ fn main() {
     if let Err(err) = storage_migration {
         tracing::warn!("Klado data migration failed: {err}");
     }
-    if mode.as_deref() == Some("--complete-klado-migration")
+    if complete_migration
         && let Some(database) = khaslana::default_database_path().filter(|path| path.is_file())
         && khaslana::credentials::migrate_klado_credentials(&database).is_err()
     {
         tracing::warn!("Klado credential migration will retry when credentials are used");
     }
 
+    #[cfg(windows)]
+    let Some((_instance, directories)) = launch else { return };
+
     // gpui-pre 由平台层提供入口函数，没有 `Application::new()`（gpui-ce 的写法）。
     gpui_kit::application()
         .with_assets(assets::AppAssets::new())
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             // 启动最早期执行待处理的便携迁移（若用户上次已同意迁移）；
             // 必须在打开任何数据库连接之前完成文件搬运。
             let _ = khaslana::apply_pending_portable_migration();
             // 程序搬迁（exe 位于危险目录时用户已同意移动）：把程序与数据
             // 搬到安全目录后从新位置重启；成功路径内部直接退出进程。
+            #[cfg(windows)]
+            system::launch::apply_relocation(&directories);
+            #[cfg(not(windows))]
             let _ = khaslana::apply_pending_exe_relocation();
             // 记录「上次数据目录」指针：exe 被手动挪走或旧位置副本再次
             // 运行时按指针延续旧数据（指针失效即忽略）。
@@ -5249,6 +5287,21 @@ fn main() {
                     view.update(cx, |this, cx| {
                         this.attach_window_to_tray(window);
                         this.attach_taskbar_progress(window);
+                        #[cfg(windows)]
+                        {
+                            if let Err(error) = system::instance::attach(window, this.tx.clone()) {
+                                this.notify_error(ui_encode(system_integration::messages::ATTACH_FAILED,
+                                    &[("error", &error.to_string())]), cx);
+                            }
+                            this.refresh_explorer_language();
+                            this.open_external_directories(directories, cx);
+                            cx.observe_window_activation(window, |this, window, cx| {
+                                if window.is_window_active() && this.settings_center == Some(SettingsCategory::SystemIntegration) {
+                                    this.read_explorer_menu();
+                                    cx.notify();
+                                }
+                            }).detach();
+                        }
                         this.apply_theme_for_appearance(window.appearance(), cx);
                         // 跟随系统模式在系统深浅色变化时即时刷新；固定模式也会保持所选色板。
                         cx.observe_window_appearance(window, |this, window, cx| {

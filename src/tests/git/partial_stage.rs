@@ -424,6 +424,40 @@ fn unstage_lines_reverts_selected_staged_change() {
 }
 
 #[test]
+fn sha256_operations_partial_stage_roundtrips_raw_bytes_and_preserves_guards() {
+    for format in ["sha1", "sha256"] {
+        let (dir, mut repo, service) = git_support::cli_repo(format);
+        let root = dir.path();
+        let path = Path::new("text");
+        let base = b"a\r\n\xff\r\nb\r\n";
+        git_support::write_bytes(root, "text", base);
+        git_support::write_bytes(root, "binary", b"a\0b");
+        git_support::write_bytes(root, "end", b"one\ntwo");
+        let head = git_support::commit_all(&repo, "base");
+        git_support::write_bytes(root, "text", b"a\r\nadded\r\n\xff\r\nb\r\ntail\r\n");
+        let selection = selection_of(&[(SelectionSide::Added, 2)]);
+        service.stage_lines(&mut repo, path, &selection).unwrap();
+        assert_eq!(staged_blob_bytes(&repo, "text"), b"a\r\nadded\r\n\xff\r\nb\r\n");
+        service.unstage_lines(&mut repo, path, &selection).unwrap();
+        assert_eq!(staged_blob_bytes(&repo, "text"), base);
+        service.discard_unstaged_lines(&mut repo, path, &selection).unwrap();
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), b"a\r\n\xff\r\nb\r\ntail\r\n");
+        git_support::write_bytes(root, "binary", b"a\0c");
+        git_support::write_bytes(root, "end", b"one\ntwo\nthree");
+        for file in ["binary", "end"] {
+            assert!(service.stage_lines(&mut repo, Path::new(file), &selection).is_err());
+        }
+        assert_eq!(staged_blob_bytes(&repo, "binary"), b"a\0b");
+        assert_eq!(staged_blob_bytes(&repo, "end"), b"one\ntwo");
+        let whole = selection_of(&[(SelectionSide::Removed, 2), (SelectionSide::Added, 2), (SelectionSide::Added, 3)]);
+        service.stage_lines(&mut repo, Path::new("end"), &whole).unwrap();
+        assert_eq!(git_support::git(root, &["show", ":end"]), "one\ntwo\nthree");
+        assert_eq!(repo.head().unwrap().target(), Some(head));
+        git_support::git(root, &["fsck", "--full"]);
+    }
+}
+
+#[test]
 fn stage_lines_preserves_crlf_bytes() {
     let (dir, mut repo, service) = git_support::init_repo();
     // 显式关闭 autocrlf：Windows 全局配置常为 true，会让 libgit2 在 diff/apply

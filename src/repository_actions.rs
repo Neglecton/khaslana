@@ -734,7 +734,7 @@ impl RepositoryView {
 
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 let (oids, truncated) = service.branch_commit_oids(&repo, &branch, ahead_only)?;
                 Ok(UiEvent::CommitTraceLoaded {
                     tab_id,
@@ -845,7 +845,7 @@ impl RepositoryView {
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 let target = service.resolve_browse_target(&repo, &name, ref_kind)?;
                 Ok(UiEvent::BrowseTargetResolved {
                     tab_id,
@@ -889,7 +889,7 @@ impl RepositoryView {
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 let entries = service.browse_tree_entries(&repo, &commit_oid, prefix.as_deref())?;
                 Ok(UiEvent::BrowseTreeLoaded {
                     tab_id,
@@ -938,7 +938,7 @@ impl RepositoryView {
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 let files = service.browse_all_files(&repo, &commit_oid)?;
                 Ok(UiEvent::BrowseAllFilesLoaded {
                     tab_id,
@@ -988,7 +988,7 @@ impl RepositoryView {
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 let files = service.browse_compare_files(&repo, &commit_oid)?;
                 Ok(UiEvent::BrowseCompareFilesLoaded {
                     tab_id,
@@ -1141,7 +1141,7 @@ impl RepositoryView {
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 match mode {
                     BrowseViewMode::Content => {
                         let content =
@@ -1330,7 +1330,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(&repo_path)?;
+                let repo = GitService::open_repository(&repo_path)?;
                 let view = service.blame_file(&repo, Path::new(&path), encoding)?;
                 Ok(UiEvent::BlameLoaded {
                     tab_id,
@@ -1644,6 +1644,7 @@ impl RepositoryView {
         let path_filter = self.history_file_filter.clone();
         // 仅分页（append）复用 refs 缓存；全量刷新传 None 重建，
         // 保证切换分支、提交等操作后 HEAD/分支/标签徽章与最新仓库状态一致。
+        let append = append && self.history_refs_cache.is_some();
         let refs_cache = if append {
             self.history_refs_cache.clone()
         } else {
@@ -1675,7 +1676,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 let (mut commits, refs_cache) = match path_filter.as_deref() {
                     Some(path) => service.file_history(
                         &repo,
@@ -1693,6 +1694,9 @@ impl RepositoryView {
                         refs_cache.as_ref(),
                     )?,
                 };
+                // 翻页期间仓库身份变化时，服务会从首屏读取。沿用全量刷新事件清除旧选择。
+                let offset = refs_cache.page_offset();
+                let append = append && offset != 0;
                 let has_more = commits.len() > HISTORY_PAGE_SIZE;
                 commits.truncate(HISTORY_PAGE_SIZE);
                 perf_log(
@@ -1779,7 +1783,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 let files = service.commit_files(&repo, &oid)?;
                 perf_log(
                     "history.files",
@@ -1867,7 +1871,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<UiEvent> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 let diff = service.commit_file_diff_with_options(
                     &repo,
                     &commit_oid,
@@ -2049,7 +2053,7 @@ impl RepositoryView {
             khaslana::ui_i18n::encode(messages::AMENDING_COMMIT_AND_PUSHING, &[]),
             OperationBlocker::Modal,
             move || {
-                let mut repo = Repository::open(path)?;
+                let mut repo = GitService::open_repository(path)?;
                 let snapshot = service.amend_commit(&mut repo, message.as_ref())?;
                 match service.push(&mut repo, &RemoteName::new(remote)) {
                     Ok(snapshot) => Ok(UiEvent::OperationFinished {
@@ -2106,7 +2110,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let message = (|| -> khaslana::Result<Option<String>> {
-                let repo = Repository::open(path)?;
+                let repo = GitService::open_repository(path)?;
                 service.head_commit_message(&repo)
             })()
             // 仓库打开失败等视作无预填，不打断用户。
@@ -2186,7 +2190,7 @@ impl RepositoryView {
             khaslana::ui_i18n::encode(messages::COMMITTING_AND_PUSHING, &[]),
             OperationBlocker::Modal,
             move || {
-                let mut repo = Repository::open(path)?;
+                let mut repo = GitService::open_repository(path)?;
                 match service.commit_and_push(
                     &mut repo,
                     &CommitMessage::new(message),
@@ -2246,7 +2250,7 @@ impl RepositoryView {
         let service = self.service_for_tab(tab_id);
         self.spawn_operation_for_tab(Some(tab_id), khaslana::ui_i18n::encode(messages::LOADING_DIFF, &[]), move || {
             let started = Instant::now();
-            let repo = Repository::open(repo_path)?;
+            let repo = GitService::open_repository(repo_path)?;
             let diff = service
                 .diff_for_path_with_options(
                     &repo,

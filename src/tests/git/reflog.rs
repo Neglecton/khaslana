@@ -50,6 +50,44 @@ fn inventory(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
+fn sha256_operations_reflog_checks_each_side_and_keeps_real_record_order() {
+    for format in ["sha1", "sha256"] {
+        let (dir, repo, _) = git_support::cli_repo(format);
+        git_support::write_file(dir.path(), "file", "before");
+        let old = git_support::commit_all(&repo, "first").to_string();
+        git_support::write_file(dir.path(), "file", "after");
+        let new = git_support::commit_all(&repo, "second").to_string();
+        let zero = "0".repeat(old.len());
+        let real = snapshot(&repo, ReflogScope::All);
+        for name in ["HEAD", "refs/heads/main"] {
+            let entries = real.entries.iter().filter(|entry| entry.ref_name == name);
+            assert!(entries.clone().any(|e| e.old_oid == zero && e.new_oid == old));
+            assert!(entries.clone().any(|e| e.old_oid == old && e.new_oid == new));
+        }
+        let other = "a".repeat(if format == "sha1" { 64 } else { 40 });
+        let bad = "g".repeat(old.len());
+        let mut records = String::new();
+        for (left, right) in [
+            (zero.as_str(), old.as_str()), (&old, &other), (&other, &new), (&other, &other),
+            (&bad, &new), (&old, &bad), (&old[..8], &new), (&old, &new[..8]),
+            (&old.to_ascii_uppercase(), &zero), (&zero, &zero),
+        ] {
+            records.push_str(&format!("{left} {right} Test Actor <a@b> 7 -0330\tmessage\n"));
+        }
+        records.push_str(&format!("{old} {new} Test Actor <a@b> 8 +0800"));
+        put_log(&head_log(&repo), records.as_bytes());
+        let before = inventory(dir.path());
+        let parsed = snapshot(&repo, ReflogScope::Head);
+        assert_eq!(parsed.entries.iter().map(|e| (&e.old_oid, &e.new_oid)).collect::<Vec<_>>(),
+            [(&zero, &old), (&old, &zero), (&zero, &zero)]);
+        assert_eq!(parsed.entries[1].id, "HEAD:9");
+        assert_eq!(parsed.entries[1].timezone_offset, -210);
+        assert!(parsed.diagnostics.len() >= 8);
+        assert_eq!(inventory(dir.path()), before);
+    }
+}
+
+#[test]
 fn missing_logs_are_empty_and_leave_repository_byte_for_byte_unchanged() {
     let (_dir, repo, service) = git_support::init_repo();
     assert!(!head_log(&repo).exists());
@@ -281,7 +319,7 @@ fn search_and_inclusive_since_filter_before_paging() {
 #[test]
 fn parser_accepts_zero_oids_missing_messages_and_signed_times() {
     let line = format!("{ZERO} {NEW} 姓名 With Spaces <mail@example.invalid> -1 -0330");
-    let entry = parse_record(line.as_bytes(), "HEAD", 12).unwrap();
+    let entry = parse_record(line.as_bytes(), git2::ObjectFormat::Sha1, "HEAD", 12).unwrap();
     assert_eq!(entry.id, "HEAD:12");
     assert_eq!(entry.old_oid, ZERO);
     assert_eq!(entry.new_oid, NEW);
@@ -293,7 +331,7 @@ fn parser_accepts_zero_oids_missing_messages_and_signed_times() {
     assert!(!entry.lossy);
     assert_eq!(parse_timezone(b"+0545").unwrap(), 345);
     assert_eq!(parse_timezone(b"-0000").unwrap(), 0);
-    let entry = parse_record(format!("{line}\t").as_bytes(), "HEAD", 13).unwrap();
+    let entry = parse_record(format!("{line}\t").as_bytes(), git2::ObjectFormat::Sha1, "HEAD", 13).unwrap();
     assert!(entry.message.is_empty());
 }
 
@@ -521,6 +559,7 @@ fn cancellation_before_and_during_read_returns_an_error() {
     let error = read_records(
         &mut reader,
         "HEAD",
+        git2::ObjectFormat::Sha1,
         &cancelled,
         ReadLimits::default(),
         &mut ReadBudget::default(),
@@ -600,6 +639,7 @@ fn changed_metadata_discards_the_source_instead_of_accepting_mixed_data() {
         resolved,
         &source,
         stamp,
+        repo.object_format(),
         &AtomicBool::new(false),
         ReadLimits::default(),
         &mut budget,

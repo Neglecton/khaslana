@@ -18,6 +18,8 @@ fn endpoints_keep_ports_and_strip_users() {
     for (url, host, port) in [
         ("git@EXAMPLE.com:repo.git", "example.com", 22),
         ("ssh://git@example.com:2222/repo", "example.com", 2222),
+        ("SSH+GIT://git@example.com:2222/repo", "example.com", 2222),
+        ("git+ssh://git@example.com:2222/repo", "example.com", 2222),
         ("ssh://git@[::1]:222/repo", "::1", 222),
         ("git@[::1]:repo", "::1", 22),
     ] {

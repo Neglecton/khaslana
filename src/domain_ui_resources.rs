@@ -8,6 +8,86 @@ pub const INVALID_BRANCH_NAME: UiMessage = UiMessage::new("domain.invalid_branch
 pub const EMPTY_COMMIT_MESSAGE: UiMessage = UiMessage::new("domain.empty_commit_message", "提交信息不能为空", "Commit message cannot be empty");
 pub const EMPTY_COMMIT: UiMessage = UiMessage::new("domain.empty_commit", "没有暂存的变更，不能创建空提交", "No staged changes; cannot create an empty commit");
 pub const NO_REPOSITORY: UiMessage = UiMessage::new("domain.no_repository", "尚未打开仓库", "No repository is open");
+pub const DIRECTORY_GIT_METADATA_INVALID: UiMessage = UiMessage::new(
+    "domain.directory_git_metadata_invalid",
+    "无法读取目录 {path} 中的 Git 仓库信息。请检查仓库是否完整以及是否有访问权限。",
+    "Cannot read Git metadata in {path}. Check the repository integrity and your access permissions.",
+);
+pub const INIT_DIRECTORY_TOO_LONG: UiMessage = UiMessage::new(
+    "domain.init_directory_too_long",
+    "目录路径过长，无法在此初始化 Git 仓库。请使用较短的路径。",
+    "The folder path is too long to initialize a Git repository here. Choose a shorter path.",
+);
+pub const INVALID_HEAD_REFERENCE: UiMessage = UiMessage::new(
+    "domain.invalid_head_reference",
+    "HEAD 引用无效。请检查 HEAD 是否指向本地分支或直接指向提交。",
+    "Invalid HEAD reference. Check that HEAD points to a local branch or directly to a commit.",
+);
+pub const INDIRECT_BRANCH_RENAME: UiMessage = UiMessage::new(
+    "domain.indirect_branch_rename",
+    "有工作树的 HEAD 通过别名指向 {branch}。请先在该工作树中直接检出分支，再重命名。",
+    "A worktree's HEAD points to {branch} through an alias. Check out a branch directly in that worktree before renaming.",
+);
+pub const INCONSISTENT_OBJECT_FORMAT: UiMessage = UiMessage::new(
+    "domain.inconsistent_object_format",
+    "仓库的对象格式与本地配置不一致。请检查 core.repositoryformatversion 和 extensions.objectformat，然后重新打开仓库。",
+    "The repository object format conflicts with its local configuration. Check core.repositoryformatversion and extensions.objectformat, then reopen the repository.",
+);
+pub const CLONE_DESTINATION_EXISTS: UiMessage = UiMessage::new(
+    "domain.clone_destination_exists",
+    "克隆目标已存在。请选择一个尚不存在的目标目录。",
+    "The clone destination already exists. Choose a new destination directory.",
+);
+pub const CLONE_SOURCE_CHANGED: UiMessage = UiMessage::new(
+    "domain.clone_source_changed",
+    "克隆时 Git 配置改变了实际连接地址。请检查 url.insteadOf 和条件配置后重试。",
+    "Git configuration changed the connection address during cloning. Check url.insteadOf and conditional includes, then retry.",
+);
+pub const PUSH_UNCONFIRMED: UiMessage = UiMessage::new(
+    "domain.push_unconfirmed",
+    "远端未确认 {reference} 的更新。请先获取并检查远端引用，再决定是否重试。",
+    "The remote did not confirm the update to {reference}. Fetch and check the remote reference before retrying.",
+);
+pub const INVALID_PUSH_REQUEST: UiMessage = UiMessage::new(
+    "domain.invalid_push_request",
+    "无法构造有效的 Git 推送请求。请检查目标分支或标签。",
+    "Could not construct a valid Git push request. Check the target branch or tag.",
+);
+pub const REMOTE_OBJECT_FORMAT_MISMATCH: UiMessage = UiMessage::new(
+    "domain.remote_object_format_mismatch",
+    "本地仓库使用 {local}，远端仓库使用 {remote}。请选择对象格式相同的仓库。",
+    "The local repository uses {local} and the remote uses {remote}. Choose a remote with the same object format.",
+);
+pub const PUSH_LOCAL_UPDATE_FAILED: UiMessage = UiMessage::new(
+    "domain.push_local_update_failed",
+    "远端已更新，但本地同步失败。请先获取远端引用，再检查跟踪分支。详情：{detail}",
+    "The remote was updated, but local synchronization failed. Fetch and check the tracking branch. Details: {detail}",
+);
+pub const SUBMODULE_FORMAT_MISMATCH: UiMessage = UiMessage::new(
+    "domain.submodule_format_mismatch",
+    "子模块 {name} 和父仓库的对象格式不一致，无法同步记录的提交。",
+    "Submodule {name} and its parent use different object formats. Cannot synchronize the recorded commit.",
+);
+pub const SUBMODULE_CHECKOUT_FAILED_AFTER_INIT: UiMessage = UiMessage::new(
+    "domain.submodule_checkout_failed_after_init",
+    "子模块 {name} 已初始化，但检出记录的提交失败。请检查子模块工作树。Git 报告：{detail}",
+    "Submodule {name} was initialized, but checkout of the recorded commit failed. Check the submodule worktree. Git reported: {detail}",
+);
+pub const SUBMODULE_UNSAFE_DESTINATION: UiMessage = UiMessage::new(
+    "domain.submodule_unsafe_destination",
+    "子模块 {name} 的工作目录或仓库目录已被占用或路径无效，无法安全初始化。",
+    "The worktree or repository path for submodule {name} is occupied or invalid. Cannot initialize it safely.",
+);
+pub const REPOSITORY_PATH_TOO_LONG: UiMessage = UiMessage::new(
+    "domain.repository_path_too_long",
+    "仓库路径过长，无法打开。请缩短仓库路径后重试。Git 报告：{detail}",
+    "The repository path is too long to open. Shorten the path and try again. Git reported: {detail}",
+);
+pub const INIT_DIRECTORY_CHANGED: UiMessage = UiMessage::new(
+    "domain.init_directory_changed",
+    "所选目录 {path} 已变更。请重新选择要初始化的目录。",
+    "The selected directory {path} has changed. Select it again before initializing it.",
+);
 pub const OPERATION_CONFLICTS: UiMessage = UiMessage::new("domain.operation_conflicts", "操作产生冲突：{detail}", "The operation caused conflicts: {detail}");
 pub const WORKFLOW_CANCELLED: UiMessage = UiMessage::new("domain.workflow_cancelled", "工作流已取消", "Workflow cancelled");
 pub const FULL_FILE_TOO_LARGE: UiMessage = UiMessage::new("domain.full_file_too_large", "文件过大，无法显示全文视图", "The file is too large to display in full");
@@ -232,7 +312,11 @@ pub const A_ZERO_OID_IS_NOT_A_RECOVERABLE_COMMIT_OBJECT: UiMessage = UiMessage::
 pub const THE_RECOVERY_TARGET_IS_NOT_A_COMMIT_OBJECT: UiMessage = UiMessage::new("domain.the_recovery_target_is_not_a_commit_object", "恢复目标不是提交对象", "The recovery target is not a commit object");
 pub const THE_BRANCH_WAS_CREATED_BUT_THE_REFERENCE_READ_BACK_IS_NOT_DIRECT_CHECK_THE_REFERENCE: UiMessage = UiMessage::new("domain.the_branch_was_created_but_the_reference_read_back_is_not_direct_check_the_reference", "分支已创建，但读回的引用不是直接引用，请检查引用", "The branch was created, but the reference read back is not direct; check the reference");
 pub const THE_BRANCH_WAS_CREATED_BUT_READ_BACK_VERIFICATION_WAS_INTERRUPTED_CHECK_THE_REFERENCE: UiMessage = UiMessage::new("domain.the_branch_was_created_but_read_back_verification_was_interrupted_check_the_reference", "分支已创建，但读回验证意外中断，请检查引用", "The branch was created, but read-back verification was interrupted; check the reference");
-pub const THE_RECOVERY_TARGET_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_OID: UiMessage = UiMessage::new("domain.the_recovery_target_must_be_a_full_40_digit_hexadecimal_oid", "恢复目标必须是完整的 40 位十六进制 OID", "The recovery target must be a full 40-digit hexadecimal OID");
+pub const INVALID_RECOVERY_OID: UiMessage = UiMessage::new(
+    "domain.the_recovery_target_must_be_a_full_40_digit_hexadecimal_oid",
+    "恢复目标必须是符合当前仓库对象格式的完整十六进制 OID",
+    "The recovery target must be a full hexadecimal OID in this repository's object format",
+);
 pub const HEAD_OF_THIS_OR_ANOTHER_WORKING_TREE_POINTS_TO_THIS_BRANCH_RECOVERY_WAS_REFUSED_BECAU: UiMessage = UiMessage::new("domain.head_of_this_or_another_working_tree_points_to_this_branch_recovery_was_refused_becau", "该分支正由当前或其他工作树的 HEAD 指向，创建会改变 HEAD 解析，已拒绝恢复", "HEAD of this or another working tree points to this branch; recovery was refused because creating it would change HEAD resolution");
 pub const THE_HEAD_SYMBOLIC_REFERENCE_CHAIN_CONTAINS_A_CYCLE_CANNOT_SAFELY_CREATE_THE_RECOVERY: UiMessage = UiMessage::new("domain.the_head_symbolic_reference_chain_contains_a_cycle_cannot_safely_create_the_recovery", "HEAD 符号引用存在循环，无法安全创建恢复分支", "The HEAD symbolic reference chain contains a cycle; cannot safely create the recovery branch");
 pub const THE_HEAD_SYMBOLIC_REFERENCE_CHAIN_IS_TOO_LONG_CANNOT_SAFELY_CREATE_THE_RECOVERY_BRANC: UiMessage = UiMessage::new("domain.the_head_symbolic_reference_chain_is_too_long_cannot_safely_create_the_recovery_branc", "HEAD 符号引用链过长，无法安全创建恢复分支", "The HEAD symbolic reference chain is too long; cannot safely create the recovery branch");
@@ -266,7 +350,11 @@ pub const MISSING_ACTOR: UiMessage = UiMessage::new("domain.missing_actor", "缺
 pub const TIMESTAMP_IS_INVALID_OR_OUT_OF_RANGE: UiMessage = UiMessage::new("domain.timestamp_is_invalid_or_out_of_range", "时间戳无效或超出范围", "Timestamp is invalid or out of range");
 pub const INVALID_ACTOR_EMAIL_FORMAT: UiMessage = UiMessage::new("domain.invalid_actor_email_format", "操作者邮箱格式无效", "Invalid actor email format");
 pub const INVALID_SEPARATOR_BETWEEN_ACTOR_NAME_AND_EMAIL: UiMessage = UiMessage::new("domain.invalid_separator_between_actor_name_and_email", "操作者姓名与邮箱分隔无效", "Invalid separator between actor name and email");
-pub const OID_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_VALUE: UiMessage = UiMessage::new("domain.oid_must_be_a_full_40_digit_hexadecimal_value", "OID 必须是完整的 40 位十六进制值", "OID must be a full 40-digit hexadecimal value");
+pub const INVALID_REFLOG_OID: UiMessage = UiMessage::new(
+    "domain.oid_must_be_a_full_40_digit_hexadecimal_value",
+    "OID 必须是符合当前仓库对象格式的完整十六进制值",
+    "The OID must be a full hexadecimal value in this repository's object format",
+);
 pub const OID_CONTAINS_NON_ASCII_BYTES: UiMessage = UiMessage::new("domain.oid_contains_non_ascii_bytes", "OID 含非 ASCII 字节", "OID contains non-ASCII bytes");
 pub const INVALID_OID: UiMessage = UiMessage::new("domain.invalid_oid", "OID 无效", "Invalid OID");
 pub const TIME_ZONE_MUST_BE_HHMM: UiMessage = UiMessage::new("domain.time_zone_must_be_hhmm", "时区必须为 +/-HHMM", "Time zone must be +/-HHMM");
@@ -716,6 +804,22 @@ pub const ALL: &[UiMessage] = &[
     EMPTY_COMMIT_MESSAGE,
     EMPTY_COMMIT,
     NO_REPOSITORY,
+    DIRECTORY_GIT_METADATA_INVALID,
+    INVALID_HEAD_REFERENCE,
+    INDIRECT_BRANCH_RENAME,
+    INCONSISTENT_OBJECT_FORMAT,
+    CLONE_DESTINATION_EXISTS,
+    CLONE_SOURCE_CHANGED,
+    PUSH_UNCONFIRMED,
+    INVALID_PUSH_REQUEST,
+    REMOTE_OBJECT_FORMAT_MISMATCH,
+    PUSH_LOCAL_UPDATE_FAILED,
+    SUBMODULE_FORMAT_MISMATCH,
+    SUBMODULE_UNSAFE_DESTINATION,
+    SUBMODULE_CHECKOUT_FAILED_AFTER_INIT,
+    INIT_DIRECTORY_TOO_LONG,
+    REPOSITORY_PATH_TOO_LONG,
+    INIT_DIRECTORY_CHANGED,
     OPERATION_CONFLICTS,
     WORKFLOW_CANCELLED,
     FULL_FILE_TOO_LARGE,
@@ -939,7 +1043,7 @@ pub const ALL: &[UiMessage] = &[
     THE_RECOVERY_TARGET_IS_NOT_A_COMMIT_OBJECT,
     THE_BRANCH_WAS_CREATED_BUT_THE_REFERENCE_READ_BACK_IS_NOT_DIRECT_CHECK_THE_REFERENCE,
     THE_BRANCH_WAS_CREATED_BUT_READ_BACK_VERIFICATION_WAS_INTERRUPTED_CHECK_THE_REFERENCE,
-    THE_RECOVERY_TARGET_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_OID,
+    INVALID_RECOVERY_OID,
     HEAD_OF_THIS_OR_ANOTHER_WORKING_TREE_POINTS_TO_THIS_BRANCH_RECOVERY_WAS_REFUSED_BECAU,
     THE_HEAD_SYMBOLIC_REFERENCE_CHAIN_CONTAINS_A_CYCLE_CANNOT_SAFELY_CREATE_THE_RECOVERY,
     THE_HEAD_SYMBOLIC_REFERENCE_CHAIN_IS_TOO_LONG_CANNOT_SAFELY_CREATE_THE_RECOVERY_BRANC,
@@ -973,7 +1077,7 @@ pub const ALL: &[UiMessage] = &[
     TIMESTAMP_IS_INVALID_OR_OUT_OF_RANGE,
     INVALID_ACTOR_EMAIL_FORMAT,
     INVALID_SEPARATOR_BETWEEN_ACTOR_NAME_AND_EMAIL,
-    OID_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_VALUE,
+    INVALID_REFLOG_OID,
     OID_CONTAINS_NON_ASCII_BYTES,
     INVALID_OID,
     TIME_ZONE_MUST_BE_HHMM,

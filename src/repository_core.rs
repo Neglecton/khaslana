@@ -13,37 +13,61 @@ pub(crate) fn window_close_dialog_to_restore(
     saved.filter(|dialog| *dialog != DialogState::CreateRecoveryBranch || has_recovery_dialog)
 }
 
+#[cfg(test)]
+#[path = "tests/repository_open.rs"]
+mod repository_open_tests;
+
 impl RepositoryView {
     fn new(cx: &mut Context<Self>) -> Self {
+        let storage = Self::open_storage();
+        let language_preferences = Self::load_languages(&storage.0);
+        let ui_language = language_preferences.ui.resolve();
+        gpui_kit::component::set_locale(ui_language.kit_locale());
+        khaslana::ui_i18n::set_language(ui_language);
+        let mut view = Self::from_storage(cx, storage, language_preferences);
+        view.workflow_template_dir = workflow_templates_dir();
+        #[cfg(windows)]
+        match tray::TrayController::new() {
+            Ok(tray) => view.tray = Some(tray),
+            Err(error) => view.tray_error = Some(error),
+        }
+        Self::spawn_event_pump(view.rx.clone(), cx);
+        Self::spawn_ui_tick(view.tx.clone());
+        view
+    }
+
+    // 将桌面启动副作用留在 new，允许在独立存储和事件队列上验证仓库操作。
+    fn from_storage(
+        cx: &mut Context<Self>,
+        (storage, storage_status, storage_error): (
+            Arc<khaslana::AppStorage>,
+            Option<String>,
+            Option<String>,
+        ),
+        language_preferences: khaslana::language::LanguagePreferences,
+    ) -> Self {
         let (tx, rx) = async_channel::unbounded();
-        let (storage, storage_status, storage_error) = Self::open_storage();
         let credential_store = Arc::new(KeyringCredentialStore::with_storage(storage.clone()));
         let ai_settings = Self::load_ai_provider_settings(&storage);
         let remote_credential_bindings =
             Arc::new(Mutex::new(Self::load_remote_credential_bindings(&storage)));
         let proxy_settings = Self::load_proxy_settings(&storage);
         let external_merge_settings = Self::load_external_merge_settings(&storage);
-        let language_preferences = Self::load_languages(&storage);
         let ui_language = language_preferences.ui.resolve();
-        gpui_kit::component::set_locale(ui_language.kit_locale());
-        khaslana::ui_i18n::set_language(ui_language);
         let theme_mode = Self::load_theme_mode(&storage);
         let theme_accent = Self::load_theme_accent(&storage);
         let layout_preferences = Self::load_layout_preferences(&storage);
         let proxy_custom = proxy_settings.custom.normalized();
-        #[cfg(windows)]
-        let (tray, tray_error) = match tray::TrayController::new() {
-            Ok(tray) => (Some(tray), None),
-            Err(error) => (None, Some(error)),
-        };
-        Self::spawn_event_pump(rx.clone(), cx);
-        Self::spawn_ui_tick(tx.clone());
         let tasks = TaskExecutor::new(tx.clone());
 
         Self {
             tx,
             rx,
             tasks,
+            #[cfg(windows)]
+            explorer_menu: Default::default(),
+            #[cfg(windows)]
+            directory_requests: Default::default(),
             storage: storage.clone(),
             credential_store,
             remote_credential_bindings,
@@ -51,7 +75,7 @@ impl RepositoryView {
             ssh_ui: repository_ssh_ui::SshUiState::new(cx),
             workflow_templates: Vec::new(),
             workflow_templates_request_id: 0,
-            workflow_template_dir: workflow_templates_dir(),
+            workflow_template_dir: None,
             remote_workflow_loading: false,
             remote_workflow_catalog_request_id: 0,
             remote_workflow_catalog: Vec::new(),
@@ -183,9 +207,11 @@ impl RepositoryView {
             dialog_before_window_close: None,
             exit_requested: false,
             #[cfg(windows)]
-            tray,
+            tray: None,
             #[cfg(windows)]
-            tray_error,
+            tray_error: None,
+            #[cfg(windows)]
+            main_window: None,
             #[cfg(windows)]
             taskbar: None,
             branch_context_menu: None,
@@ -418,7 +444,7 @@ impl RepositoryView {
             let _ = std::fs::write(&marker, []);
         }
         self.active_dialog = None;
-        Self::relaunch_app();
+        self.relaunch_app();
     }
 
     /// 用户保持现状：永久忽略便携迁移提示。
@@ -427,12 +453,17 @@ impl RepositoryView {
         self.active_dialog = None;
     }
 
-    /// 重启应用：启动新实例后立即退出当前进程。
-    fn relaunch_app() {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("klado.exe"));
-        let exe_str = exe.to_string_lossy().to_string();
-        let _ = std::process::Command::new(&exe_str).spawn();
-        std::process::exit(0);
+    fn relaunch_app(&mut self) {
+        let result = std::env::current_exe().and_then(|exe| {
+            #[cfg(windows)]
+            return system::launch::restart(&exe, &self.directory_requests.pending_paths());
+            #[cfg(not(windows))]
+            std::process::Command::new(exe).spawn().map(|_| ())
+        });
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
     }
 
     // ── 程序位置风险搬迁（exe 位于临时/聊天软件接收/下载目录） ──
@@ -477,7 +508,7 @@ impl RepositoryView {
             self.last_error = Some(err.to_string());
             return;
         }
-        Self::relaunch_app();
+        self.relaunch_app();
     }
 
     /// 用户保持现状：永久忽略程序位置风险提示（数据本身已受解析规则保护）。
@@ -1027,7 +1058,7 @@ impl RepositoryView {
             if !seen.insert(key) {
                 continue;
             }
-            if !path.exists() || Repository::open(&path).is_err() {
+            if !path.exists() || GitService::open_worktree(&path).is_err() {
                 failed += 1;
                 continue;
             }
@@ -1326,7 +1357,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             // 外层执行器会捕获 panic，但仍需要给本会话发收尾事件，不能留下 loading。
             let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let repo = Repository::open(&repo_path).map_err(|error| error.to_string());
+                let repo = GitService::open_repository(&repo_path).map_err(|error| error.to_string());
                 paths.iter().map(|path| {
                     let result = match &repo {
                         Ok(repo) => service.conflict_file_view(repo, Path::new(path)).map_err(|error| error.to_string()),
@@ -1486,7 +1517,7 @@ impl RepositoryView {
             khaslana::ui_i18n::encode(messages::CONFLICT_DRAFT_APPLIED_TO_THE_WORKING_TREE, &[])
         };
         self.spawn_operation_for_tab(Some(tab_id), label, move || {
-            let mut repo = Repository::open(repo_path)?;
+            let mut repo = GitService::open_repository(repo_path)?;
             let snapshot = if resolve {
                 service.apply_conflict_draft_and_resolve(&mut repo, Path::new(&path), &draft)?
             } else {
@@ -2018,6 +2049,11 @@ impl RepositoryView {
             self.close_dialog();
             return true;
         }
+        #[cfg(windows)]
+        if matches!(self.active_dialog, Some(DialogState::ConfirmInitDirectory { .. })) {
+            self.close_dialog();
+            return true;
+        }
         if self.active_dialog.is_some() && !self.busy {
             self.close_dialog();
             return true;
@@ -2445,6 +2481,13 @@ impl RepositoryView {
             self.cancel_window_close();
             return;
         }
+        #[cfg(windows)]
+        if let Some(DialogState::ConfirmInitDirectory { request_id, .. }) = self.active_dialog {
+            self.cancel_init_directory(request_id);
+            self.active_dialog = None;
+            self.request_overlay_focus_restore();
+            return;
+        }
         // 克隆弹窗关闭语义按任务状态分流：进行中关闭 = 取消克隆；
         // 失败后关闭 = 放弃重试，清理残留并留在原仓库。
         if self.active_dialog == Some(DialogState::CloneRepo)
@@ -2571,29 +2614,34 @@ impl RepositoryView {
 
     #[cfg(windows)]
     pub(crate) fn attach_window_to_tray(&mut self, window: &Window) {
-        let result = self.tray.as_mut().map(|tray| tray.attach_window(window));
-        if let Some(Err(error)) = result {
-            self.tray = None;
-            self.tray_error = Some(error);
+        match tray::MainWindow::attach(window) {
+            Ok(handle) => self.main_window = Some(handle),
+            Err(error) => {
+                self.tray = None;
+                self.tray_error = Some(error);
+            }
         }
     }
 
     #[cfg(not(windows))]
     pub(crate) fn attach_window_to_tray(&mut self, _window: &Window) {}
 
+    #[cfg(windows)]
+    pub(crate) fn show_main_window(&mut self) {
+        if let Some(window) = &self.main_window {
+            window.show();
+        }
+        // 隐藏期间任务栏按钮可能被重建，恢复窗口时清缓存重发。
+        self.invalidate_taskbar_progress();
+        self.sync_taskbar_progress();
+    }
+
     pub(crate) fn handle_tray_action(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
         {
             let action = self.tray.as_ref().and_then(|tray| tray.next_action());
             match action {
-                Some(tray::TrayAction::Show) => {
-                    if let Some(tray) = self.tray.as_ref() {
-                        tray.show_window();
-                    }
-                    // 隐藏期间任务栏按钮被 shell 重建，进度叠加丢失：清缓存重发。
-                    self.invalidate_taskbar_progress();
-                    self.sync_taskbar_progress();
-                }
+                Some(tray::TrayAction::Show) => self.show_main_window(),
                 Some(tray::TrayAction::Exit) => self.exit_application(cx),
                 None => {}
             }
@@ -2675,6 +2723,8 @@ impl RepositoryView {
             SettingsCategory::CodeIndex => {
                 self.refresh_code_index_stats();
             }
+            #[cfg(windows)]
+            SettingsCategory::SystemIntegration => self.read_explorer_menu(),
             SettingsCategory::Theme
             | SettingsCategory::Update
             | SettingsCategory::Shortcuts
@@ -3129,7 +3179,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
             let result = (|| -> khaslana::Result<()> {
-                let repo = Repository::open(repo_path)?;
+                let repo = GitService::open_repository(repo_path)?;
                 service.test_proxy(&repo, &RemoteName::new(remote))?;
                 Ok(())
             })();

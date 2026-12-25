@@ -370,6 +370,16 @@ impl RepositoryView {
                 cx.stop_propagation();
             })
             .child(self.repo_switcher_action_item(
+                "repo-switcher-create",
+                ToolbarIcon::Plus,
+                khaslana::ui_i18n::text(messages::CREATE_REPOSITORY),
+                |this, _, _| {
+                    this.close_repo_switcher();
+                    this.browse_open();
+                },
+                cx,
+            ))
+            .child(self.repo_switcher_action_item(
                 "repo-switcher-clone",
                 ToolbarIcon::Clone,
                 khaslana::ui_i18n::text(messages::CLONE_REPOSITORY),
@@ -438,7 +448,7 @@ impl RepositoryView {
             .into_any_element()
     }
 
-    /// 下拉功能区的一项（克隆/打开）。
+    /// 下拉功能区的一项（新建/克隆/打开）。
     fn repo_switcher_action_item(
         &self,
         id: &'static str,
@@ -447,15 +457,17 @@ impl RepositoryView {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id(id)
-            .flex()
-            .items_center()
+        BaseButton::new(id)
+            .w_full()
+            .justify_start()
             .gap_2()
             .px_3()
             .py_2()
             .text_size(px(12.0))
             .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+            .accessibility_label(label)
+            .tab_stop(false)
+            .focusable(false)
             .cursor_pointer()
             .hover(|this| this.bg(rgb(ui_theme::WB_ROW_HOVER)))
             .on_click(cx.listener(move |this, _event, window, cx| {
@@ -507,7 +519,7 @@ impl RepositoryView {
                 if let Some(id) = tab_id {
                     this.activate_tab(id);
                 } else {
-                    this.open_repo(PathBuf::from(&path_for_click));
+                    this.open_repo(PathBuf::from(&path_for_click), cx);
                 }
                 cx.notify();
             }))

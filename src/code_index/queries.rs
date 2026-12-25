@@ -293,7 +293,7 @@ pub fn index_overview(db_path: &Path) -> Result<IndexOverview> {
 /// git2 statuses 一次给出）；提供 base_branch 时额外并入
 /// merge-base(base)...HEAD 的已提交差异（三点语义）。
 pub fn changed_files_via_git(repo_root: &Path, base_branch: Option<&str>) -> Result<Vec<String>> {
-    let repo = git2::Repository::open(repo_root).map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_OPEN_THE_REPOSITORY, &[("e", &format!("{}", e))])))?;
+    let repo = crate::GitService::open_repository(repo_root).map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_OPEN_THE_REPOSITORY, &[("e", &format!("{}", e))])))?;
     let mut files: HashSet<String> = HashSet::new();
 
     let mut options = git2::StatusOptions::new();

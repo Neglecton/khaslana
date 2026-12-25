@@ -179,6 +179,10 @@ impl RepositoryView {
             DialogState::ConfirmAbortMerge => self
                 .render_confirm_abort_merge_dialog(cx)
                 .into_any_element(),
+            #[cfg(windows)]
+            DialogState::ConfirmInitDirectory { request_id, path } => self
+                .render_init_directory_dialog(request_id, &path, cx)
+                .into_any_element(),
             DialogState::ConfirmWindowClose => self
                 .render_confirm_window_close_dialog(cx)
                 .into_any_element(),
@@ -363,6 +367,47 @@ impl RepositoryView {
             )
             .child(detail)
             .child(actions)
+    }
+
+    #[cfg(windows)]
+    fn render_init_directory_dialog(&self, request_id: u64, path: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::system_integration::messages as explorer;
+        let handle = self.scroll_handle("init-directory-path");
+        let content = div().id("init-directory-path-content")
+            .max_h(px(144.0)).overflow_y_scroll().track_scroll(&handle)
+            .text_size(px(ui_theme::TYPE_BODY)).text_color(rgb(ui_theme::CONTENT_PRIMARY))
+            .child(system::windows_native_path(path));
+        self.dialog_panel(ui_text(explorer::INIT_TITLE), cx)
+            .child(div().text_size(px(ui_theme::TYPE_BODY)).text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                .child(ui_text(explorer::INIT_DESCRIPTION)))
+            .child(scrollable_frame_intrinsic("init-directory-path", ScrollbarMode::Vertical,
+                content.into_any_element(), handle, cx))
+            .child(div().flex().flex_col().gap_1()
+                .child(div().flex().items_center().gap_3().flex_wrap()
+                    .text_size(px(ui_theme::TYPE_BODY)).text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                    .child(ui_text(explorer::OBJECT_FORMAT))
+                    .child(crate::ui::components::settings_segmented_group().children([
+                        (git2::ObjectFormat::Sha1, explorer::SHA1),
+                        (git2::ObjectFormat::Sha256, explorer::SHA256),
+                    ].into_iter().map(|(format, label)| {
+                        segmented_button(
+                            format!("init-{request_id}-{}", format.str()),
+                            self.directory_requests.init_format() == format,
+                            true,
+                        )
+                        .accessibility_label(ui_text(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.directory_requests.select_init_format(request_id, format);
+                            cx.notify();
+                        }))
+                        .child(ui_text(label))
+                    }))))
+                .child(div().text_size(px(12.0)).text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .child(ui_text(explorer::FORMAT_HINT))))
+            .child(dialog_actions()
+                .child(self.button(ui_text(messages::CANCEL), true, |this, _, _| this.close_dialog(), cx))
+                .child(self.primary_button(ui_text(explorer::INIT), true,
+                    move |this, _, _| this.confirm_init_directory(request_id), cx)))
     }
 
     fn render_confirm_window_close_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {

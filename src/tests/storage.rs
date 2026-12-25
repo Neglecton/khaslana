@@ -29,6 +29,34 @@ fn code_index_batch_is_atomic_on_mid_batch_failure() {
 }
 
 #[test]
+fn sha256_operations_session_and_recents_reopen_the_actual_repository_format() {
+    use crate::git::test_support::git_test_support as support;
+    let (temp, storage) = temp_storage();
+    let repos = [support::cli_repo("sha1"), support::cli_repo("sha256")];
+    let mut heads = Vec::new();
+    let mut paths = Vec::new();
+    for (dir, repo, _) in &repos {
+        support::write_file(dir.path(), "file", "content");
+        heads.push(support::commit_all(repo, "head"));
+        paths.push(dir.path().to_owned());
+        storage.upsert_recent_repo(dir.path()).unwrap();
+    }
+    let state = SessionState { active_repo_path: paths.last().cloned(), repo_paths: paths };
+    storage.save_session_state(&state).unwrap();
+    drop(storage);
+    let storage = AppStorage::open(temp.path().join("app.sqlite3")).unwrap();
+    let loaded = storage.load_session_state().unwrap().unwrap();
+    assert_eq!(loaded, state);
+    let recent = storage.load_recent_repos().unwrap();
+    assert_eq!(recent.len(), 2);
+    for (path, head) in loaded.repo_paths.iter().zip(heads) {
+        assert!(recent.iter().any(|(stored, _)| stored == path));
+        let repo = crate::GitService::open_worktree(path).unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(head));
+    }
+}
+
+#[test]
 fn session_state_round_trip() {
     let (_temp, storage) = temp_storage();
     let state = SessionState {
@@ -447,6 +475,19 @@ fn recent_repo_upsert_dedups_same_path() {
     let recent = storage.load_recent_repos().unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].0, PathBuf::from("C:/repo/a"));
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_open_and_git_snapshot_activation_share_one_recent_entry() {
+    let (_temp, storage) = temp_storage();
+    let selected = Path::new(r"D:\项目 & 示例\仓库");
+    storage.upsert_recent_repo(selected).unwrap();
+    storage.upsert_recent_repo(Path::new("D:/项目 & 示例/仓库/")).unwrap();
+
+    let recent = storage.load_recent_repos().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].0.as_os_str(), selected.as_os_str());
 }
 
 // 最近仓库按最后打开时间倒序返回；跨秒 upsert 保证顺序确定。

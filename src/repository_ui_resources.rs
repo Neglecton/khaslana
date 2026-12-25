@@ -4,6 +4,7 @@ pub const SWITCH_REPOSITORY: UiMessage = UiMessage::new("repository_ui.switch_re
 pub const OPEN_PROJECTS: UiMessage = UiMessage::new("repository_ui.open_projects", "打开项目", "Open projects");
 pub const RECENT_PROJECTS: UiMessage = UiMessage::new("repository_ui.recent_projects", "最近的项目", "Recent projects");
 pub const NO_MATCHING_REPOSITORIES: UiMessage = UiMessage::new("repository_ui.no_matching_repositories", "没有匹配的仓库", "No matching repositories");
+pub const CREATE_REPOSITORY: UiMessage = UiMessage::new("repository_ui.create_repository", "新建仓库…", "Create repository…");
 pub const CLONE_REPOSITORY: UiMessage = UiMessage::new("repository_ui.clone_repository", "克隆仓库…", "Clone repository…");
 pub const OPEN_REPOSITORY: UiMessage = UiMessage::new("repository_ui.open_repository", "打开仓库…", "Open repository…");
 pub const CLEAR_REPOSITORY_SEARCH: UiMessage = UiMessage::new("repository_ui.clear_repository_search", "清空仓库搜索", "Clear repository search");

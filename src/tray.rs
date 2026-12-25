@@ -7,7 +7,7 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow},
+    UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow},
 };
 
 const SHOW_MENU_ID: &str = "khaslana-tray-show";
@@ -27,7 +27,6 @@ pub(crate) struct TrayController {
     _icon: TrayIcon,
     show_menu_id: MenuId,
     exit_menu_id: MenuId,
-    window_handle: Option<HWND>,
     show_item: MenuItem,
     exit_item: MenuItem,
 }
@@ -53,7 +52,6 @@ impl TrayController {
             _icon: tray_icon,
             show_menu_id: show_item.id().clone(),
             exit_menu_id: exit_item.id().clone(),
-            window_handle: None,
             show_item,
             exit_item,
         })
@@ -65,31 +63,13 @@ impl TrayController {
         self.exit_item.set_text(khaslana::ui_i18n::text(domain_ui_resources::QUIT_KHASLANA));
     }
 
-    pub(crate) fn attach_window(&mut self, window: &Window) -> Result<(), String> {
-        self.window_handle = Some(window_hwnd(window)?);
-        Ok(())
-    }
-
     pub(crate) fn hide_window(&mut self, window: &Window) -> Result<(), String> {
         let hwnd = window_hwnd(window)?;
-        self.window_handle = Some(hwnd);
         // SAFETY：句柄来自当前仍存活的 GPUI 主窗口，调用发生在其 UI 线程。
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
         }
         Ok(())
-    }
-
-    pub(crate) fn show_window(&self) {
-        let Some(hwnd) = self.window_handle else {
-            return;
-        };
-        // SAFETY：窗口只在应用退出时销毁；托盘控制器与主窗口由同一视图持有。
-        unsafe {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
-        }
     }
 
     pub(crate) fn next_action(&self) -> Option<TrayAction> {
@@ -117,6 +97,24 @@ impl TrayController {
             }
         }
         None
+    }
+}
+
+/// 托盘创建失败时，重复启动仍应能唤起主窗口。
+pub(crate) struct MainWindow(HWND);
+
+impl MainWindow {
+    pub(crate) fn attach(window: &Window) -> Result<Self, String> {
+        window_hwnd(window).map(Self)
+    }
+
+    pub(crate) fn show(&self) {
+        // 句柄与主窗口同生命周期。只还原最小化窗口，避免重复启动取消最大化。
+        unsafe {
+            let mode = if IsIconic(self.0) != 0 { SW_RESTORE } else { SW_SHOW };
+            ShowWindow(self.0, mode);
+            SetForegroundWindow(self.0);
+        }
     }
 }
 

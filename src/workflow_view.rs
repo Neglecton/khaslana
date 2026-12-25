@@ -16,7 +16,6 @@ use inputs::WorkflowInputControl;
 use crate::ui::theme::rgb;
 use chrono::{DateTime, Local};
 use directories::BaseDirs;
-use git2::Repository;
 use gpui::{
     ClickEvent, Context, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, Window, div,
     prelude::*, px, uniform_list,
@@ -742,7 +741,7 @@ impl RepositoryView {
             let cleanup_report = Arc::new(std::sync::Mutex::new(Vec::new()));
             let result = catch_unwind(AssertUnwindSafe(
                 || -> khaslana::Result<(RepositorySnapshot, Vec<WorkflowLogEntry>, String)> {
-                    let mut repo = Repository::open(&repo_path)?;
+                    let mut repo = khaslana::GitService::open_repository(&repo_path)?;
                     let mut log: Vec<WorkflowLogEntry> = Vec::new();
                     let mut registry = khaslana::WorkflowActionRegistry::default();
                     if let Some(external) = external {
@@ -791,7 +790,7 @@ impl RepositoryView {
                         Ok(Ok(_)) => unreachable!(),
                     };
                     let snapshot = catch_unwind(AssertUnwindSafe(|| {
-                        Repository::open(&repo_path).ok()
+                        khaslana::GitService::open_repository(&repo_path).ok()
                             .and_then(|mut repo| service.snapshot_after_operation(&mut repo).ok())
                     }))
                     .ok()
@@ -1984,7 +1983,7 @@ impl RepositoryView {
             .active_tab_id()
             .ok_or_else(|| khaslana::GitError::Message(khaslana::ui_i18n::text(messages::OPEN_A_REPOSITORY_FIRST).into()))?;
         let service = self.service_for_tab(tab_id);
-        let repo = Repository::open(repo_path)?;
+        let repo = khaslana::GitService::open_repository(repo_path)?;
         let base_options = WorkflowRunOptions {
             default_remote: self.current_remote().unwrap_or_else(|| "origin".into()),
             input_vars: BTreeMap::new(),
@@ -2055,7 +2054,7 @@ impl RepositoryView {
         tab_id: crate::RepoTabId,
     ) -> khaslana::Result<WorkflowPreview> {
         let service = self.service_for_tab(tab_id);
-        let repo = Repository::open(repo_path)?;
+        let repo = khaslana::GitService::open_repository(repo_path)?;
         let data_dir = khaslana::storage::active_data_dir();
         let config = if let Some(data_dir) = &data_dir {
             load_mcp_config(data_dir)?

@@ -29,6 +29,26 @@ fn listing_does_not_install_and_downloads_only_selected_template() {
 }
 
 #[test]
+fn sha256_transport_template_cache_tracks_source_format() {
+    let target = TempDir::new().unwrap();
+    for format in ["sha256", "sha1"] {
+        let (dir, repo, service) = git_support::cli_repo(format);
+        git_support::write_file(dir.path(), "work-studio-files/demo.json5", FIRST);
+        let head = git_support::commit_all(&repo, "template").to_string();
+        let url = git_support::path_url(dir.path());
+        let result = list_templates_from_url(&service, target.path(), &url);
+        if format == "sha256" {
+            assert_eq!(result.unwrap()[0].commit, head);
+        } else {
+            assert!(result.unwrap_err().is_message(crate::types::domain_ui_resources::REMOTE_OBJECT_FORMAT_MISMATCH.key));
+        }
+        let cache = target.path().join(CACHE_DIR);
+        assert_eq!(git_support::git(&cache, &["rev-parse", "--show-object-format"]).trim(), "sha256");
+        git_support::git(&cache, &["fsck", "--full"]);
+    }
+}
+
+#[test]
 fn download_keeps_existing_local_template() {
     let (source_dir, source, service) = git_support::init_repo();
     git_support::write_file(source_dir.path(), "work-studio-files/demo.json5", SECOND);

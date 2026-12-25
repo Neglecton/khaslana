@@ -3,7 +3,6 @@ mod messages;
 
 use std::collections::BTreeMap;
 
-use git2::Repository;
 use gpui::{Context, CursorStyle, IntoElement, MouseButton, div, prelude::*, px};
 use khaslana::{SubmoduleInfo, SubmoduleRemoteSyncStatus, SubmoduleState};
 
@@ -107,7 +106,7 @@ impl RepositoryView {
 
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<Vec<SubmoduleInfo>> {
-                let repo = Repository::open(repo_path)?;
+                let repo = khaslana::GitService::open_repository(repo_path)?;
                 service.submodules(&repo)
             })();
             match result {
@@ -163,7 +162,7 @@ impl RepositoryView {
 
         self.tasks.spawn(TaskKind::Long, move || {
             let result = (|| -> khaslana::Result<Vec<(String, SubmoduleRemoteSyncStatus)>> {
-                let repo = Repository::open(repo_path)?;
+                let repo = khaslana::GitService::open_repository(repo_path)?;
                 service.submodule_remote_sync_statuses(&repo)
             })();
             match result {

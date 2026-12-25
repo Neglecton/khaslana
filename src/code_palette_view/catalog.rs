@@ -332,6 +332,8 @@ pub(super) fn function_entries(
             SettingsCategory::CodeIndex => khaslana::ui_i18n::text(messages::SETTINGS_CODE_INDEX_KNOWLEDGE_GRAPH_REBUILD_CODE_INDEX),
             SettingsCategory::Theme => khaslana::ui_i18n::text(messages::SETTINGS_THEME_DARK_LIGHT_COLORS_FONTS_THEME_APPEARANCE),
             SettingsCategory::Update => khaslana::ui_i18n::text(messages::SETTINGS_VERSION_UPDATE_CHECKS_DATA_DIRECTORY_MIGRATION_UPDATE),
+            #[cfg(windows)]
+            SettingsCategory::SystemIntegration => khaslana::ui_i18n::text(crate::system_integration::messages::KEYWORDS),
             SettingsCategory::Shortcuts => khaslana::ui_i18n::text(messages::SETTINGS_KEYS_KEYBOARD_SHORTCUTS_KEYBOARD_SHORTCUT),
             SettingsCategory::About => khaslana::ui_i18n::text(messages::SETTINGS_ABOUT_VERSION_INFORMATION_ABOUT),
         };

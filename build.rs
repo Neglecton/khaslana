@@ -1,4 +1,12 @@
 fn main() {
+    println!("cargo:rerun-if-changed=src/git/smart_push.c");
+    let git2 = std::path::PathBuf::from(std::env::var_os("DEP_GIT2_ROOT").unwrap());
+    cc::Build::new()
+        .include(git2.join("include"))
+        .define("GIT_EXPERIMENTAL_SHA256", "1")
+        .file("src/git/smart_push.c")
+        .compile("klado_smart_push");
+
     println!("cargo:rerun-if-changed=assets/windows/app.rc");
     println!("cargo:rerun-if-changed=assets/app.ico");
 

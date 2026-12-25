@@ -1,6 +1,7 @@
 """仅供离线集成测试：127.0.0.1 SSH 公钥认证和最小空仓库 ref 广告。
 
-不执行 shell/git，不实现 pack；仅读取测试传入的公钥。主机私钥仅在内存中。
+默认不执行 Git。仅 --git-dir 模式转发到指定的临时裸库；不执行 shell。
+只接受测试传入的公钥。主机私钥仅在内存中。
 启动：python -u scripts/ssh-local-test-server.py --authorized-key TEMP.pub
 stdin 接受 rotate/stop；stdout 是 ready/rotated JSON。--self-test 验证服务自身。
 """
@@ -9,7 +10,9 @@ import base64
 import io
 import json
 import logging
+import os
 import socket
+import subprocess
 import threading
 
 import paramiko
@@ -29,9 +32,10 @@ def new_key():
 
 
 class Server:
-    def __init__(self, authorized, events=None):
+    def __init__(self, authorized, events=None, git_dir=None):
         self.authorized = authorized
         self.events = events
+        self.git_dir = git_dir
         self.lock = threading.Lock()
         self.key = new_key()
         self.stopped = threading.Event()
@@ -72,8 +76,41 @@ class Server:
             self.workers.append(worker)
             worker.start()
 
+    def serve_git(self, channel, service):
+        # 与 git_command 一致，禁用全局配置、钩子及凭据。仅记录临时库的协议包头。
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
+                   GIT_TRACE_PACKET=os.path.join(self.git_dir, service + ".trace"))
+        args = ["git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", service, "."]
+        channel.settimeout(15)
+        with subprocess.Popen(args, cwd=self.git_dir, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as process:
+            # 两个方向独立转发，不能等客户端先发 EOF，Git 必须先发引用公告。
+            def forward_input():
+                try:
+                    with process.stdin as stream:
+                        while data := channel.recv(65536):
+                            stream.write(data)
+                            stream.flush()
+                except (EOFError, OSError):
+                    pass
+
+            writer = threading.Thread(target=forward_input, daemon=True)
+            writer.start()
+            try:
+                while data := process.stdout.read1(65536):
+                    channel.sendall(data)
+                channel.send_exit_status(process.wait(timeout=5))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                channel.close()
+                writer.join(2)
+
     def serve(self, client, host_key):
         owner = self
+        service = None
 
         class Auth(paramiko.ServerInterface):
             def get_allowed_auths(self, username):
@@ -88,7 +125,15 @@ class Server:
                 return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
             def check_channel_exec_request(self, channel, command):
-                if command != b"git-upload-pack '/offline.git'":
+                nonlocal service
+                # 不解析或执行客户端命令，路径和子命令均为固定白名单。
+                if service is not None:
+                    return False
+                if command == b"git-upload-pack '/offline.git'":
+                    service = "upload-pack"
+                elif owner.git_dir and command == b"git-receive-pack '/offline.git'":
+                    service = "receive-pack"
+                else:
                     return False
                 # 收到认证后的 exec 才记成功，不能把无签名 publickey probe 当认证通过。
                 owner.event("authenticated_exec")
@@ -105,6 +150,9 @@ class Server:
             transport.start_server(server=Auth())
             channel = transport.accept(8)
             if channel is None or not ready.wait(8):
+                return
+            if self.git_dir:
+                self.serve_git(channel, service)
                 return
             # Git v0 空仓库的伪引用，仅用于 connect_auth 的 ref 握手。
             body = b"0" * 40 + b" capabilities^{}\x00multi_ack thin-pack side-band-64k ofs-delta\n"
@@ -158,6 +206,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--authorized-key")
     parser.add_argument("--events")
+    parser.add_argument("--git-dir", type=os.path.abspath, help="仅限本次测试创建的临时裸库")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -169,7 +218,7 @@ def main():
         fields = source.read().split()
     if len(fields) < 2 or fields[0] != "ssh-ed25519":
         parser.error("only a test Ed25519 public key is accepted")
-    server = Server(base64.b64decode(fields[1], validate=True), args.events)
+    server = Server(base64.b64decode(fields[1], validate=True), args.events, args.git_dir)
     try:
         print(json.dumps(server.info("ready")), flush=True)
         import sys

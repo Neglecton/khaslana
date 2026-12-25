@@ -252,9 +252,9 @@ impl RepositoryView {
                         self.activate_tab(tab_id);
                         self.locate_search_branch(name);
                     }
-                    SearchTarget::SavedRepository(path) => self.open_repo(path),
+                    SearchTarget::SavedRepository(path) => self.open_repo(path, cx),
                     SearchTarget::SavedBranch(path, name, kind) => {
-                        self.open_saved_search_branch(path, name, kind)
+                        self.open_saved_search_branch(path, name, kind, cx)
                     }
                     SearchTarget::Tag(tab_id, name) => {
                         self.activate_tab(tab_id);

@@ -366,7 +366,7 @@ pub fn run_review_agent_with_languages(
     on_event: &mut impl FnMut(AgentEvent),
     languages: TaskLanguages,
 ) -> Result<Option<AiReviewResult>> {
-    let repo = git2::Repository::open(&input.repo_path)?;
+    let repo = crate::GitService::open_repository(&input.repo_path)?;
 
     on_event(AgentEvent::Progress(localized(languages.output, "正在准备评审上下文…", "Preparing review context…").to_string()));
     let entries = collect_initial_entries(service, &repo, input, languages.system)?;
@@ -602,6 +602,8 @@ fn collect_initial_entries(
     input: &ReviewAgentInput,
     language: Language,
 ) -> Result<Vec<InitialDiffEntry>> {
+    // 逐文件差异允许降级；目标提交本身无效时必须在发送评审请求前终止。
+    service.find_commit_by_oid(repo, &input.target_commit_oid)?;
     let mut entries = Vec::with_capacity(input.compare_files.len());
     for file in &input.compare_files {
         let patch = match service.browse_file_diff_for_compare(

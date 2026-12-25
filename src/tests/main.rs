@@ -448,11 +448,15 @@ fn settings_categories_include_about_with_unique_labels() {
         (SettingsCategory::Proxy, "网络代理"),
         (SettingsCategory::Ai, "AI 设置"),
         (SettingsCategory::ExternalMerge, "合并工具"),
+        (SettingsCategory::CodeIndex, "代码索引"),
         (SettingsCategory::Theme, "外观"),
+        #[cfg(windows)]
+        (SettingsCategory::SystemIntegration, "系统集成"),
         (SettingsCategory::Update, "更新设置"),
         (SettingsCategory::Shortcuts, "快捷键"),
         (SettingsCategory::About, "关于"),
     ];
+    assert_eq!(categories.map(|(category, _)| category), crate::settings_center::SETTINGS_CATEGORY_ORDER);
     let mut labels: Vec<&str> = categories.iter().map(|(_, label)| *label).collect();
     labels.sort_unstable();
     labels.dedup();
@@ -1338,7 +1342,11 @@ fn repo_switcher_sections_actions_fixed_order() {
     let sections = build_repo_switcher_sections(None, vec![], vec![]);
     assert_eq!(
         sections.actions,
-        vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open]
+        vec![
+            RepoSwitcherAction::Create,
+            RepoSwitcherAction::Clone,
+            RepoSwitcherAction::Open,
+        ]
     );
     assert!(sections.open.is_empty());
     assert!(sections.recent.is_empty());
@@ -1430,7 +1438,11 @@ fn repo_switcher_filter_sections_filters_both_areas() {
     assert_eq!(filtered.recent[0].path_key, "khaslana-broker");
     assert_eq!(
         filtered.actions,
-        vec![RepoSwitcherAction::Clone, RepoSwitcherAction::Open]
+        vec![
+            RepoSwitcherAction::Create,
+            RepoSwitcherAction::Clone,
+            RepoSwitcherAction::Open,
+        ]
     );
 
     // 空查询原样返回

@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 
 use super::*;
 use crate::git::test_support::git_test_support as git_support;
-use crate::types::SubmoduleRemoteSyncStatus;
+use crate::types::{CloneOptions, SubmoduleRemoteSyncStatus};
 
 #[cfg(windows)]
 #[test]
@@ -217,32 +217,32 @@ fn clone_honors_custom_proxy_settings() {
             match listener.accept() {
                 Ok(pair) => break pair,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return String::new();
-                    }
+                    assert!(std::time::Instant::now() < deadline, "假代理未收到克隆连接");
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 Err(err) => panic!("假代理 accept 失败：{err}"),
             }
         };
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
+        // Windows 接受的连接继承监听器的非阻塞模式。CONNECT 可能晚于握手到达，
+        // 必须切回阻塞模式让读超时生效，不能把 WouldBlock 当作请求结束。
+        stream.set_nonblocking(false).unwrap();
+        let timeout = Some(std::time::Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    request.extend_from_slice(&buf[..n]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(_) => break,
+            let n = stream.read(&mut buf).expect("假代理读取 CONNECT 请求失败");
+            assert_ne!(n, 0, "CONNECT 请求头尚未完整，克隆连接已关闭");
+            request.extend_from_slice(&buf[..n]);
+            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
             }
+            assert!(request.len() < 64 * 1024, "CONNECT 请求头过大");
         }
-        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        stream
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            .expect("假代理发送 502 响应失败");
         String::from_utf8_lossy(&request).into_owned()
     });
 

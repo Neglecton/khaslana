@@ -41,19 +41,26 @@ fn list_templates_from_url(
     fs::create_dir_all(template_root)?;
     let cache = template_root.join(CACHE_DIR);
     let repo = if cache.exists() {
-        Repository::open_bare(&cache)?
+        crate::GitService::open_bare_repository(&cache)?
     } else {
-        Repository::init_bare(&cache)?
+        // 新缓存必须跟随实际来源的对象格式。已有缓存保持原样，禁止原地重建或转换。
+        let mut source = git2::Remote::create_detached(source_url)?;
+        let format = service.source_format(&mut source, None)?;
+        let mut init = git2::RepositoryInitOptions::new();
+        init.bare(true).object_format(format).no_reinit(true).external_template(false);
+        Repository::init_opts(&cache, &init)?
     };
     let mut remote = repo.remote_anonymous(source_url)?;
+    let actual = remote.url()?;
+    crate::git::transport::check_source(&repo, actual)?;
     let mut fetch = FetchOptions::new();
-    fetch.remote_callbacks(service.remote_callbacks_for_url(None, Some(source_url)));
-    service.apply_fetch_proxy(&mut fetch, Some(source_url))?;
+    fetch.remote_callbacks(service.remote_callbacks_for_url(None, Some(actual)));
+    service.apply_fetch_proxy(&mut fetch, Some(actual))?;
     remote.fetch(
         &["+refs/heads/main:refs/remotes/origin/main"],
         Some(&mut fetch),
         None,
-    )?;
+    ).map_err(crate::git::transport::transfer_error)?;
     let commit = repo
         .find_reference("refs/remotes/origin/main")?
         .peel_to_commit()?;

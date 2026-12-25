@@ -12,8 +12,7 @@ use std::path::Path;
 use bstr::ByteSlice;
 use git2::{BlameOptions, DiffOptions, Repository, Sort};
 
-use super::HistoryRefsCache;
-use super::is_empty_head_error;
+use super::{HistoryRefsCache, push_history_head};
 use crate::{
     GitService,
     types::{
@@ -39,34 +38,17 @@ impl GitService {
         limit: usize,
         refs_cache: Option<&HistoryRefsCache>,
     ) -> Result<(Vec<CommitInfo>, HistoryRefsCache)> {
-        let refs_cache = match refs_cache {
-            Some(cache) => cache.clone(),
-            None => self.commit_graph_refs(repo)?,
-        };
+        let refs_cache = self.history_refs_for(repo, refs_cache, offset)?;
+        let offset = refs_cache.page_offset();
         let mut walk = repo.revwalk()?;
         walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
-        match scope {
-            HistoryScope::CurrentBranch => {
-                if let Err(err) = walk.push_head() {
-                    if is_empty_head_error(&err) {
-                        return Ok((Vec::new(), refs_cache));
-                    }
-                    return Err(err.into());
-                }
+        if scope == HistoryScope::CurrentBranch || refs_cache.starts.is_empty() {
+            if !push_history_head(repo, &mut walk)? {
+                return Ok((Vec::new(), refs_cache));
             }
-            HistoryScope::AllRefs => {
-                if refs_cache.starts.is_empty() {
-                    if let Err(err) = walk.push_head() {
-                        if is_empty_head_error(&err) {
-                            return Ok((Vec::new(), refs_cache));
-                        }
-                        return Err(err.into());
-                    }
-                } else {
-                    for oid in &refs_cache.starts {
-                        walk.push(*oid)?;
-                    }
-                }
+        } else {
+            for oid in &refs_cache.starts {
+                walk.push(*oid)?;
             }
         }
 

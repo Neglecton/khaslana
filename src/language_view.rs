@@ -60,6 +60,8 @@ impl RepositoryView {
                         if let Some(tray) = this.tray.as_mut() {
                             tray.refresh_language();
                         }
+                        #[cfg(windows)]
+                        this.refresh_explorer_language();
                         window.refresh();
                     }
                     cx.notify();

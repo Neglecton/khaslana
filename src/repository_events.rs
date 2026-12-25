@@ -8,6 +8,15 @@ use khaslana::ui_i18n::{encode, text};
 impl RepositoryView {
     pub(crate) fn handle_ui_event(&mut self, event: UiEvent, cx: &mut Context<Self>) {
         match event {
+            #[cfg(windows)]
+            UiEvent::ExternalLaunch { directories } => {
+                self.show_main_window();
+                self.open_external_directories(directories, cx);
+            }
+            #[cfg(windows)]
+            UiEvent::DirectoryChecked(event) => self.finish_directory_check(event, cx),
+            #[cfg(windows)]
+            UiEvent::ExplorerMenuUpdated(result) => self.finish_explorer_menu(result, cx),
             UiEvent::Recovery(event) => self.handle_recovery_event(event, cx),
             UiEvent::ConflictDraftApplied { tab_id, session_id, path, draft, snapshot, resolve } => {
                 self.with_tab_context(tab_id, |this| {
@@ -59,6 +68,8 @@ impl RepositoryView {
                 self.feedbacks.retain(|feedback| !feedback.is_expired(now));
                 let feedbacks_expired = self.feedbacks.len() != feedbacks_before;
                 self.handle_tray_action(cx);
+                #[cfg(windows)]
+                self.process_directory_requests(cx);
                 // 周期静默更新检查（12 小时一次）：到期才触发；fire 时读取
                 // auto_check 开关（会话中切换设置即时生效）；重排下次时刻
                 // 无条件执行，开关关闭也不堆积错过的检查。
@@ -211,6 +222,10 @@ impl RepositoryView {
             } => {
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id {
+                        // 快照到达前仍处于忙碌状态，保留快速打开失败的通知，旧请求不得弹出。
+                        if this.busy {
+                            this.notify_error(error.clone(), cx);
+                        }
                         this.loading = RepositoryLoading::default();
                         this.operation_kind = OperationKind::Local;
                         this.status = encode(messages::LOAD_FAILED, &[]).to_string();
@@ -1539,7 +1554,10 @@ impl RepositoryView {
             }
             UiEvent::OpenRepositoryFolderSelected { path } => {
                 if let Some(path) = path {
-                    self.open_repo(path);
+                    #[cfg(windows)]
+                    self.open_external_directories(vec![path], cx);
+                    #[cfg(not(windows))]
+                    self.open_repo(path, cx);
                 } else {
                     self.status = encode(messages::FOLDER_CANCELLED, &[]).to_string();
                     self.last_error = None;
@@ -1851,8 +1869,14 @@ impl RepositoryView {
                 self.available_update = Some(manifest.clone());
                 self.status = encode(messages::UPDATE_FOUND, &[("version", &manifest.version.to_string())]);
                 self.last_error = None;
-                if trigger == UpdateCheckTrigger::Periodic {
-                    // 周期静默检查：不弹模态框，只弹可点击气泡直达更新设置；
+                #[cfg(windows)]
+                let opening_directory = self.directory_requests.has_pending();
+                #[cfg(not(windows))]
+                let opening_directory = false;
+                if trigger == UpdateCheckTrigger::Periodic
+                    || (trigger == UpdateCheckTrigger::Startup && opening_directory)
+                {
+                    // 启动更新不覆盖外部目录的初始化确认，沿用周期检查的气泡入口。
                     // 同版本已提示过（点 ✕ / 超时消失 = 稍后）不再重复打扰，
                     // 设置页常驻「发现新版本」卡片仍可查。
                     if let Some(message) =

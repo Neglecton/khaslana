@@ -108,12 +108,17 @@ pub struct SshEndpoint {
     pub host: String,
     pub port: u16,
 }
+
+pub(crate) fn is_ssh_scheme(scheme: &str) -> bool {
+    ["ssh", "git+ssh", "ssh+git"].iter().any(|name| scheme.eq_ignore_ascii_case(name))
+}
+
 impl SshEndpoint {
     pub fn from_url(url: &str) -> Result<Option<Self>> {
         let url = url.trim();
-        let (authority, explicit_port) = if let Some(rest) = url
-            .strip_prefix("ssh://")
-            .or_else(|| url.strip_prefix("git+ssh://"))
+        let (authority, explicit_port) = if let Some((_, rest)) = url
+            .split_once("://")
+            .filter(|(scheme, _)| is_ssh_scheme(scheme))
         {
             (rest.split(['/', '?', '#']).next().unwrap_or(""), true)
         } else if url.contains("://") || !url.contains(':') || url.as_bytes().get(1) == Some(&b':')

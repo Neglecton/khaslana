@@ -1,7 +1,9 @@
 //! 挂载于 ssh_host_trust 的私有子模块；不调用默认存储或读取真实 known_hosts。
 //! 手动运行：cargo test --lib ssh_local_integration -- --ignored --nocapture
-//! 仅需现有 Python + paramiko；不执行 ssh、ssh-keygen、git 或访问网络远端。
+//! 默认仅需现有 Python + paramiko；显式设置 KLADO_TEST_SSH_GIT=1 才使用 Git CLI。
+//! 两种模式都不调用 ssh、ssh-keygen，也不访问回环以外的主机。
 use super::*;
+use crate::git::test_support::cli::{cli_init, git};
 use crate::ssh_keys::{GenerateSshKeyRequest, KeyProtection, SshKeyManager};
 use base64::engine::general_purpose::STANDARD;
 use std::{
@@ -21,12 +23,16 @@ struct LocalServer {
 }
 
 impl LocalServer {
-    fn start(public_key: &Path, events: PathBuf) -> Self {
+    fn start(public_key: &Path, events: PathBuf, git_dir: Option<&Path>) -> Self {
         // 可用绝对解释器路径覆盖；PATH 不参与任何 SSH 可执行程序查找。
         let python = std::env::var_os("KHASLANA_TEST_PYTHON").unwrap_or_else(|| "python".into());
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ssh-local-test-server.py");
         let mut command = Command::new(python);
-        command.args(["-u", "-B"]).arg(script)
+        command.args(["-I", "-u", "-B"]).arg(script);
+        if let Some(root) = git_dir {
+            command.arg("--git-dir").arg(root);
+        }
+        command
             .arg("--authorized-key").arg(public_key)
             .arg("--events").arg(&events)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -79,6 +85,11 @@ impl Drop for LocalServer {
         // 即使断言 panic，也不能留下监听本地端口的辅助进程。
         let _ = writeln!(self.stdin, "stop");
         let _ = self.stdin.flush();
+        // 先让服务关闭通道并回收可能仍在退出的 Git 子进程。
+        for _ in 0..100 {
+            if let Ok(Some(_)) = self.child.try_wait() { return; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -127,6 +138,23 @@ fn connect(
     provider: &dyn HostTrustProvider,
     repo: &git2::Repository,
 ) -> Attempt {
+    with_ssh(server, storage, private_key, passphrase, provider, |url, callbacks| {
+        let mut remote = repo.remote_anonymous(url)?;
+        let connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks),
+            Some(git2::ProxyOptions::new()))?;
+        drop(connection);
+        Ok(())
+    })
+}
+
+fn with_ssh(
+    server: &LocalServer,
+    storage: &AppStorage,
+    private_key: &Path,
+    passphrase: Option<&str>,
+    provider: &dyn HostTrustProvider,
+    operation: impl FnOnce(&str, git2::RemoteCallbacks<'_>) -> std::result::Result<(), git2::Error>,
+) -> Attempt {
     let endpoint = SshEndpoint { host: "127.0.0.1".into(), port: server.port };
     let certificates = RefCell::new(0usize);
     let credentials = RefCell::new(0usize);
@@ -170,12 +198,8 @@ fn connect(
         }
     });
     let url = format!("ssh://git@127.0.0.1:{}/offline.git", server.port);
-    let mut remote = repo.remote_anonymous(&url).unwrap();
-    // 明确无代理；不继承用户 http.proxy，也不调用 SSH agent 或外部 ssh。
-    // git2 0.21 的默认 kind 为 GIT_PROXY_NONE，没有 none() setter。
-    let proxy = git2::ProxyOptions::new();
-    let result = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), Some(proxy))
-        .map(|connection| drop(connection));
+    // 各操作显式传入 ProxyOptions::new()，git2 0.21 默认是 GIT_PROXY_NONE。
+    let result = operation(&url, callbacks);
     Attempt {
         result,
         trust_failure: trust_failure.into_inner(),
@@ -184,9 +208,103 @@ fn connect(
     }
 }
 
+fn git_round_trip(format: &str, private_key: &Path, passphrase: Option<&str>) {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let storage = AppStorage::open(root.join("isolated.sqlite")).unwrap();
+    let source = root.join("source");
+    let bare = root.join("remote.git");
+    let fetched = root.join("fetched.git");
+    for path in [&bare, &fetched] {
+        std::fs::create_dir(path).unwrap();
+        git(path, &["init", "--bare", "--template=", "-b", "main", &format!("--object-format={format}")]);
+    }
+    std::fs::create_dir(&source).unwrap();
+    cli_init(&source, format);
+    std::fs::write(source.join("payload"), format!("test {format}")).unwrap();
+    git(&source, &["add", "payload"]);
+    git(&source, &["commit", "-m", "loopback fixture"]);
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    let head = head.trim();
+    let repo = crate::git::GitService::open_worktree(&source).unwrap();
+    assert_eq!(repo.object_format().str(), format);
+    let server = LocalServer::start(&private_key.with_extension("pub"),
+        root.join("events.jsonl"), Some(&bare));
+    let trust = DecisionRecorder::new(&server, HostTrustDecision::TrustAndSave);
+    let push = with_ssh(&server, &storage, private_key, passphrase, &trust, |url, callbacks| {
+        let remote = repo.remote("origin", url)?;
+        let mut options = git2::PushOptions::new();
+        options.remote_callbacks(callbacks).proxy_options(git2::ProxyOptions::new());
+        // 用临时 SQLite 验证主机，复用生产推送入口和逐引用确认逻辑。
+        crate::git::transport::upload(&remote, repo.object_format(), "refs/heads/main:refs/heads/main", &options)
+            .map_err(|error| git2::Error::from_str(&error.to_string()))
+    });
+    push.result.unwrap_or_else(|error| panic!("{format} klado_push: {error}"));
+    assert!(push.certificates > 0 && push.credentials > 0);
+    assert_eq!(git(&bare, &["rev-parse", "HEAD"]).trim(), head);
+    let trace = std::fs::read_to_string(bare.join("receive-pack.trace")).unwrap();
+    let command = trace.lines().find(|line| line.contains("receive-pack< ")
+        && line.contains("refs/heads/main")).expect("Git 必须实际收到推送命令");
+    assert!(command.contains(head), "{command}");
+    assert_eq!(command.contains("object-format=sha256"), format == "sha256", "{command}");
+    eprintln!("{format} push confirmed {command}");
+
+    // 独立空裸库没有推送端的对象或跟踪引用。直接抓到 main，让 Git CLI 解析其 HEAD。
+    let dest = crate::git::GitService::open_bare_repository(&fetched).unwrap();
+    // libgit2 的 is_empty 还要求 HEAD 指向其配置的默认分支，不一定是 main。
+    assert!(git(&fetched, &["for-each-ref"]).is_empty());
+    assert!(!dest.odb().unwrap().exists(repo.head().unwrap().target().unwrap()));
+    let fetch = with_ssh(&server, &storage, private_key, passphrase, &trust, |url, callbacks| {
+        let mut remote = dest.remote("origin", url)?;
+        let mut options = git2::FetchOptions::new();
+        options.remote_callbacks(callbacks).proxy_options(git2::ProxyOptions::new());
+        remote.fetch(&["+refs/heads/main:refs/heads/main"], Some(&mut options), None)
+    });
+    fetch.result.unwrap_or_else(|error| panic!("{format} fetch: {error}"));
+    assert!(fetch.certificates > 0 && fetch.credentials > 0);
+    assert_eq!(trust.count(), 1);
+    assert_eq!(server.authenticated_connections(), 2);
+    let trace = std::fs::read_to_string(bare.join("upload-pack.trace")).unwrap();
+    assert!(trace.contains(&format!("want {head}")), "{trace}");
+    assert_eq!(git(&fetched, &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(git(&fetched, &["show", "HEAD:payload"]), format!("test {format}"));
+    for path in [&bare, &fetched] { git(path, &["fsck", "--full"]); }
+    eprintln!("PASS {format} encrypted={} SSH receive-pack + upload-pack HEAD={head}", passphrase.is_some());
+}
+
 #[test]
 #[ignore = "离线本机集成：需现有 Python/paramiko，统一构建后显式运行"]
 fn ssh_local_integration_ed25519_auth_and_host_pinning() {
+    // libgit2 在证书回调之前就会查找 ~/.ssh/known_hosts。仅在运行本测试的
+    // 独立子进程中设置全局搜索路径，不影响同一测试二进制中的其他用例。
+    const CHILD: &str = "KLADO_SSH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let name = concat!(module_path!(), "::ssh_local_integration_ed25519_auth_and_host_pinning");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--ignored", "--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env_clear().env(CHILD, "1").current_dir(home.path());
+        for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT", "KHASLANA_TEST_PYTHON", "KLADO_TEST_SSH_GIT"] {
+            if let Some(value) = std::env::var_os(key) { child.env(key, value); }
+        }
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+                    "XDG_CONFIG_HOME", "TEMP", "TMP", "TMPDIR"] {
+            child.env(key, home.path());
+        }
+        assert!(child.status().unwrap().success(), "隔离 SSH 测试失败");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let path = CString::new(config.path().to_str().unwrap()).unwrap();
+    unsafe {
+        use git2::ConfigLevel::{Global, ProgramData, System, XDG};
+        for level in [Global, XDG, System, ProgramData] {
+            git2::opts::set_search_path(level, config.path()).unwrap();
+        }
+        for option in [libgit2_sys::GIT_OPT_SET_HOMEDIR, libgit2_sys::GIT_OPT_SET_TEMPLATE_PATH] {
+            assert_eq!(libgit2_sys::git_libgit2_opts(option as i32, path.as_ptr()), 0);
+        }
+    }
     for encrypted in [false, true] {
         let temporary = tempfile::tempdir().unwrap();
         let database = temporary.path().join("isolated.sqlite");
@@ -205,7 +323,7 @@ fn ssh_local_integration_ed25519_auth_and_host_pinning() {
         let private_key = manager.private_key_path(&key.id).unwrap();
         assert!(private_key.starts_with(temporary.path()));
         let mut server = LocalServer::start(&private_key.with_extension("pub"),
-            temporary.path().join("server-events.jsonl"));
+            temporary.path().join("server-events.jsonl"), None);
         let repo = git2::Repository::init_bare(temporary.path().join("local.git")).unwrap();
         let reject = DecisionRecorder::new(&server, HostTrustDecision::Reject);
         let first = connect(&server, &storage, &private_key, passphrase, &reject, &repo);
@@ -251,5 +369,11 @@ fn ssh_local_integration_ed25519_auth_and_host_pinning() {
         assert_eq!(server.authenticated_connections(), 2);
         assert_eq!(storage.load_ssh_host_pin("127.0.0.1", server.port).unwrap().unwrap(), saved);
         eprintln!("PASS encrypted={encrypted}: reject -> explicit save -> authenticated reconnect -> changed host rejected");
+        drop(server);
+        if std::env::var("KLADO_TEST_SSH_GIT").as_deref() == Ok("1") {
+            for format in ["sha1", "sha256"] {
+                git_round_trip(format, &private_key, passphrase);
+            }
+        }
     }
 }

@@ -1,3 +1,6 @@
+#[path = "../tests/git/cli.rs"]
+pub(crate) mod cli;
+
 /// Git 测试共享辅助模块。
 ///
 /// 提供跨文件复用的 fixture 构建函数（`init_repo`、`service`、`commit_all` 等），
@@ -13,6 +16,9 @@ pub(crate) mod git_test_support {
     use tempfile::TempDir;
 
     use super::super::{GitService, parents, signature};
+    pub use super::cli::{cli_init, git, git_command};
+    #[cfg(windows)]
+    pub use super::cli::windows_path_length;
     use crate::credentials::PromptCredentialProvider;
     use crate::git::NoopProgress;
 
@@ -31,6 +37,14 @@ pub(crate) mod git_test_support {
         options.initial_head("main");
         let repo = Repository::init_opts(dir.path(), &options).unwrap();
         configure_user(&repo);
+        (dir, repo, service())
+    }
+
+    /// 独立由 Git CLI 建库，确保被测服务按磁盘上的对象格式工作。
+    pub fn cli_repo(format: &str) -> (TempDir, Repository, GitService) {
+        let dir = TempDir::new().unwrap();
+        cli_init(dir.path(), format);
+        let repo = GitService::open_repository(dir.path()).unwrap();
         (dir, repo, service())
     }
 

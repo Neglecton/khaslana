@@ -69,6 +69,77 @@ fn ref_target(repo: &Repository, name: &str) -> Option<Oid> {
 }
 
 #[test]
+fn sha256_operations_recovery_guards_refs_and_warns_after_external_replacement() {
+    for format in ["sha1", "sha256"] {
+        let (dir, repo, service) = git_support::cli_repo(format);
+        git_support::write_file(dir.path(), "tracked.txt", "old");
+        let old = git_support::commit_all(&repo, "before");
+        git_support::write_file(dir.path(), "tracked.txt", "new");
+        let new = git_support::commit_all(&repo, "after");
+        git_support::write_file(dir.path(), "tracked.txt", "staged");
+        git_support::git(dir.path(), &["add", "tracked.txt"]);
+        git_support::write_file(dir.path(), "tracked.txt", "dirty");
+        git_support::write_file(dir.path(), "untracked.txt", "untracked");
+        let before = preserved_state(&repo);
+        let id = old.to_string();
+        let zero = "0".repeat(id.len());
+        let details = service.recovery_commit_details(&repo, &id.to_ascii_uppercase()).unwrap();
+        assert_eq!(details.commit.unwrap().oid, id);
+        assert_eq!(service.recovery_commit_details(&repo, &zero).unwrap().state, RecoveryObjectState::Zero);
+        let mut req = request(&service, &repo, old, "saved");
+        let wrong = if format == "sha256" { id[..40].to_string() } else { format!("{id}{}", "0".repeat(24)) };
+        for invalid in [wrong, id[..8].to_owned(), format!("{id} "), "g".repeat(id.len())] {
+            req.target_oid = invalid;
+            assert!(service.recovery_commit_details(&repo, &req.target_oid).is_err());
+            assert!(service.create_recovery_branch(&repo, &req).is_err());
+        }
+        for invalid in [zero, repo.blob(b"data").unwrap().to_string(), "f".repeat(id.len())] {
+            req.target_oid = invalid;
+            assert!(service.create_recovery_branch(&repo, &req).is_err());
+        }
+        assert!(repo.find_reference("refs/heads/saved").is_err());
+        req.target_oid = id.to_ascii_uppercase();
+        let lock = repo.path().join("refs/heads/saved.lock");
+        fs::write(&lock, b"locked").unwrap();
+        assert!(service.create_recovery_branch(&repo, &req).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"locked");
+        fs::remove_file(lock).unwrap();
+        let created = service.create_recovery_branch(&repo, &req).unwrap();
+        assert_eq!(created.target_oid, id);
+        assert!(created.verification_warning.is_none());
+        assert_eq!(ref_target(&repo, "saved"), Some(old));
+        assert!(service.create_recovery_branch(&repo, &req).is_err());
+        git_support::git(dir.path(), &["pack-refs", "--all"]);
+        assert!(service.create_recovery_branch(&repo, &request(&service, &repo, new, "saved")).is_err());
+        assert_eq!(ref_target(&repo, "saved"), Some(old));
+        req.branch_name = "changed".into();
+        let changed = service.create_recovery_branch_with_verifier(&repo, &req, |repo, name| {
+            repo.reference(name, new, true, "external change")?;
+            read_recovery_reference(repo, name)
+        }).unwrap();
+        assert!(changed.verification_warning.is_some());
+        assert_eq!(ref_target(&repo, "changed"), Some(new));
+        // 已打开的仓库与锁内看到的格式不一致，不能按旧句柄写入新的引用。
+        let config = repo.path().join("config");
+        let original = fs::read(&config).unwrap();
+        let mut altered = original.clone();
+        altered.extend_from_slice(if format == "sha1" {
+            b"\n[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\n"
+        } else {
+            b"\n[extensions]\nobjectFormat = sha1\n"
+        });
+        fs::write(&config, &altered).unwrap();
+        req.branch_name = "stale".into();
+        assert!(service.create_recovery_branch(&repo, &req).is_err());
+        assert_eq!(fs::read(&config).unwrap(), altered);
+        assert!(!repo.path().join("refs/heads/stale").exists());
+        fs::write(config, original).unwrap();
+        assert_eq!(preserved_state(&repo), before);
+        git_support::git(dir.path(), &["fsck", "--full"]);
+    }
+}
+
+#[test]
 fn identity_canonicalizes_all_paths_and_rejects_bare_repository() {
     let (dir, repo, service) = git_support::init_repo();
     let identity = service.recovery_repo_identity(&repo).unwrap();

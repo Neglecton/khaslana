@@ -64,6 +64,7 @@ impl GitService {
         auto_apply: bool,
     ) -> Result<CarryingCheckoutOutcome> {
         let name = branch.0.clone();
+        super::open_config::check_target_branch(repo, &name)?;
         self.carrying_checkout(
             repo,
             &crate::ui_i18n::format(domain_ui_resources::BRANCH, &[("name", &format!("{}", name))]),
@@ -80,6 +81,8 @@ impl GitService {
         auto_apply: bool,
     ) -> Result<CarryingCheckoutOutcome> {
         let name = remote_branch.0.clone();
+        let (_, local_name) = super::remote_branch_name_parts(&name)?;
+        super::open_config::check_target_branch(repo, local_name)?;
         self.carrying_checkout(
             repo,
             &crate::ui_i18n::format(domain_ui_resources::REMOTE_BRANCH, &[("name", &format!("{}", name))]),
@@ -96,6 +99,7 @@ impl GitService {
         auto_apply: bool,
     ) -> Result<CarryingCheckoutOutcome> {
         let name = tag.0.clone();
+        super::open_config::check_detached(repo)?;
         self.carrying_checkout(
             repo,
             &crate::ui_i18n::format(domain_ui_resources::TAG, &[("name", &format!("{}", name))]),

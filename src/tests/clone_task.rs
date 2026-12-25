@@ -1,15 +1,41 @@
 use super::*;
 use khaslana::OperationEvent;
 
-#[test]
-fn retry_cleanup_only_removes_leftover_created_by_failed_attempt() {
-    // 目录不存在：直接克隆。
-    assert_eq!(clone_retry_cleanup(false, false), CloneRetryCleanup::NoCleanup);
-    assert_eq!(clone_retry_cleanup(true, false), CloneRetryCleanup::NoCleanup);
-    // 失败时留下的残留：重试前清理。
-    assert_eq!(clone_retry_cleanup(true, true), CloneRetryCleanup::RemoveLeftover);
-    // 失败时不存在、现在却存在：外部新建内容，禁止删除。
-    assert_eq!(clone_retry_cleanup(false, true), CloneRetryCleanup::BlockTargetExists);
+#[gpui::test]
+fn sha256_transport_clone_cancel_and_retry_isolate_late_events(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clone");
+    let sentinel = path.join("external");
+    cx.update(|cx| {
+        let view = cx.new(RepositoryView::in_memory_for_test);
+        view.update(cx, |view, cx| {
+            let task = |id| CloneTask {
+                id, path: path.clone(), url: String::new(), options: Default::default(),
+                phase: ClonePhase::Running, cancelled: false, cancel_flag: Arc::default(),
+                error: None, progress_message: String::new(), received_objects: 0, total_objects: 0,
+            };
+            view.clone_task = Some(task(1));
+            view.cancel_clone();
+            view.handle_clone_finished(1, Default::default(), cx);
+            assert!(view.clone_task.is_none());
+            assert!(view.tabs.is_empty());
+            assert!(view.storage.load_recent_repos().unwrap().is_empty());
+            view.clone_task = Some(task(2));
+            view.handle_clone_failed(1, "old".into(), true, cx);
+            view.handle_clone_finished(1, Default::default(), cx);
+            assert_eq!(view.clone_task.as_ref().unwrap().id, 2);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(&sentinel, "keep").unwrap();
+            view.handle_clone_failed(2, "failed".into(), false, cx);
+            view.handle_clone_finished(2, Default::default(), cx);
+            view.retry_clone();
+            assert_eq!(view.clone_task.as_ref().unwrap().phase, ClonePhase::Failed);
+            view.dismiss_failed_clone();
+            assert!(view.tabs.is_empty());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+        });
+    });
 }
 
 #[test]

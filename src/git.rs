@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bstr::ByteSlice;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{BIG5, Encoding, GB18030, UTF_8};
-use git2::build::{CheckoutBuilder, RepoBuilder};
+use git2::build::CheckoutBuilder;
 use git2::{
     BranchType, CherrypickOptions, Cred, CredentialType, Delta, DiffFormat, DiffOptions, ErrorCode,
     FetchOptions, FetchPrune, IndexAddOption, ProxyOptions, PushOptions, Reference,
@@ -21,7 +21,7 @@ use git2::{
 use crate::credentials::{CredentialProvider, CredentialRequest, to_git_credential};
 use crate::proxy::NetworkProxySettings;
 use crate::types::{
-    BranchInfo, BranchKind, BranchName, BranchSyncStatus, ChangeState, CloneOptions,
+    BranchInfo, BranchKind, BranchName, BranchSyncStatus, ChangeState,
     CommitFileChange, CommitInfo, CommitMessage, CommitRefInfo, CommitRefKind, DiffEncodingChoice,
     DiffEncodingInfo, DiffLine, DiffLineKind, DiffScope, FileDiff, GitError, HistoryScope,
     OperationEvent, RemoteInfo, RemoteName, RepoPath, RepositorySnapshot, ResetMode, Result,
@@ -32,11 +32,16 @@ use smallvec::SmallVec;
 mod blame;
 mod browse;
 mod checkout_carry;
+mod clone;
 mod commit_trace;
 mod config;
 mod conflicts;
 mod merge;
+pub(crate) mod object_id;
 mod office;
+mod open_config;
+pub(crate) mod transport;
+mod open_directory;
 mod partial_stage;
 mod rebase;
 mod recovery;
@@ -46,6 +51,7 @@ mod stash;
 mod submodule;
 mod worktree_compat;
 
+use object_id::{checked_head, head_commit};
 use worktree_compat::{
     checkout_head_preserving_locked_directories, checkout_index_preserving_locked_directories,
     checkout_tree_preserving_locked_directories, cherrypick_preserving_locked_directories,
@@ -60,6 +66,7 @@ pub use browse::BrowseRefKind;
 pub use checkout_carry::{CarryingCheckoutOutcome, CheckoutAttempt};
 pub use config::{GIT_CONFIG_KEYS, GitConfigItemState, GitConfigLevel, GitConfigScope, GitConfigSnapshot};
 pub use commit_trace::COMMIT_TRACE_OID_LIMIT;
+pub use open_directory::{DirectoryTarget, InitDirectory};
 pub use partial_stage::{LineSelection, SelectedDiffLine, SelectionSide};
 pub use search::CodeSearchMatch;
 
@@ -283,8 +290,21 @@ pub struct GitService {
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryRefsCache {
+    // 不同工作树的 HEAD 独立；路径复用时也不能将旧格式 OID 交给新的对象库。
+    git_dir: std::path::PathBuf,
+    directory_id: Option<open_directory::DirectoryId>,
+    format: Option<git2::ObjectFormat>,
+    head: Option<git2::Oid>,
+    page_offset: usize,
     pub(crate) starts: Vec<git2::Oid>,
     pub(crate) refs_by_oid: BTreeMap<git2::Oid, Vec<CommitRefInfo>>,
+}
+
+impl HistoryRefsCache {
+    /// 仓库被替换时分页从头开始，事件必须按实际偏移决定覆盖或追加。
+    pub fn page_offset(&self) -> usize {
+        self.page_offset
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -345,69 +365,13 @@ impl GitService {
     }
 
     pub fn open(&self, path: &RepoPath) -> Result<RepositorySnapshot> {
-        let mut repo = Repository::open(&path.0)?;
+        let mut repo = Self::open_worktree(&path.0)?;
         self.snapshot(&mut repo)
     }
 
     pub fn open_fast(&self, path: &RepoPath) -> Result<RepositorySnapshot> {
-        let repo = Repository::open(&path.0)?;
+        let repo = Self::open_worktree(&path.0)?;
         self.fast_snapshot(&repo)
-    }
-
-    pub fn clone_repo(&self, url: &str, into: &RepoPath) -> Result<RepositorySnapshot> {
-        self.clone_repo_with_options(url, into, CloneOptions::default())
-    }
-
-    pub fn clone_repo_with_options(
-        &self,
-        url: &str,
-        into: &RepoPath,
-        options: CloneOptions,
-    ) -> Result<RepositorySnapshot> {
-        self.progress
-            .emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::CLONING, &[("url", &format!("{}", url))])));
-
-        let mut fetch_options = FetchOptions::new();
-        fetch_options.remote_callbacks(self.remote_callbacks_for_url(None, Some(url)));
-        self.apply_fetch_proxy(&mut fetch_options, Some(url))?;
-
-        let mut checkout = CheckoutBuilder::new();
-        let checkout_progress = self.progress.clone();
-        // 检出按文件回调，大仓库可达数十万次；节流上报避免淹没 UI 事件队列。
-        let mut last_checkout_emit = Instant::now();
-        checkout.progress(move |path, current, total| {
-            if let Some(path) = path {
-                tracing::debug!("checkout {current}/{total}: {}", path.display());
-            }
-            if current == total || last_checkout_emit.elapsed() >= std::time::Duration::from_millis(100) {
-                last_checkout_emit = Instant::now();
-                checkout_progress.emit(OperationEvent::Progress(crate::ui_i18n::format(
-                    domain_ui_resources::CHECKING_OUT_OBJECTS,
-                    &[("done", &current.to_string()), ("total", &total.to_string())],
-                )));
-            }
-        });
-
-        let mut repo = RepoBuilder::new()
-            .fetch_options(fetch_options)
-            .with_checkout(checkout)
-            .clone(url, &into.0)?;
-
-        // 取消可能在检出阶段才到达（检出回调无法中止 libgit2）；
-        // 进入子模块递归前再检查一次，避免取消后继续拉取子模块。
-        if self.is_cancelled() {
-            return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
-                domain_ui_resources::CLONE_CANCELLED,
-                &[],
-            )));
-        }
-        if options.recursive_submodules {
-            self.update_submodules_recursive(&repo)?;
-        }
-
-        self.progress
-            .emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::CLONED, &[("url", &format!("{}", url))])));
-        self.snapshot(&mut repo)
     }
 
     pub fn snapshot(&self, repo: &mut Repository) -> Result<RepositorySnapshot> {
@@ -427,7 +391,7 @@ impl GitService {
                 .or_else(|| repo.path().parent())
                 .unwrap_or_else(|| repo.path())
                 .to_path_buf(),
-            head: self.head_name(repo),
+            head: self.head_name(repo)?,
             branches: self.local_branches(repo)?,
             changes: Vec::new(),
             remotes: Vec::new(),
@@ -441,6 +405,7 @@ impl GitService {
     }
 
     pub fn snapshot_details(&self, repo: &mut Repository) -> Result<RepositorySnapshot> {
+        let head = self.head_name(repo)?;
         let branches_started = Instant::now();
         let branches = self.branches(repo)?;
         perf_log(
@@ -489,7 +454,7 @@ impl GitService {
                 .or_else(|| repo.path().parent())
                 .unwrap_or_else(|| repo.path())
                 .to_path_buf(),
-            head: self.head_name(repo),
+            head,
             branches,
             changes,
             remotes,
@@ -503,6 +468,7 @@ impl GitService {
     }
 
     pub fn snapshot_metadata(&self, repo: &mut Repository) -> Result<RepositorySnapshot> {
+        let head = self.head_name(repo)?;
         let branches_started = Instant::now();
         let branches = self.branches(repo)?;
         perf_log(
@@ -544,7 +510,7 @@ impl GitService {
                 .or_else(|| repo.path().parent())
                 .unwrap_or_else(|| repo.path())
                 .to_path_buf(),
-            head: self.head_name(repo),
+            head,
             branches,
             changes: Vec::new(),
             remotes,
@@ -558,7 +524,7 @@ impl GitService {
     }
 
     pub fn current_branch(&self, repo: &Repository) -> Option<String> {
-        self.head_name(repo)
+        self.head_name(repo).ok().flatten()
     }
 
     pub fn branch_sync_status(
@@ -703,14 +669,11 @@ impl GitService {
             .renames_head_to_index(true)
             .renames_index_to_workdir(true);
 
-        let statuses = repo.statuses(Some(&mut options))?;
         let mut changes = BTreeMap::<String, WorktreeChange>::new();
-
-        for entry in statuses.iter() {
+        submodule::for_each_status(repo, &mut options, |path, status| {
             // 非 UTF-8 文件名不能让整个仓库状态加载失败：按字节读取并做
             // 有损转换（无法显示的字节替换为 U+FFFD 占位）。
-            let path = String::from_utf8_lossy(entry.path_bytes()).into_owned();
-            let status = entry.status();
+            let path = String::from_utf8_lossy(path).into_owned();
             let change = changes
                 .entry(path.clone())
                 .or_insert_with(|| WorktreeChange {
@@ -725,7 +688,7 @@ impl GitService {
             if let Some(state) = unstaged_state(status) {
                 change.unstaged = Some(state);
             }
-        }
+        })?;
 
         let changes = changes.into_values().collect::<Vec<_>>();
         perf_log(
@@ -868,6 +831,7 @@ impl GitService {
     pub fn test_proxy(&self, repo: &Repository, remote: &RemoteName) -> Result<()> {
         let _remote_context = self.set_remote_context(repo, remote);
         let mut remote_handle = repo.find_remote(&remote.0)?;
+        transport::check_source(repo, remote_handle.url()?)?;
         let remote_url = remote_fetch_url(&remote_handle);
         let proxy_options = self.proxy_options_for_remote(remote_url.as_deref())?;
         let connection = remote_handle.connect_auth(
@@ -907,6 +871,7 @@ impl GitService {
         let _remote_context = self.set_remote_context(repo, remote);
         let mut remote_handle = repo.find_remote(&remote.0)?;
         let mut options = FetchOptions::new();
+        transport::check_source(repo, remote_handle.url()?)?;
         let remote_url = remote_fetch_url(&remote_handle);
         options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
         self.apply_fetch_proxy(&mut options, remote_url.as_deref())?;
@@ -916,7 +881,7 @@ impl GitService {
         let result = remote_handle.fetch(refspecs, Some(&mut options), Some("khaslana fetch"));
         drop(remote_handle);
         drop(options);
-        result?;
+        result.map_err(transport::transfer_error)?;
         Ok(())
     }
 
@@ -1103,38 +1068,17 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::LOCAL_BRANCH_DOES_NOT_EXIST, &[("value0", &format!("{}", local_branch.0))])));
         }
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PUSHING_TO, &[("value0", &format!("{}", local_branch.0)), ("value1", &format!("{}", remote.0)), ("value2", &format!("{}", remote_branch.0))])));
-        let _remote_context = self.set_remote_context(repo, remote);
-        let mut remote_handle = repo.find_remote(&remote.0)?;
-        let mut options = PushOptions::new();
-        let remote_url = remote_push_url(&remote_handle);
-        options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
-        self.apply_push_proxy(&mut options, remote_url.as_deref())?;
-        let refspec = format!(
-            "refs/heads/{}:refs/heads/{}",
-            local_branch.0, remote_branch.0
-        );
-        let result = remote_handle.push(&[refspec.as_str()], Some(&mut options));
-        drop(remote_handle);
-        drop(options);
-        // 常规 non-fast-forward（未拉取远端新提交、或已 fetch 未合并）会被
-        // libgit2 在传输前的客户端检查拦下，返回英文 NotFastForward 错误；
-        // 统一映射为中文引导，与 push_update_reference 回调的文案一致。
-        match result {
-            Ok(()) => {}
-            Err(err) if err.code() == git2::ErrorCode::NotFastForward => {
-                return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::NON_FAST_FORWARD_PUSH, &[])));
-            }
-            Err(err) => return Err(err.into()),
-        }
-
-        if set_upstream && let Ok(mut local) = repo.find_branch(&local_branch.0, BranchType::Local)
-        {
+        let refspec = format!("refs/heads/{}:refs/heads/{}", local_branch.0, remote_branch.0);
+        self.push_refspec(repo, remote, refspec)?;
+        if set_upstream {
             let upstream = format!("{}/{}", remote.0, remote_branch.0);
-            let _ = local.set_upstream(Some(&upstream));
+            repo.find_branch(&local_branch.0, BranchType::Local)
+                .and_then(|mut local| local.set_upstream(Some(&upstream)))
+                .map_err(transport::after_push)?;
         }
 
         self.progress.emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::PUSHED_TO, &[("value0", &format!("{}", local_branch.0)), ("value1", &format!("{}", remote.0)), ("value2", &format!("{}", remote_branch.0))])));
-        self.snapshot_after_operation(repo)
+        self.snapshot_after_operation(repo).map_err(transport::after_push)
     }
 
     pub fn set_branch_upstream(
@@ -1157,6 +1101,7 @@ impl GitService {
         let mut branch = repo
             .find_branch(&local_branch.0, BranchType::Local)
             .map_err(|_| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::LOCAL_BRANCH_DOES_NOT_EXIST, &[("value0", &format!("{}", local_branch.0))])))?;
+        preflight_worktree_write(repo)?;
         branch.set_upstream(Some(&upstream))?;
         drop(branch);
         self.snapshot_after_operation(repo)
@@ -1176,22 +1121,10 @@ impl GitService {
         }
 
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::DELETING_REMOTE_BRANCH, &[("upstream", &format!("{}", upstream))])));
-        let _remote_context = self.set_remote_context(repo, remote);
-        let mut remote_handle = repo.find_remote(&remote.0)?;
-        let mut options = PushOptions::new();
-        let remote_url = remote_push_url(&remote_handle);
-        options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
-        self.apply_push_proxy(&mut options, remote_url.as_deref())?;
-        let refspec = format!(":refs/heads/{}", remote_branch.0);
-        let result = remote_handle.push(&[refspec.as_str()], Some(&mut options));
-        drop(remote_handle);
-        drop(options);
-        result?;
-        drop(_remote_context);
-
-        self.fetch_remote_refs(repo, remote)?;
+        self.push_refspec(repo, remote, format!(":refs/heads/{}", remote_branch.0))?;
+        self.fetch_remote_refs(repo, remote).map_err(transport::after_push)?;
         self.progress.emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::DELETED_REMOTE_BRANCH, &[("upstream", &format!("{}", upstream))])));
-        self.snapshot_after_operation(repo)
+        self.snapshot_after_operation(repo).map_err(transport::after_push)
     }
 
     pub fn checkout_branch(
@@ -1206,10 +1139,14 @@ impl GitService {
             .ok_or_else(|| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::BRANCH_HAS_NO_TARGET_COMMIT, &[("value0", &format!("{}", branch.0))])))?;
         let object = repo.find_object(target, None)?;
 
+        preflight_worktree_write(repo)?;
+        let refname = reference.name().map_err(GitError::from)?;
+        let target_branch = refname.strip_prefix("refs/heads/")
+            .ok_or_else(|| GitError::InvalidBranchName(branch.0.clone()))?;
+        open_config::check_target_branch(repo, target_branch)?;
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
         checkout_tree_preserving_locked_directories(repo, &object, &mut checkout)?;
-        let refname = reference.name().map_err(GitError::from)?;
         repo.set_head(refname)?;
         drop(object);
         drop(branch_handle);
@@ -1231,6 +1168,8 @@ impl GitService {
         })?;
         let commit = repo.find_commit(target)?;
         let upstream = format!("{remote}/{local_name}");
+        preflight_worktree_write(repo)?;
+        open_config::check_target_branch(repo, local_name)?;
 
         if let Ok(mut local) = repo.find_branch(local_name, BranchType::Local) {
             local.set_upstream(Some(&upstream))?;
@@ -1256,6 +1195,8 @@ impl GitService {
     pub fn checkout_tag(&self, repo: &mut Repository, tag: &TagName) -> Result<RepositorySnapshot> {
         let object = repo.revparse_single(&format!("refs/tags/{}", tag.0))?;
         let commit = object.peel_to_commit()?;
+        preflight_worktree_write(repo)?;
+        open_config::check_detached(repo)?;
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
         checkout_tree_preserving_locked_directories(repo, commit.as_object(), &mut checkout)?;
@@ -1282,6 +1223,7 @@ impl GitService {
             Some(oid) => self.find_commit_by_oid(repo, oid)?,
             None => repo.head()?.peel_to_commit()?,
         };
+        preflight_worktree_write(repo)?;
         let message = message.filter(|message| !message.trim().is_empty());
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::CREATING_TAG).into()));
@@ -1308,6 +1250,7 @@ impl GitService {
         {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::TAG_DOES_NOT_EXIST, &[("value0", &format!("{}", tag.0))])));
         }
+        preflight_worktree_write(repo)?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::DELETING_TAG).into()));
         repo.tag_delete(&tag.0)?;
@@ -1331,14 +1274,14 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::LOCAL_TAG_DOES_NOT_EXIST, &[("value0", &format!("{}", tag.0))])));
         }
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PUSHING_TAG_TO, &[("value0", &format!("{}", tag.0)), ("value1", &format!("{}", remote.0))])));
-        self.push_tag_refspec(
+        self.push_refspec(
             repo,
             remote,
             format!("refs/tags/{}:refs/tags/{}", tag.0, tag.0),
         )?;
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::text(domain_ui_resources::TAG_PUSHED).into()));
-        self.snapshot_after_operation(repo)
+        self.snapshot_after_operation(repo).map_err(transport::after_push)
     }
 
     /// 删除远端标签（`git push <remote> :refs/tags/<tag>`），危险操作需 UI 确认。
@@ -1350,38 +1293,12 @@ impl GitService {
     ) -> Result<RepositorySnapshot> {
         validate_tag_name(&tag.0)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::DELETING_REMOTE_TAG, &[("value0", &format!("{}", remote.0)), ("value1", &format!("{}", tag.0))])));
-        self.push_tag_refspec(repo, remote, format!(":refs/tags/{}", tag.0))?;
+        self.push_refspec(repo, remote, format!(":refs/tags/{}", tag.0))?;
         // 删除后同步远端引用缓存（与删除远端分支一致）。
-        self.fetch_remote_refs(repo, remote)?;
+        self.fetch_remote_refs(repo, remote).map_err(transport::after_push)?;
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::text(domain_ui_resources::REMOTE_TAG_DELETED).into()));
-        self.snapshot_after_operation(repo)
-    }
-
-    /// tag 推送/删除共用的 refspec 执行：与分支推送同一套凭据、代理与
-    /// 拒绝上报（push_update_reference 回调）。
-    fn push_tag_refspec(
-        &self,
-        repo: &mut Repository,
-        remote: &RemoteName,
-        refspec: String,
-    ) -> Result<()> {
-        let _remote_context = self.set_remote_context(repo, remote);
-        let mut remote_handle = repo.find_remote(&remote.0)?;
-        let mut options = PushOptions::new();
-        let remote_url = remote_push_url(&remote_handle);
-        options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
-        self.apply_push_proxy(&mut options, remote_url.as_deref())?;
-        let result = remote_handle.push(&[refspec.as_str()], Some(&mut options));
-        drop(remote_handle);
-        drop(options);
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == git2::ErrorCode::NotFastForward => {
-                Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::NON_FAST_FORWARD_PUSH, &[])))
-            }
-            Err(err) => Err(err.into()),
-        }
+        self.snapshot_after_operation(repo).map_err(transport::after_push)
     }
 
     pub fn create_branch(
@@ -1409,6 +1326,10 @@ impl GitService {
         } else {
             repo.head()?.peel_to_commit()?
         };
+        preflight_worktree_write(repo)?;
+        if checkout {
+            open_config::check_target_branch(repo, &branch.0)?;
+        }
         repo.branch(&branch.0, &commit, false)?;
         drop(commit);
         if checkout {
@@ -1423,6 +1344,7 @@ impl GitService {
         branch: &BranchName,
     ) -> Result<RepositorySnapshot> {
         let mut branch_handle = repo.find_branch(&branch.0, BranchType::Local)?;
+        preflight_worktree_write(repo)?;
         branch_handle.delete()?;
         drop(branch_handle);
         self.snapshot_after_operation(repo)
@@ -1434,6 +1356,9 @@ impl GitService {
     /// 供工作流 `deleteBranches` 步骤使用：循环内只做删除，快照由调用方统一刷新一次。
     /// 某个分支不存在或无法删除时立即返回错误，已删除的分支不会被回滚。
     pub fn delete_local_branches(&self, repo: &mut Repository, names: &[BranchName]) -> Result<()> {
+        if !names.is_empty() {
+            preflight_worktree_write(repo)?;
+        }
         for name in names {
             let mut branch_handle = repo.find_branch(&name.0, BranchType::Local)?;
             branch_handle.delete()?;
@@ -1450,6 +1375,8 @@ impl GitService {
     ) -> Result<RepositorySnapshot> {
         validate_branch_name(&new.0)?;
         let mut branch = repo.find_branch(&old.0, BranchType::Local)?;
+        preflight_worktree_write(repo)?;
+        open_config::check_rename(repo, branch.get().name()?, &new.0)?;
         branch.rename(&new.0, false)?;
         drop(branch);
         self.snapshot_after_operation(repo)
@@ -1463,10 +1390,20 @@ impl GitService {
     where
         I: IntoIterator<Item = &'a Path>,
     {
+        checked_head(repo)?;
+        let paths = paths.into_iter().collect::<Vec<_>>();
         let mut index = repo.index()?;
+        let nested = submodule::check_stage_paths(repo, &mut index, &paths)?;
         for path in paths {
             if path == Path::new(".") {
-                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+                // 未登记的嵌套仓库在 add_all 中带尾斜杠，原生 add_bypath 会拒绝它。
+                // 只单独处理已经核验过的目录，其余路径沿用 libgit2 的暂存与删除语义。
+                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, Some(&mut |path, _| {
+                    i32::from(nested.contains(path))
+                }))?;
+                for path in &nested {
+                    index.add_path(path)?;
+                }
             } else if repo
                 .status_file(path)
                 .map(|status| status.contains(Status::WT_DELETED))
@@ -1494,7 +1431,8 @@ impl GitService {
         I: IntoIterator<Item = &'a Path>,
     {
         // reset_default 需要 commit-ish；传 tree 会被 libgit2 再 peel 成 commit 而失败。
-        let object = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+        let object = head_commit(repo)?;
+        submodule::preflight(repo)?;
         let paths = paths.into_iter().collect::<Vec<_>>();
         repo.reset_default(object.as_ref().map(|commit| commit.as_object()), paths)?;
         drop(object);
@@ -1521,6 +1459,7 @@ impl GitService {
         for path in &paths {
             self.ensure_path_not_conflicted(repo, path)?;
         }
+        preflight_worktree_write(repo)?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::DISCARDING_UNSTAGED_CHANGES).into()));
 
@@ -1566,12 +1505,12 @@ impl GitService {
         for path in &paths {
             self.ensure_path_not_conflicted(repo, path)?;
         }
-        self.progress
-            .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::DISCARDING_ALL_FILE_CHANGES).into()));
-
         {
-            let head_commit = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
-            if let Some(head_commit) = head_commit {
+            let head = head_commit(repo)?;
+            submodule::preflight(repo)?;
+            self.progress
+                .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::DISCARDING_ALL_FILE_CHANGES).into()));
+            if let Some(head_commit) = head {
                 let head_tree = head_commit.tree()?;
                 repo.reset_default(Some(head_commit.as_object()), paths.clone())?;
 
@@ -1628,12 +1567,13 @@ impl GitService {
             return Err(GitError::EmptyCommitMessage);
         }
 
+        let parent_commits = parents(repo)?;
         let mut index = repo.index()?;
         if index.has_conflicts() {
             return Err(GitError::Conflicts(self.conflicts(repo)?));
         }
+        submodule::check_index(repo)?;
         let tree_id = index.write_tree()?;
-        let parent_commits = parents(repo)?;
         // 空提交守卫：git_commit_create 不拒绝与父提交内容相同的树，必须
         // 自行比较索引树与 HEAD 树；未出生分支上空索引同样只会产出空根提交。
         if parent_commits.first().map(|commit| commit.tree_id()) == Some(tree_id)
@@ -1680,11 +1620,9 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::HEAD_IS_DETACHED_SWITCH_TO_A_BRANCH_BEFORE_AMENDING_A_COMMIT, &[])));
         }
 
-        let head = repo.head()?;
-        if !head.is_branch() {
+        let Some((head, head_commit)) = checked_head(repo)?.filter(|(head, _)| head.is_branch()) else {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::HEAD_DOES_NOT_POINT_TO_A_LOCAL_BRANCH_CANNOT_AMEND_A_COMMIT, &[])));
-        }
-        let head_commit = head.peel_to_commit()?;
+        };
 
         let new_message = match message {
             Some(message) => message.0.trim(),
@@ -1701,6 +1639,7 @@ impl GitService {
         if index.has_conflicts() {
             return Err(GitError::Conflicts(self.conflicts(repo)?));
         }
+        submodule::check_index(repo)?;
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
 
@@ -1769,10 +1708,7 @@ impl GitService {
     /// 读取 HEAD 提交的完整提交信息（修补模式预填用）；
     /// 未出生 HEAD（空仓库）返回 None。
     pub fn head_commit_message(&self, repo: &Repository) -> Result<Option<String>> {
-        let Ok(head) = repo.head() else {
-            return Ok(None);
-        };
-        let Ok(commit) = head.peel_to_commit() else {
+        let Some(commit) = head_commit(repo)? else {
             return Ok(None);
         };
         Ok(Some(
@@ -1835,10 +1771,13 @@ impl GitService {
 
         let diff = match scope {
             DiffScope::Staged => {
-                let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+                let head_tree = head_commit(repo)?.map(|commit| commit.tree()).transpose()?;
                 repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut options))?
             }
-            DiffScope::Unstaged => repo.diff_index_to_workdir(None, Some(&mut options))?,
+            DiffScope::Unstaged => {
+                submodule::preflight(repo)?;
+                repo.diff_index_to_workdir(None, Some(&mut options))?
+            }
         };
 
         guard_full_file_size(repo, &diff, full_context)?;
@@ -1864,10 +1803,8 @@ impl GitService {
         limit: usize,
         refs_cache: Option<&HistoryRefsCache>,
     ) -> Result<(Vec<CommitInfo>, HistoryRefsCache)> {
-        let refs_cache = match refs_cache {
-            Some(cache) => cache.clone(),
-            None => self.commit_graph_refs(repo)?,
-        };
+        let refs_cache = self.history_refs_for(repo, refs_cache, offset)?;
+        let offset = refs_cache.page_offset();
         match scope {
             HistoryScope::CurrentBranch => self
                 .current_branch_commit_graph_with_refs(repo, offset, limit, &refs_cache)
@@ -1897,11 +1834,8 @@ impl GitService {
     ) -> Result<Vec<CommitInfo>> {
         let mut walk = repo.revwalk()?;
         walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
-        if let Err(err) = walk.push_head() {
-            if is_empty_head_error(&err) {
-                return Ok(Vec::new());
-            }
-            return Err(err.into());
+        if !push_history_head(repo, &mut walk)? {
+            return Ok(Vec::new());
         }
         self.collect_commit_infos(repo, walk.skip(offset).take(limit), &refs.refs_by_oid)
     }
@@ -1912,6 +1846,8 @@ impl GitService {
         commit_oid: &str,
         mode: ResetMode,
     ) -> Result<RepositorySnapshot> {
+        // 符号 HEAD 也可能指向标签或远端引用，必须在 reset 改写目标前校验整条引用链。
+        preflight_worktree_write(repo)?;
         if repo.head_detached()? {
             return Err(GitError::Git(git2::Error::from_str(
                 crate::ui_i18n::text(domain_ui_resources::HEAD_IS_DETACHED_CANNOT_RESET_A_BRANCH),
@@ -1979,6 +1915,7 @@ impl GitService {
         drop(head);
 
         let parent = repo.find_commit(parent_oid)?;
+        preflight_worktree_write(repo)?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::RESTORING_COMMIT_TO_THE_INDEX).into()));
         reset_preserving_locked_directories(repo, parent.as_object(), ResetType::Soft)?;
@@ -1989,6 +1926,7 @@ impl GitService {
     }
 
     fn ensure_clean_before_revert(&self, repo: &Repository, message: &str) -> Result<()> {
+        checked_head(repo)?;
         if !self.status_full(repo)?.is_empty() || !self.conflicts(repo)?.is_empty() {
             return Err(GitError::Git(git2::Error::from_str(message)));
         }
@@ -2210,11 +2148,8 @@ impl GitService {
         walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
 
         if refs.starts.is_empty() {
-            if let Err(err) = walk.push_head() {
-                if is_empty_head_error(&err) {
-                    return Ok(Vec::new());
-                }
-                return Err(err.into());
+            if !push_history_head(repo, &mut walk)? {
+                return Ok(Vec::new());
             }
         } else {
             for oid in &refs.starts {
@@ -2275,40 +2210,54 @@ impl GitService {
         self.commit_graph_refs(repo)
     }
 
+    fn history_refs_for(
+        &self,
+        repo: &Repository,
+        cached: Option<&HistoryRefsCache>,
+        offset: usize,
+    ) -> Result<HistoryRefsCache> {
+        let mut refs = match cached {
+            Some(cache) if cache.git_dir == repo.path()
+                && cache.format == Some(repo.object_format())
+                && cache.directory_id == Some(open_directory::git_dir_id(repo)?)
+                && cache.head == head_commit(repo)?.map(|commit| commit.id()) => cache.clone(),
+            // 旧偏移只对原仓库的历史有效。缓存失效时保留新建缓存的首屏偏移。
+            Some(_) => return self.commit_graph_refs(repo),
+            None => self.commit_graph_refs(repo)?,
+        };
+        refs.page_offset = offset;
+        Ok(refs)
+    }
+
     fn commit_graph_refs(&self, repo: &Repository) -> Result<HistoryRefsCache> {
         let started = Instant::now();
+        let directory_id = open_directory::git_dir_id(repo)?;
+        let head = head_commit(repo)?.map(|commit| commit.id());
         let mut starts = Vec::<git2::Oid>::new();
         let mut refs_by_oid = BTreeMap::<git2::Oid, Vec<CommitRefInfo>>::new();
 
-        let branches = match repo.branches(None) {
-            Ok(branches) => Some(branches),
-            Err(err) if is_empty_head_error(&err) => None,
-            Err(err) => return Err(err.into()),
-        };
-        if let Some(branches) = branches {
-            for branch in branches {
-                let (branch, branch_type) = branch?;
-                let Some(name) = branch.name()? else {
-                    continue;
-                };
-                if branch_type == BranchType::Remote && name.ends_with("/HEAD") {
-                    continue;
-                }
-                let Some(target) = branch.get().target() else {
-                    continue;
-                };
-                if repo.find_commit(target).is_err() {
-                    continue;
-                }
-                starts.push(target);
-                refs_by_oid.entry(target).or_default().push(CommitRefInfo {
-                    name: name.to_string(),
-                    kind: match branch_type {
-                        BranchType::Local => CommitRefKind::LocalBranch,
-                        BranchType::Remote => CommitRefKind::RemoteBranch,
-                    },
-                });
+        for branch in repo.branches(None)? {
+            let (branch, branch_type) = branch?;
+            let Some(name) = branch.name()? else {
+                continue;
+            };
+            if branch_type == BranchType::Remote && name.ends_with("/HEAD") {
+                continue;
             }
+            let Some(target) = branch.get().target() else {
+                continue;
+            };
+            if repo.find_commit(target).is_err() {
+                continue;
+            }
+            starts.push(target);
+            refs_by_oid.entry(target).or_default().push(CommitRefInfo {
+                name: name.to_string(),
+                kind: match branch_type {
+                    BranchType::Local => CommitRefKind::LocalBranch,
+                    BranchType::Remote => CommitRefKind::RemoteBranch,
+                },
+            });
         }
 
         for name in repo.tag_names(None)?.iter().flatten().flatten() {
@@ -2328,10 +2277,7 @@ impl GitService {
             });
         }
 
-        if let Ok(head) = repo.head()
-            && let Ok(commit) = head.peel_to_commit()
-        {
-            let oid = commit.id();
+        if let Some(oid) = head {
             starts.push(oid);
             refs_by_oid.entry(oid).or_default().push(CommitRefInfo {
                 name: "HEAD".to_string(),
@@ -2360,6 +2306,11 @@ impl GitService {
             ),
         );
         Ok(HistoryRefsCache {
+            git_dir: repo.path().to_owned(),
+            directory_id: Some(directory_id),
+            format: Some(repo.object_format()),
+            head,
+            page_offset: 0,
             starts,
             refs_by_oid,
         })
@@ -2417,16 +2368,6 @@ impl GitService {
         let diff = self.commit_diff(repo, &commit, Some(path), full_context, ignore_whitespace)?;
         guard_full_file_size(repo, &diff, full_context)?;
         self.file_diff_from_diff(repo, diff, path_to_git(path), DiffScope::Staged, encoding)
-    }
-
-    pub(crate) fn find_commit_by_oid<'repo>(
-        &self,
-        repo: &'repo Repository,
-        commit_oid: &str,
-    ) -> Result<git2::Commit<'repo>> {
-        let oid = git2::Oid::from_str(commit_oid)
-            .map_err(|err| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::INVALID_COMMIT_ID, &[("value0", &format!("{}", err.message()))])))?;
-        Ok(repo.find_commit(oid)?)
     }
 
     fn commit_diff<'repo>(
@@ -2782,10 +2723,10 @@ impl GitService {
         })
     }
 
-    fn head_name(&self, repo: &Repository) -> Option<String> {
-        repo.head()
-            .ok()
-            .and_then(|head| head.shorthand().ok().map(str::to_string))
+    fn head_name(&self, repo: &Repository) -> Result<Option<String>> {
+        checked_head(repo)?
+            .map(|(head, _)| Ok(head.shorthand()?.to_owned()))
+            .transpose()
     }
 
     fn set_remote_context(&self, repo: &Repository, remote: &RemoteName) -> RemoteContextGuard {
@@ -2914,22 +2855,6 @@ impl GitService {
             )
         });
 
-        // libgit2 对“服务器按引用拒绝”的推送（non-fast-forward、分支保护、
-        // hook 拒绝、权限不足）不返回错误，拒绝原因只经本回调的 status 暴露；
-        // 不注册则被拒推送会静默“成功”。回调仅在 push 时触发，fetch/clone 不受影响。
-        callbacks.push_update_reference(|refname, status| match status {
-            None => Ok(()),
-            Some(msg) if msg.contains("non-fast-forward") || msg.contains("fetch first") => {
-                Err(git2::Error::new(git2::ErrorCode::NotFastForward, git2::ErrorClass::Net, "non-fast-forward"))
-            }
-            Some(msg) => {
-                let name = refname
-                    .strip_prefix("refs/heads/")
-                    .or_else(|| refname.strip_prefix("refs/tags/"))
-                    .unwrap_or(refname);
-                Err(git2::Error::from_str(&crate::ui_i18n::format(domain_ui_resources::REMOTE_REJECTED_PUSH_TO, &[("name", &format!("{}", name)), ("msg", &format!("{}", msg))])))
-            }
-        });
         callbacks
     }
 
@@ -3080,6 +3005,13 @@ impl GitService {
     }
 }
 
+// 工作树操作与随后的状态刷新都可能打开子仓库。可预见的配置、HEAD 错误必须在写入前返回。
+fn preflight_worktree_write(repo: &Repository) -> Result<()> {
+    checked_head(repo)?;
+    open_config::check_other_worktrees(repo)?;
+    submodule::preflight(repo)
+}
+
 fn validate_branch_name(name: &str) -> Result<()> {
     if name.trim().is_empty()
         || name.contains('\\')
@@ -3130,15 +3062,6 @@ fn validate_remote_url(url: &str) -> Result<()> {
 
 fn remote_fetch_url(remote: &git2::Remote<'_>) -> Option<String> {
     remote.url().ok().map(str::to_string)
-}
-
-fn remote_push_url(remote: &git2::Remote<'_>) -> Option<String> {
-    remote
-        .pushurl()
-        .ok()
-        .flatten()
-        .or_else(|| remote.url().ok())
-        .map(str::to_string)
 }
 
 fn remote_branch_name_parts(name: &str) -> Result<(&str, &str)> {
@@ -3207,10 +3130,12 @@ fn ref_kind_order(kind: &CommitRefKind) -> u8 {
     }
 }
 
-fn is_empty_head_error(err: &git2::Error) -> bool {
-    err.code() == ErrorCode::UnbornBranch
-        || err.code() == ErrorCode::NotFound
-        || err.message().contains("reference 'refs/heads/")
+fn push_history_head(repo: &Repository, walk: &mut git2::Revwalk<'_>) -> Result<bool> {
+    let Some(commit) = head_commit(repo)? else {
+        return Ok(false);
+    };
+    walk.push(commit.id())?;
+    Ok(true)
 }
 
 fn perf_log(stage: &'static str, started: Instant, details: impl AsRef<str>) {
@@ -3356,12 +3281,7 @@ pub(crate) fn rebase_in_progress(repo: &Repository) -> bool {
 }
 
 fn parents(repo: &Repository) -> Result<Vec<git2::Commit<'_>>> {
-    if let Ok(head) = repo.head() {
-        if let Ok(commit) = head.peel_to_commit() {
-            return Ok(vec![commit]);
-        }
-    }
-    Ok(Vec::new())
+    Ok(head_commit(repo)?.into_iter().collect())
 }
 
 fn credential_for_remote(
@@ -3429,3 +3349,15 @@ fn remove_worktree_path(repo: &Repository, path: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "tests/git.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/git/sha256_core.rs"]
+mod sha256_core;
+
+#[cfg(test)]
+#[path = "tests/git/sha256_operations.rs"]
+mod sha256_operations;
+
+#[cfg(test)]
+#[path = "tests/git/sha256_transport.rs"]
+mod sha256_transport;

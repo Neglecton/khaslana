@@ -188,7 +188,7 @@ enum InnerOutcome {
 }
 
 fn detect_branch(repo_root: &Path) -> String {
-    git2::Repository::open(repo_root)
+    crate::GitService::open_repository(repo_root)
         .ok()
         .and_then(|repo| {
             repo.head()

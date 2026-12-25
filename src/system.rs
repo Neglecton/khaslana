@@ -1,6 +1,13 @@
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(windows)]
+pub(crate) mod explorer;
+#[cfg(windows)]
+pub(crate) mod instance;
+#[cfg(windows)]
+pub(crate) mod launch;
+
 /// 使用系统文件管理器打开目录，避免各处重复拼接平台命令。
 pub(crate) fn open_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -27,7 +34,7 @@ fn windows_explorer_directory_arg(path: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_native_path(path: &Path) -> String {
+pub(crate) fn windows_native_path(path: &Path) -> String {
     let mut path = path.to_string_lossy().into_owned();
     if let Some(stripped) = path.strip_prefix(r"\\?\UNC\") {
         path = format!(r"\\{}", stripped);

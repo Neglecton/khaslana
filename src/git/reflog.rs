@@ -373,6 +373,7 @@ fn read_snapshot_attempt(
                     path,
                     source,
                     stamp,
+                    repo.object_format(),
                     cancelled,
                     limits,
                     &mut budget,
@@ -434,6 +435,7 @@ fn read_source(
     path: &Path,
     source: &LogSource,
     before: &FileStamp,
+    format: git2::ObjectFormat,
     cancelled: &AtomicBool,
     limits: ReadLimits,
     budget: &mut ReadBudget,
@@ -451,6 +453,7 @@ fn read_source(
     let entries = read_records(
         &mut file,
         &source.ref_name,
+        format,
         cancelled,
         limits,
         budget,
@@ -473,6 +476,7 @@ fn raw_budget_error() -> GitError {
 fn read_records(
     reader: &mut impl Read,
     ref_name: &str,
+    format: git2::ObjectFormat,
     cancelled: &AtomicBool,
     limits: ReadLimits,
     budget: &mut ReadBudget,
@@ -515,7 +519,7 @@ fn read_records(
             }
             if complete {
                 if !overlong {
-                    match parse_record(&line, ref_name, line_number) {
+                    match parse_record(&line, format, ref_name, line_number) {
                         Ok(entry) => {
                             budget.entries += 1;
                             if budget.entries > limits.entries {
@@ -544,6 +548,7 @@ fn read_records(
 
 fn parse_record(
     line: &[u8],
+    format: git2::ObjectFormat,
     ref_name: &str,
     line_number: u64,
 ) -> std::result::Result<ReflogEntry, &'static str> {
@@ -551,12 +556,14 @@ fn parse_record(
         Some(tab) => (&line[..tab], &line[tab + 1..]),
         None => (line, &[][..]),
     };
-    if header.len() < 83 || header.get(40) != Some(&b' ') || header.get(81) != Some(&b' ') {
+    // 两侧分别按仓库格式校验，不能从某一侧推断另一侧的边界或算法。
+    let mut fields = header.splitn(3, |byte| *byte == b' ');
+    let (Some(old), Some(new), Some(actor)) = (fields.next(), fields.next(), fields.next()) else {
         return Err(crate::ui_i18n::text(domain_ui_resources::MISSING_FULL_OIDS_FOR_BOTH_SIDES));
-    }
-    let old_oid = parse_oid(&header[..40])?;
-    let new_oid = parse_oid(&header[41..81])?;
-    let mut actor_and_time = header[82..].rsplitn(3, |byte| *byte == b' ');
+    };
+    let old_oid = parse_oid(format, old)?;
+    let new_oid = parse_oid(format, new)?;
+    let mut actor_and_time = actor.rsplitn(3, |byte| *byte == b' ');
     let timezone = actor_and_time.next().ok_or(crate::ui_i18n::text(domain_ui_resources::MISSING_TIME_ZONE))?;
     let timestamp = actor_and_time.next().ok_or(crate::ui_i18n::text(domain_ui_resources::MISSING_TIMESTAMP))?;
     let actor_and_email = actor_and_time.next().ok_or(crate::ui_i18n::text(domain_ui_resources::MISSING_ACTOR))?;
@@ -594,12 +601,12 @@ fn parse_record(
     })
 }
 
-fn parse_oid(bytes: &[u8]) -> std::result::Result<String, &'static str> {
-    if bytes.len() != 40 || !bytes.iter().all(u8::is_ascii_hexdigit) {
-        return Err(crate::ui_i18n::text(domain_ui_resources::OID_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_VALUE));
+fn parse_oid(format: git2::ObjectFormat, bytes: &[u8]) -> std::result::Result<String, &'static str> {
+    if bytes.len() != super::object_id::hex_len(format) {
+        return Err(crate::ui_i18n::text(domain_ui_resources::INVALID_REFLOG_OID));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| crate::ui_i18n::text(domain_ui_resources::OID_CONTAINS_NON_ASCII_BYTES))?;
-    git2::Oid::from_str(text)
+    super::object_id::full_oid(format, text)
         .map(|oid| oid.to_string())
         .map_err(|_| crate::ui_i18n::text(domain_ui_resources::INVALID_OID))
 }

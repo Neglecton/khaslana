@@ -17,7 +17,6 @@ mod messages;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use git2::Repository;
 use gpui::{Context, IntoElement, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::setting::{SettingGroup, SettingItem};
@@ -257,7 +256,7 @@ impl RepositoryView {
                 let repo = match scope {
                     GitConfigScope::Local => {
                         let path = path.ok_or(khaslana::GitError::NoRepository)?;
-                        Some(Repository::open(path)?)
+                        Some(GitService::open_repository(path)?)
                     }
                     GitConfigScope::Global => None,
                 };
@@ -319,7 +318,7 @@ impl RepositoryView {
                 let repo = match scope {
                     GitConfigScope::Local => {
                         let path = path.ok_or(khaslana::GitError::NoRepository)?;
-                        Some(Repository::open(path)?)
+                        Some(GitService::open_repository(path)?)
                     }
                     GitConfigScope::Global => None,
                 };

@@ -114,7 +114,7 @@ pub(crate) fn apply_window_chrome(_window: &Window) {}
 /// - `WM_NCLBUTTONDOWN` / `WM_NCLBUTTONDBLCLK`：命中码是边框区时直接放行
 ///   DefWindowProc，系统 modal 缩放循环必然启动，不受元素树消费影响。
 #[cfg(windows)]
-mod shell_frame {
+pub(crate) mod shell_frame {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -122,7 +122,7 @@ mod shell_frame {
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowRect, IsZoomed, NCCALCSIZE_PARAMS,
-        SetWindowLongPtrW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WM_NCCALCSIZE, WM_NCDESTROY,
+        SetWindowLongPtrW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WM_COPYDATA, WM_NCCALCSIZE, WM_NCDESTROY,
         WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WNDPROC,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT};
@@ -138,22 +138,23 @@ mod shell_frame {
     }
 
     /// 安装子类化；重复调用是空操作（`apply_window_chrome` 每帧都会调到）。
-    pub(crate) unsafe fn install(hwnd: HWND) {
+    pub(crate) unsafe fn install(hwnd: HWND) -> bool {
         let key = hwnd as isize;
         let installed = PREV_PROCS.with(|procs| procs.borrow().contains_key(&key));
         if installed {
-            return;
+            return true;
         }
         // 把 gpui 的窗口过程换成我们的子类过程，原过程登记后继续转发。
         let subclass: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             shell_subclass_proc;
         let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass as usize as isize) };
         if prev == 0 {
-            return;
+            return false;
         }
         PREV_PROCS.with(|procs| {
             procs.borrow_mut().insert(key, prev);
         });
+        true
     }
 
     /// 取登记的原窗口过程；WNDPROC 本身就是 Option<fn>，未登记返回 None。
@@ -262,7 +263,9 @@ mod shell_frame {
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if is_frame_hit(wparam as u32) => {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
+                WM_COPYDATA => crate::system::instance::receive(hwnd, wparam, lparam),
                 WM_NCDESTROY => {
+                    crate::system::instance::detach(hwnd);
                     let result = CallWindowProcW(Some(prev), hwnd, msg, wparam, lparam);
                     // 窗口即将销毁：卸掉子类化并清理登记，避免遗留指向已析构窗口的记录。
                     let restore = std::mem::transmute::<WNDPROC, isize>(Some(prev));

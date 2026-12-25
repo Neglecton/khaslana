@@ -89,6 +89,74 @@ fn late_recovery_completion_cannot_release_the_new_operation() {
     assert!(!target.recovery.finish_operation(8));
 }
 
+#[gpui::test]
+fn sha256_operations_recovery_events_match_full_oid_and_selection(cx: &mut gpui::TestAppContext) {
+    use super::state::RecoveryEvent;
+    use crate::{RepositoryView, UiEvent};
+    use gpui::AppContext;
+    use khaslana::{CommitMessage, GitService, NoopProgress, PromptCredentialProvider, ReflogScope};
+
+    let service = GitService::new(
+        Arc::new(PromptCredentialProvider::memory_only(|_| Ok(None))),
+        Arc::new(NoopProgress),
+    );
+    for format in [git2::ObjectFormat::Sha1, git2::ObjectFormat::Sha256] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main").external_template(false).object_format(format);
+        let mut repo = git2::Repository::init_opts(dir.path(), &options).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test").unwrap();
+        config.set_str("user.email", "test@example.invalid").unwrap();
+        let mut ids = Vec::new();
+        for body in ["before", "after"] {
+            std::fs::write(dir.path().join("file"), body).unwrap();
+            service.stage_path(&mut repo, std::path::Path::new("file")).unwrap();
+            service.commit(&mut repo, &CommitMessage::new(body)).unwrap();
+            ids.push(repo.head().unwrap().target().unwrap().to_string());
+        }
+        let log = service.read_reflog_snapshot(&repo, &ReflogScope::Head, &AtomicBool::new(false)).unwrap();
+        let entry = log.entries.into_iter().find(|entry| entry.new_oid == ids[1]).unwrap();
+        cx.update(|cx| {
+            let entity = cx.new(RepositoryView::in_memory_for_test);
+            entity.update(cx, |view, cx| {
+                let tab_id = view.ensure_tab_for_path(dir.path().to_owned());
+                let key = RecoveryReadKey {
+                    tab_id,
+                    repo_path: dir.path().to_owned(),
+                    generation: view.recovery.generation,
+                };
+                view.recovery.entries = vec![entry];
+                view.select_recovery_entry(0, cx);
+                let old_request = view.recovery.selection_id;
+                assert_eq!(view.recovery.selected_oid(), Some(ids[1].as_str()));
+                view.select_recovery_side(RecoverySide::Before, cx);
+                let current = view.recovery.selection_id;
+                assert_ne!(old_request, current);
+                assert_eq!(view.recovery.selected_oid(), Some(ids[0].as_str()));
+                view.recovery.details_loading = true;
+                let detail = |oid: &str, selection_id| UiEvent::Recovery(RecoveryEvent::Details {
+                    key: key.clone(),
+                    selection_id,
+                    oid: oid.into(),
+                    result: service.recovery_commit_details(&repo, oid).map_err(|e| e.to_string()),
+                });
+                let mut same_prefix = ids[0].clone();
+                let last = same_prefix.pop().unwrap();
+                same_prefix.push(if last == 'f' { 'e' } else { 'f' });
+                view.handle_ui_event(detail(&ids[1], old_request), cx);
+                view.handle_ui_event(detail(&same_prefix, current), cx);
+                assert!(view.recovery.details_loading);
+                assert!(view.recovery.details.is_none());
+                view.handle_ui_event(detail(&ids[0], current), cx);
+                assert!(!view.recovery.details_loading);
+                let details = view.recovery.details.as_ref().unwrap();
+                assert_eq!(details.commit.as_ref().unwrap().oid, ids[0]);
+            });
+        });
+    }
+}
+
 #[test]
 fn recovery_target_side_keeps_both_full_oids() {
     let entry = khaslana::ReflogEntry {

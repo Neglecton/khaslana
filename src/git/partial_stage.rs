@@ -1,7 +1,7 @@
 //! 按块/按行暂存服务：把未暂存/已暂存 diff 的部分改动应用到 index。
 //!
 //! 原理：以 `diff.print` 的**原始字节**（保真 CRLF / 非 UTF-8 / 无尾换行）重建
-//! 部分 patch 文本，经 `Diff::from_buffer` + `repo.apply(ApplyLocation::Index)`
+//! 部分 patch 文本，经 `Diff::from_buffer_ext` + `repo.apply(ApplyLocation::Index)`
 //! 应用——等价 `git apply --cached`，不触碰工作区（libgit2 的 Index 定位只写
 //! index，无需 worktree_compat 包装）。
 //!
@@ -363,6 +363,7 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::NO_CHANGED_LINES_SELECTED, &[])));
         }
         self.ensure_path_not_conflicted_with_action(repo, path, crate::ui_i18n::text(domain_ui_resources::STAGE))?;
+        super::preflight_worktree_write(repo)?;
         self.progress.emit(crate::types::OperationEvent::Started(
             crate::ui_i18n::text(domain_ui_resources::STAGING_SELECTED_CHANGES).into(),
         ));
@@ -401,16 +402,16 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::NO_CHANGED_LINES_SELECTED, &[])));
         }
         self.ensure_path_not_conflicted_with_action(repo, path, crate::ui_i18n::text(domain_ui_resources::UNSTAGE))?;
-        self.progress.emit(crate::types::OperationEvent::Started(
-            crate::ui_i18n::text(domain_ui_resources::UNSTAGING_SELECTED_CHANGES).into(),
-        ));
-
         // 阶段一（块作用域内完成全部不可变借用）：重建 HEAD→index diff 并构造反向 patch。
         let patch = {
-            let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
-            let Some(head_tree) = head_tree else {
+            let Some(head) = super::head_commit(repo)? else {
                 return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THERE_IS_NO_COMMIT_HISTORY_PARTIAL_UNSTAGING_IS_UNAVAILABLE_UNSTAGE_THE_WHOLE_FILE_IN, &[])));
             };
+            let head_tree = head.tree()?;
+            super::submodule::preflight(repo)?;
+            self.progress.emit(crate::types::OperationEvent::Started(
+                crate::ui_i18n::text(domain_ui_resources::UNSTAGING_SELECTED_CHANGES).into(),
+            ));
             let mut options = DiffOptions::new();
             options.pathspec(path).context_lines(3);
             let diff = repo.diff_tree_to_index(Some(&head_tree), None, Some(&mut options))?;
@@ -449,6 +450,7 @@ impl GitService {
         }
         let action = crate::ui_i18n::text(domain_ui_resources::DISCARD);
         self.ensure_path_not_conflicted_with_action(repo, path, action)?;
+        super::preflight_worktree_write(repo)?;
         self.progress.emit(crate::types::OperationEvent::Started(
             crate::ui_i18n::text(domain_ui_resources::DISCARDING_SELECTED_CHANGES).into(),
         ));
@@ -515,7 +517,7 @@ impl GitService {
         location: ApplyLocation,
         action: &str,
     ) -> Result<()> {
-        let patch_diff = git2::Diff::from_buffer(patch).map_err(|err| {
+        let patch_diff = git2::Diff::from_buffer_ext(patch, repo.object_format()).map_err(|err| {
             GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
                 domain_ui_resources::FAILED_TO_BUILD_THE_PARTIAL_PATCH,
                 &[("action", &format!("{}", action)), ("err", &format!("{}", err))],

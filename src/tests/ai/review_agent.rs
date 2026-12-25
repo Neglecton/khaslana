@@ -4,6 +4,41 @@ use crate::types::{BlameCommitInfo, ChangeState};
 use crate::git::test_support::git_test_support as git_support;
 use serde_json::{Value, json};
 
+#[test]
+fn sha256_operations_review_context_and_offline_tools_share_the_target_commit() {
+    for format in ["sha1", "sha256"] {
+        let (dir, mut repo, service) = git_support::cli_repo(format);
+        git_support::write_file(dir.path(), "file", "base\n");
+        git_support::commit_all(&repo, "base");
+        service.create_branch_from(&mut repo, &crate::BranchName::new("review"), None, true).unwrap();
+        git_support::write_file(dir.path(), "file", "selected\n");
+        let target = git_support::commit_all(&repo, "review").to_string();
+        service.checkout_branch(&mut repo, &crate::BranchName::new("main")).unwrap();
+        git_support::write_file(dir.path(), "file", "current\n");
+        let head = git_support::commit_all(&repo, "head");
+        git_support::write_file(dir.path(), "file", "dirty\n");
+        let mut input = ReviewAgentInput {
+            repo_path: dir.path().to_owned(),
+            target_display_name: "review".into(),
+            compare_files: service.browse_compare_files(&repo, &target).unwrap(),
+            target_commit_oid: target.clone(),
+        };
+        let entries = collect_initial_entries(&service, &repo, &input, Language::En).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].patch.contains("+selected"));
+        assert!(entries[0].patch.contains("-base"));
+        let args = ReadLinesArgs { path: "file".into(), start: Some(1), end: Some(1) };
+        let text = tool_read_lines_in(&service, &repo, &input, &args, Language::En).unwrap();
+        assert!(text.contains("selected"));
+        assert!(!text.contains("dirty"));
+        assert_eq!(repo.head().unwrap().target(), Some(head));
+        assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"dirty\n");
+        input.target_commit_oid = if format == "sha256" { target[..40].into() } else { format!("{target}{}", "0".repeat(24)) };
+        assert!(collect_initial_entries(&service, &repo, &input, Language::ZhCn).is_err());
+        assert!(tool_read_lines_in(&service, &repo, &input, &args, Language::ZhCn).is_err());
+    }
+}
+
 // fixture 只绑定回环随机端口，记录真实业务入口发出的请求；等待有界，失败不挂住测试。
 fn review_http_fixture(
     responses: Vec<String>,

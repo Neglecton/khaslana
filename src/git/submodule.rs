@@ -10,6 +10,11 @@ use git2::{
     BranchType, Direction, FetchOptions, Oid, Repository, SubmoduleIgnore, SubmoduleStatus,
 };
 
+mod initial;
+mod preflight;
+
+pub(super) use preflight::{check_index, check_stage_paths, for_each_status, local_source, preflight};
+
 use super::{GitService, remote_fetch_url};
 use crate::{
     GitError, OperationEvent, RepositorySnapshot, Result, SubmoduleInfo, SubmoduleRemoteSyncStatus,
@@ -19,7 +24,7 @@ use crate::{
 impl GitService {
     pub fn submodules(&self, repo: &Repository) -> Result<Vec<SubmoduleInfo>> {
         let mut modules = Vec::new();
-        for submodule in repo.submodules()? {
+        for submodule in preflight::checked_modules(repo)? {
             let name = submodule.name()?.to_string();
             let status = repo.submodule_status(&name, SubmoduleIgnore::None)?;
             modules.push(SubmoduleInfo {
@@ -42,7 +47,7 @@ impl GitService {
         repo: &Repository,
     ) -> Result<Vec<(String, SubmoduleRemoteSyncStatus)>> {
         let mut statuses = Vec::new();
-        for submodule in repo.submodules()? {
+        for submodule in preflight::checked_modules(repo)? {
             let name = submodule.name()?.to_string();
             let status = match self.submodule_remote_sync_status(repo, &submodule, &name) {
                 Ok(status) => status,
@@ -85,24 +90,47 @@ impl GitService {
         name: &str,
     ) -> Result<RepositorySnapshot> {
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::UPDATING_SUBMODULE_TO_THE_LATEST_REMOTE_REVISION, &[("name", &format!("{}", name))])));
+        super::preflight_worktree_write(repo)?;
         self.update_one_submodule_to_remote_latest(repo, name)?;
         self.progress.emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::SUBMODULE_UPDATED_TO_THE_LATEST_REMOTE_REVISION, &[("name", &format!("{}", name))])));
         self.snapshot_after_operation(repo)
     }
 
     pub(crate) fn update_submodules_recursive(&self, repo: &Repository) -> Result<()> {
+        self.update_submodules_for_destination(repo, None)
+    }
+
+    pub(super) fn update_submodules_for_destination(
+        &self,
+        repo: &Repository,
+        destination: Option<&Path>,
+    ) -> Result<()> {
+        super::checked_head(repo)?;
         self.update_submodules_in_repo(repo)?;
         for submodule in repo.submodules()? {
             let Ok(subrepo) = submodule.open() else {
                 continue;
             };
-            self.update_submodules_recursive(&subrepo)?;
+            // 克隆时元数据先位于短临时路径，须在发布前校验移动后的各级 modules 目录。
+            let child_dir = destination.map(|dir| dir.join("modules").join(submodule.path()));
+            #[cfg(windows)]
+            if let Some(dir) = &child_dir
+                && super::open_directory::exceeds_git_path_limit(dir)
+            {
+                return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+                    domain_ui_resources::REPOSITORY_PATH_TOO_LONG,
+                    &[("detail", &dir.to_string_lossy())],
+                )));
+            }
+            self.update_submodules_for_destination(&subrepo, child_dir.as_deref())?;
         }
         Ok(())
     }
 
     fn update_submodules_in_repo(&self, repo: &Repository) -> Result<()> {
-        for mut submodule in repo.submodules()? {
+        // 外部 Git 可能已更新 gitlink，获取子模块列表前先刷新句柄缓存中的索引。
+        repo.index()?.read(true)?;
+        for mut submodule in preflight::checked_modules(repo)? {
             let name = submodule.name()?.to_string();
             let path = submodule.path().to_path_buf();
             self.ensure_submodule_clean(repo, &name, &path)?;
@@ -114,8 +142,8 @@ impl GitService {
     }
 
     fn update_submodules_to_remote_latest_recursive(&self, repo: &Repository) -> Result<()> {
-        let names = repo
-            .submodules()?
+        super::checked_head(repo)?;
+        let names = preflight::checked_modules(repo)?
             .into_iter()
             .map(|submodule| submodule.name().map(str::to_string).map_err(GitError::from))
             .collect::<Result<Vec<_>>>()?;
@@ -133,6 +161,11 @@ impl GitService {
             self.progress.emit(OperationEvent::Progress(crate::ui_i18n::format(domain_ui_resources::SYNCHRONIZING_THE_RECORDED_REVISION_OF_SUBMODULE, &[("name", &format!("{}", name))])));
             self.checkout_submodule_recorded_commit(repo, &mut submodule, name)?;
         } else {
+            let child = submodule.open()?;
+            super::open_config::check_other_worktrees(&child)?;
+            super::open_config::check_resolved_branch(&child, &child.head()?)?;
+            let _remote_context = self.set_submodule_context(repo, name);
+            self.check_submodule_source(repo, &child, &submodule, name)?;
             submodule.init(true)?;
             submodule.sync()?;
         }
@@ -175,22 +208,56 @@ impl GitService {
         Ok(SubmoduleRemoteSyncStatus::from_ahead_behind(ahead, behind))
     }
 
+    // init 和 sync 会改写两份配置，先按子仓库的 insteadOf 规则检查即将使用的来源。
+    fn check_submodule_source(
+        &self,
+        repo: &Repository,
+        child: &Repository,
+        module: &git2::Submodule<'_>,
+        name: &str,
+    ) -> Result<String> {
+        let url = initial::resolved_url(repo, module, name)?;
+        let mut remote = child.remote_anonymous(&url)?;
+        let actual = remote.url()?.to_owned();
+        let format = self.source_format(&mut remote, Some(repo))?;
+        if format != child.object_format() {
+            return Err(initial::mismatch(name));
+        }
+        Ok(actual)
+    }
+
     fn checkout_submodule_recorded_commit(
         &self,
         repo: &Repository,
         submodule: &mut git2::Submodule<'_>,
         name: &str,
     ) -> Result<()> {
+        let _remote_context = self.set_submodule_context(repo, name);
+        if repo.submodule_status(name, SubmoduleIgnore::None)?.is_wd_uninitialized() {
+            return self.initialize_recorded_submodule(repo, submodule, name);
+        }
+        // 缺少记录提交时，原生 update 在 sync 之后会自行 fetch。按子仓库的 insteadOf
+        // 规则提前验证实际来源。已有对象仍可直接离线检出，不要求来源在线。
+        let child = submodule.open()?;
+        super::open_config::check_other_worktrees(&child)?;
+        super::open_config::check_detached(&child)?;
+        let mut fetch_options = FetchOptions::new();
+        let mut allow_fetch = false;
+        if let Some(pin) = submodule.index_id() {
+            match child.find_commit(pin) {
+                Ok(_) => {}
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {
+                    let url = self.check_submodule_source(repo, &child, submodule, name)?;
+                    fetch_options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), Some(&url)));
+                    self.apply_fetch_proxy(&mut fetch_options, Some(&url))?;
+                    allow_fetch = true;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        drop(child);
         submodule.init(true)?;
         submodule.sync()?;
-
-        let _remote_context = self.set_submodule_context(repo, name);
-        let mut fetch_options = FetchOptions::new();
-        // init 已将相对 .gitmodules URL 解析到父仓库配置；不能拿相对路径猜测 SSH endpoint。
-        let submodule_url = repo.config()?.get_string(&format!("submodule.{name}.url")).ok()
-            .or(submodule.url()?.map(str::to_string));
-        fetch_options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), submodule_url.as_deref()));
-        self.apply_fetch_proxy(&mut fetch_options, submodule_url.as_deref())?;
 
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
@@ -208,7 +275,7 @@ impl GitService {
                     &mut checkout,
                 )?;
             raw_options.fetch_opts = fetch_options.raw();
-            raw_options.allow_fetch = 1;
+            raw_options.allow_fetch = allow_fetch.into();
             super::worktree_compat::raw_git_result(unsafe {
                 libgit2_sys::git_submodule_update(submodule.raw(), 1, &mut raw_options)
             })?;
@@ -216,7 +283,7 @@ impl GitService {
         #[cfg(not(windows))]
         {
             let mut options = SubmoduleUpdateOptions::new();
-            options.fetch(fetch_options).checkout(checkout);
+            options.fetch(fetch_options).allow_fetch(allow_fetch).checkout(checkout);
             submodule.update(true, Some(&mut options))?;
         }
         Ok(())
@@ -232,6 +299,9 @@ impl GitService {
         let _remote_context = self.set_submodule_context(parent_repo, name);
         let mut remote = subrepo.find_remote(&remote_name)?;
         let remote_url = remote_fetch_url(&remote);
+        if preflight::local_source(remote.url()?)?.is_some_and(|f| f != subrepo.object_format()) {
+            return Err(initial::mismatch(name));
+        }
         let branch_name = self.submodule_target_branch(
             parent_repo,
             subrepo,
@@ -280,6 +350,12 @@ impl GitService {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::SUBMODULE_CANNOT_FAST_FORWARD_TO_THE_LATEST_REMOTE_REVISION_RESOLVE_DIVERGENCE_OR_LOC, &[("value0", &format!("{}", path.display()))])));
         }
 
+        // fetch 期间 HEAD 或配置可能改变，按实际快进目标再检查一次。
+        if head.is_branch() {
+            super::open_config::check_resolved_branch(subrepo, &head)?;
+        } else {
+            super::open_config::check_detached(subrepo)?;
+        }
         let target_object = subrepo.find_object(target, None)?;
         let mut checkout = CheckoutBuilder::new();
         checkout.safe();
@@ -304,6 +380,13 @@ impl GitService {
 
     fn ensure_submodule_clean(&self, repo: &Repository, name: &str, path: &Path) -> Result<()> {
         let status = repo.submodule_status(name, SubmoduleIgnore::None)?;
+        if status.is_in_wd() && !status.is_wd_uninitialized() && !status.is_wd_deleted() {
+            let child = repo.find_submodule(name)?.open()?;
+            if child.object_format() != repo.object_format() {
+                return Err(initial::mismatch(name));
+            }
+            super::checked_head(&child)?;
+        }
         if submodule_has_local_workdir_changes(status) {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::SUBMODULE_HAS_LOCAL_CHANGES_COMMIT_STASH_OR_DISCARD_THEM_IN_THE_SUBMODULE_BEFORE_UPDA, &[("value0", &format!("{}", path.display()))])));
         }

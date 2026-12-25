@@ -19,6 +19,7 @@ impl GitService {
         include_untracked: bool,
         keep_index: bool,
     ) -> Result<RepositorySnapshot> {
+        super::preflight_worktree_write(repo)?;
         let changes = self.status_full(repo)?;
         if !self.conflicts(repo)?.is_empty() {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::CANNOT_CREATE_A_STASH_WHILE_CONFLICTS_EXIST, &[])));
@@ -65,6 +66,7 @@ impl GitService {
 
     pub fn drop_stash(&self, repo: &mut Repository, index: usize) -> Result<RepositorySnapshot> {
         self.ensure_stash_index(repo, index)?;
+        super::preflight_worktree_write(repo)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::DELETING_STASH, &[("stash_ref", &format!("{}", format!("stash@{{{}}}", index)))])));
         repo.stash_drop(index)?;
         self.progress.emit(OperationEvent::Finished(crate::ui_i18n::format(domain_ui_resources::DELETED_STASH, &[("stash_ref", &format!("{}", format!("stash@{{{}}}", index)))])));
@@ -89,6 +91,7 @@ impl GitService {
         reinstate_index: bool,
     ) -> Result<RepositorySnapshot> {
         self.ensure_stash_index(repo, index)?;
+        super::preflight_worktree_write(repo)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::APPLYING_STASH, &[("stash_ref", &format!("{}", format!("stash@{{{}}}", index)))])));
         let mut options = StashApplyOptions::new();
         let apply_result = super::worktree_compat::apply_stash_preserving_locked_directories(

@@ -157,7 +157,7 @@ pub(super) fn read_repository_branches(
     service: &GitService,
     path: &Path,
 ) -> Result<Vec<BranchInfo>, String> {
-    let repo = git2::Repository::open(path).map_err(|error| error.to_string())?;
+    let repo = GitService::open_repository(path).map_err(|error| error.to_string())?;
     service.branches(&repo).map_err(|error| error.to_string())
 }
 
@@ -267,8 +267,9 @@ impl RepositoryView {
         path: PathBuf,
         name: String,
         kind: BranchKind,
+        cx: &mut Context<Self>,
     ) {
-        self.open_repo(path.clone());
+        self.open_repo(path.clone(), cx);
         if self.last_error.is_some() {
             return;
         }

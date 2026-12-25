@@ -15,6 +15,31 @@ use git2::{RebaseOperationType, RebaseOptions, Repository};
 use crate::types::{BranchName, GitError, OperationEvent, RebaseOutcome, Result};
 use crate::types::{RemoteName, RepositorySnapshot};
 
+fn check_rebase_targets(repo: &Repository, head: &git2::Reference<'_>) -> Result<()> {
+    super::open_config::check_detached(repo)?;
+    super::open_config::check_resolved_branch(repo, head)
+}
+
+// 暂停期间原分支的条件配置可能改变。继续和跳过在 finish 前就会写提交或重置索引，
+// 中止会直接恢复 HEAD，因此统一在打开会话后、首次写入前检查恢复目标。
+fn open_rebase_for_write<'repo>(
+    repo: &'repo Repository,
+    opts: &mut RebaseOptions<'_>,
+) -> Result<git2::Rebase<'repo>> {
+    super::preflight_worktree_write(repo)?;
+    let rebase = super::worktree_compat::open_rebase_preserving_locked_directories(repo, opts)?;
+    if let Some(name) = rebase.orig_head_name()? {
+        let branch = name
+            .strip_prefix("refs/heads/")
+            .filter(|_| git2::Reference::is_valid_name(name))
+            .ok_or_else(|| GitError::InvalidBranchName(name.to_owned()))?;
+        super::open_config::check_target_branch(repo, branch)?;
+    } else {
+        super::open_config::check_detached(repo)?;
+    }
+    Ok(rebase)
+}
+
 impl super::GitService {
     /// 把当前分支变基到 `onto` 分支之上。
     pub fn rebase_branch(&self, repo: &mut Repository, onto: &BranchName) -> Result<RebaseOutcome> {
@@ -26,6 +51,8 @@ impl super::GitService {
         let onto_ref = self.find_branch_reference(repo, &onto.0)?;
         let onto_annotated = repo.reference_to_annotated_commit(&onto_ref)?;
 
+        super::preflight_worktree_write(repo)?;
+        check_rebase_targets(repo, &head_ref)?;
         let mut opts = RebaseOptions::new();
         let mut rebase = super::worktree_compat::rebase_preserving_locked_directories(
             repo,
@@ -75,8 +102,7 @@ impl super::GitService {
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::CONTINUING_REBASE).into()));
 
         let mut opts = RebaseOptions::new();
-        let mut rebase =
-            super::worktree_compat::open_rebase_preserving_locked_directories(repo, &mut opts)?;
+        let mut rebase = open_rebase_for_write(repo, &mut opts)?;
         let total = rebase.len();
         let sig = super::signature(repo)?;
 
@@ -115,8 +141,7 @@ impl super::GitService {
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::SKIPPING_REBASE_COMMIT).into()));
 
         let mut opts = RebaseOptions::new();
-        let mut rebase =
-            super::worktree_compat::open_rebase_preserving_locked_directories(repo, &mut opts)?;
+        let mut rebase = open_rebase_for_write(repo, &mut opts)?;
         let total = rebase.len();
         let sig = super::signature(repo)?;
 
@@ -162,8 +187,7 @@ impl super::GitService {
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::ABORTING_REBASE).into()));
 
         let mut opts = RebaseOptions::new();
-        let mut rebase =
-            super::worktree_compat::open_rebase_preserving_locked_directories(repo, &mut opts)?;
+        let mut rebase = open_rebase_for_write(repo, &mut opts)?;
         rebase.abort()?;
         drop(rebase);
 
@@ -184,6 +208,8 @@ impl super::GitService {
     ) -> Result<RepositorySnapshot> {
         super::validate_branch_name(&remote_branch.0)?;
         self.progress.emit(OperationEvent::Started(crate::ui_i18n::format(domain_ui_resources::PULLING_WITH_REBASE, &[("value0", &format!("{}", remote.0)), ("value1", &format!("{}", remote_branch.0))])));
+        // fetch 也会写入 FETCH_HEAD 和跟踪引用，先验证两个目标，返回后再按实际 HEAD 复核。
+        check_rebase_targets(repo, &repo.head()?)?;
         self.fetch_remote_branch(repo, remote, &remote_branch.0)?;
 
         let remote_ref = self.remote_ref_for_remote_branch(repo, remote, &remote_branch.0)?;
@@ -191,6 +217,8 @@ impl super::GitService {
         let head_ref = repo.head()?;
         let branch_annotated = repo.reference_to_annotated_commit(&head_ref)?;
 
+        super::preflight_worktree_write(repo)?;
+        check_rebase_targets(repo, &head_ref)?;
         let mut opts = RebaseOptions::new();
         let mut rebase = super::worktree_compat::rebase_preserving_locked_directories(
             repo,

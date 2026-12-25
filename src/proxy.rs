@@ -239,7 +239,9 @@ fn remote_protocol(url: &str) -> RemoteProtocol {
         RemoteProtocol::Http
     } else if lower.starts_with("https://") {
         RemoteProtocol::Https
-    } else if lower.starts_with("ssh://") || looks_like_scp_ssh_url(&lower) {
+    } else if lower.split_once("://").is_some_and(|(scheme, _)| crate::ssh_host_trust::is_ssh_scheme(scheme))
+        || looks_like_scp_ssh_url(&lower)
+    {
         RemoteProtocol::Ssh
     } else {
         RemoteProtocol::Other

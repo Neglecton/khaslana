@@ -405,7 +405,7 @@ impl RepositoryView {
             crate::AiThinkingTaskKind::CommitMessage,
             move |task_id, message| crate::UiEvent::AiCommitMessageGenerated { task_id, tab_id, field_uid, message },
             move |client, _proxy_url, _tx, on_delta| {
-                let repo = git2::Repository::open(&repo_path)?;
+                let repo = khaslana::GitService::open_repository(&repo_path)?;
                 // 收集所有 staged 文件的 diff 文本。体积预算对齐评审 agent
                 // 的初始 diff 模式：大暂存（lockfile/vendored 目录）直接打满
                 // 上下文只会得到供应商侧的容量报错或高额账单。
@@ -546,7 +546,7 @@ impl RepositoryView {
             },
             move |_client, proxy_url, tx, on_delta| {
                 let path = task_path;
-                let repo = git2::Repository::open(&repo_path)?;
+                let repo = khaslana::GitService::open_repository(&repo_path)?;
                 let diff3_text =
                     service.conflict_diff3_text(&repo, std::path::Path::new(&path))?;
                 let segments =

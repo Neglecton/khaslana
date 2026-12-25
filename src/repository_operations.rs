@@ -7,13 +7,47 @@ use crate::operation_ui_resources as operation_messages;
 pub(crate) mod feedback_messages;
 use khaslana::ui_i18n::{text, encode};
 
+/// 目录入口和后台加载共享编码。原生错误内容保留为数据，领域消息到显示时再解析。
+pub(crate) fn repository_open_error(error: khaslana::GitError) -> String {
+    use khaslana::types::domain_ui_resources as messages;
+    match error {
+        khaslana::GitError::Localized(message) => {
+            let args: Vec<_> = message
+                .args
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            encode(message.message, &args)
+        }
+        khaslana::GitError::Git(error)
+            if error.code() == git2::ErrorCode::NotFound
+                && error.class() == git2::ErrorClass::Repository =>
+        {
+            encode(feedback_messages::NOT_REPOSITORY, &[])
+        }
+        khaslana::GitError::Git(error) => {
+            encode(messages::GIT_ERROR, &[("detail", &error.to_string())])
+        }
+        khaslana::GitError::Io(error) => {
+            encode(messages::IO_ERROR, &[("detail", &error.to_string())])
+        }
+        other => other.to_string(),
+    }
+}
+
 impl RepositoryView {
-    pub(crate) fn open_repo(&mut self, path: PathBuf) {
-        if Repository::open(&path).is_err() {
-            self.status = encode(feedback_messages::OPEN_FAILED, &[]).to_string();
-            self.last_error = Some(encode(feedback_messages::NOT_REPOSITORY, &[]).to_string());
+    pub(crate) fn open_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = GitService::open_worktree(&path) {
+            let error = repository_open_error(error);
+            self.status = encode(feedback_messages::OPEN_FAILED, &[]);
+            self.last_error = Some(error.clone());
+            self.notify_error(error, cx);
             return;
         }
+        self.open_checked_repo(path);
+    }
+
+    pub(crate) fn open_checked_repo(&mut self, path: PathBuf) {
         // 记录最近打开时间，供仓库切换下拉排序。
         let _ = self.storage.upsert_recent_repo(&path);
         let tab_id = self.ensure_tab_for_path(path.clone());
@@ -161,13 +195,8 @@ impl RepositoryView {
             .map(|tab| tab.repository_load_id)
             .unwrap_or_default();
         let load_started = Instant::now();
-        send_ui_event(
-            &tx,
-            UiEvent::OperationStarted {
-                tab_id: Some(tab_id),
-                message: encode(started, &[]),
-            },
-        );
+        // 入队已设置任务状态。出队时直接恢复开始文案，避免无代际的开始事件覆盖下一次刷新。
+        self.apply_status_event(Some(tab_id), |this| this.status = encode(started, &[]));
         self.tasks.spawn(TaskKind::Short, move || {
             let stage_started = Instant::now();
             let repo_path = RepoPath::new(path);
@@ -176,9 +205,10 @@ impl RepositoryView {
                 Err(err) => {
                     send_ui_event(
                         &tx,
-                        UiEvent::OperationFailed {
-                            tab_id: Some(tab_id),
-                            error: err.to_string(),
+                        UiEvent::RepositoryLoadStageFailed {
+                            tab_id,
+                            error: repository_open_error(err),
+                            load_id,
                         },
                     );
                     send_ui_event(&tx, UiEvent::RepositoryLoadFinished { tab_id, load_id });
@@ -200,14 +230,14 @@ impl RepositoryView {
                 },
             );
 
-            let mut repo = match Repository::open(&repo_path.0) {
+            let mut repo = match GitService::open_worktree(&repo_path.0) {
                 Ok(repo) => repo,
                 Err(err) => {
                     send_ui_event(
                         &tx,
                         UiEvent::RepositoryLoadStageFailed {
                             tab_id,
-                            error: err.to_string(),
+                            error: repository_open_error(err),
                             load_id,
                         },
                     );
@@ -338,7 +368,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<Vec<khaslana::WorktreeChange>> {
-                let repo = Repository::open(path)?;
+                let repo = GitService::open_repository(path)?;
                 service.status_full(&repo)
             })();
             match result {
@@ -402,7 +432,7 @@ impl RepositoryView {
         self.tasks.spawn(TaskKind::Short, move || {
             let started = Instant::now();
             let result = (|| -> khaslana::Result<Option<BranchSyncStatus>> {
-                let repo = Repository::open(path)?;
+                let repo = GitService::open_repository(path)?;
                 service.branch_sync_status(&repo, &RemoteName::new(remote))
             })();
             match result {
@@ -481,7 +511,7 @@ impl RepositoryView {
             started_message_for_label(label),
             blocker,
             move || {
-                let mut repo = Repository::open(path)?;
+                let mut repo = GitService::open_repository(path)?;
                 match f(service, &mut repo) {
                     Ok(snapshot) => Ok(UiEvent::OperationFinished {
                         tab_id: Some(tab_id),
@@ -585,8 +615,7 @@ impl RepositoryView {
             },
         );
         self.tasks.spawn(TaskKind::Long, move || {
-            match Repository::open(path)
-                .map_err(khaslana::GitError::from)
+            match GitService::open_repository(path)
                 .and_then(|mut repo| f(service, &mut repo))
             {
                 Ok(snapshot) => send_ui_event(
@@ -959,7 +988,7 @@ impl RepositoryView {
             },
         );
         self.tasks.spawn(TaskKind::Long, move || {
-            let mut repo = match Repository::open(&path) {
+            let mut repo = match GitService::open_repository(&path) {
                 Ok(repo) => repo,
                 Err(err) => {
                     send_ui_event(
@@ -1334,7 +1363,7 @@ impl RepositoryView {
             encode(feedback_messages::DISCARDING, &[]),
             OperationBlocker::Modal,
             move || {
-                let mut repo = Repository::open(repo_path)?;
+                let mut repo = GitService::open_repository(repo_path)?;
                 let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
                 let path_refs = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
                 let snapshot = match scope {

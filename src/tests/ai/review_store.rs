@@ -36,6 +36,42 @@ fn record(repo_path: &str, created_at: u64, content: &str) -> AiReviewRecord {
 }
 
 #[test]
+fn sha256_operations_review_records_keep_complete_ids_and_legacy_json() {
+    use crate::git::test_support::git_test_support as support;
+    let data = tempfile::tempdir().unwrap();
+    for format in ["sha1", "sha256"] {
+        let (dir, repo, _) = support::cli_repo(format);
+        support::write_file(dir.path(), "file", "reviewed");
+        let id = support::commit_all(&repo, "review").to_string();
+        let path = dir.path().to_str().unwrap();
+        let mut same_prefix = id.clone();
+        let final_digit = same_prefix.pop().unwrap();
+        same_prefix.push(if final_digit == '0' { '1' } else { '0' });
+        for (time, oid, content) in [(100, &id, "original"), (101, &same_prefix, "other")] {
+            let mut entry = record(path, time, content);
+            entry.target_commit_oid = oid.clone();
+            save_review_record(data.path(), entry).unwrap();
+        }
+        let entries = list_review_records(data.path(), path, 10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target_commit_oid, same_prefix);
+        assert_eq!(entries[0].result.content, "other");
+        assert_eq!(entries[1].target_commit_oid, id);
+        assert_eq!(entries[1].result.content, "original");
+        if format == "sha1" {
+            let legacy = data.path().join("ai-reviews").join(legacy_repo_key(path));
+            std::fs::create_dir_all(&legacy).unwrap();
+            let mut entry = record(path, 99, "old");
+            entry.target_commit_oid = id.clone();
+            std::fs::write(legacy.join("99.json"), serde_json::to_vec(&entry).unwrap()).unwrap();
+            let old = list_review_records(data.path(), path, 10).unwrap();
+            assert_eq!(old[2].target_commit_oid, id);
+            assert_eq!(old[2].result.content, "old");
+        }
+    }
+}
+
+#[test]
 fn save_and_list_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     save_review_record(dir.path(), record("D:/repo/a", 1000, "结论 A")).unwrap();

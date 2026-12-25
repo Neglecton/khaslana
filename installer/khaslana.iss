@@ -83,6 +83,59 @@ var
   OldDirectory: String;
   OldUninstaller: String;
 
+// 和应用共用互斥锁，避免核对归属后、删除前被另一副本接管。
+function MenuCreateMutex(Attributes: NativeUInt; InitialOwner: BOOL; Name: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall uninstallonly';
+function MenuWait(Handle: THandle; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall uninstallonly';
+function MenuReleaseMutex(Handle: THandle): BOOL;
+  external 'ReleaseMutex@kernel32.dll stdcall uninstallonly';
+function MenuCloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall uninstallonly';
+procedure MenuChangeNotify(Event: Integer; Flags: Cardinal; Item1, Item2: NativeUInt);
+  external 'SHChangeNotify@shell32.dll stdcall uninstallonly';
+
+function RemoveOwnedMenu(const Key, Arg: String): Boolean;
+var
+  Command, Expected: String;
+begin
+  Result := False;
+  Expected := '"' + ExpandConstant('{app}\klado.exe') + '" --open-directory "' + Arg + '\."';
+  if RegQueryStringValue(HKCU, Key + '\command', '', Command) then
+    if CompareText(Command, Expected) = 0 then
+      Result := RegDeleteKeyIncludingSubkeys(HKCU, Key);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Mutex: THandle;
+  WaitResult: Cardinal;
+  Removed: Boolean;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+  Mutex := MenuCreateMutex(0, False, 'Local\Klado.ExplorerMenu');
+  if Mutex = 0 then
+    Exit;
+  try
+    WaitResult := MenuWait(Mutex, 5000);
+    // 正常取得或上个持有者异常退出时，当前线程都已取得锁。
+    if (WaitResult <> 0) and (WaitResult <> $80) then
+      Exit;
+    try
+      Removed := RemoveOwnedMenu('Software\Classes\Directory\shell\Klado', '%1');
+      if RemoveOwnedMenu('Software\Classes\Directory\Background\shell\Klado', '%V') then
+        Removed := True;
+    finally
+      MenuReleaseMutex(Mutex);
+    end;
+  finally
+    MenuCloseHandle(Mutex);
+  end;
+  if Removed then
+    MenuChangeNotify($08000000, 0, 0, 0); // SHCNE_ASSOCCHANGED
+end;
+
 function InitializeSetup(): Boolean;
 begin
   if RegQueryStringValue(HKCU, UninstallKey, 'Inno Setup: App Path', OldDirectory) then

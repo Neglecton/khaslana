@@ -14,7 +14,6 @@ use crate::types::{
     RecoveryObjectState, RecoveryRepoIdentity, Result,
 };
 
-const FULL_OID_HEX_LEN: usize = 40;
 const HEAD_SYMBOLIC_DEPTH_LIMIT: usize = 32;
 
 impl GitService {
@@ -37,7 +36,7 @@ impl GitService {
         repo: &Repository,
         oid: &str,
     ) -> Result<RecoveryCommitDetails> {
-        let oid = parse_full_recovery_oid(oid)?;
+        let oid = parse_full_recovery_oid(repo, oid)?;
         let mut details = RecoveryCommitDetails {
             oid: oid.to_string(),
             state: RecoveryObjectState::Zero,
@@ -108,7 +107,8 @@ impl GitService {
         if identity != request.identity {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_REPOSITORY_IDENTITY_HAS_CHANGED_SINCE_THE_RECOVERY_REQUEST_SELECT_THE_REPOSITORY, &[])));
         }
-        let oid = parse_full_recovery_oid(&request.target_oid)?;
+        super::object_id::check_object_format(repo)?;
+        let oid = parse_full_recovery_oid(repo, &request.target_oid)?;
         if oid.is_zero() {
             return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::A_ZERO_OID_IS_NOT_A_RECOVERABLE_COMMIT_OBJECT, &[])));
         }
@@ -128,7 +128,7 @@ impl GitService {
             &fullname,
             oid,
             false,
-            Oid::ZERO_SHA1,
+            super::object_id::zero_oid(repo.object_format()),
             "本地恢复：从指定提交创建分支",
         )?;
 
@@ -151,12 +151,14 @@ impl GitService {
     }
 }
 
-fn parse_full_recovery_oid(value: &str) -> Result<Oid> {
+fn parse_full_recovery_oid(repo: &Repository, value: &str) -> Result<Oid> {
     // 不 trim、不 revparse，也不接受前缀；日志中的完整对象身份才是恢复目标。
-    if value.len() != FULL_OID_HEX_LEN || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_RECOVERY_TARGET_MUST_BE_A_FULL_40_DIGIT_HEXADECIMAL_OID, &[])));
-    }
-    Ok(Oid::from_str(value)?)
+    super::object_id::full_oid(repo.object_format(), value).map_err(|_| {
+        GitError::Localized(crate::ui_i18n::LocalizedMessage::new(
+            domain_ui_resources::INVALID_RECOVERY_OID,
+            &[],
+        ))
+    })
 }
 
 fn recovery_object_error_state(error: git2::Error) -> RecoveryObjectState {
@@ -222,7 +224,7 @@ fn guard_recovery_heads(
 }
 
 fn guard_other_recovery_head(git_dir: &Path, fullname: &str) -> Result<()> {
-    let other = Repository::open(git_dir).map_err(|error| {
+    let other = crate::GitService::open_repository(git_dir).map_err(|error| {
         GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::CANNOT_INSPECT_HEAD_OF_A_KNOWN_WORKING_TREE, &[("value0", &format!("{}", git_dir.display())), ("error", &format!("{}", error))]))
     })?;
     guard_recovery_head_chain(&other, fullname)

@@ -1,6 +1,6 @@
 [package]
 name = "klado"
-version = "3.0.2-beta.1"
+version = "3.0.2"
 edition = "2024"
 license = "Apache-2.0"
 build = "build.rs"
@@ -33,7 +33,8 @@ async-channel = "2"
 chardetng = "1"
 directories = "6"
 encoding_rs = "0.8"
-git2 = { version = "0.21", features = ["https", "ssh"] }
+# 实验性 SHA-256 会改变 git_oid 等结构的 ABI，必须与直接 FFI 共用同一份源码构建。
+git2 = { version = "=0.21.0", features = ["https", "ssh", "vendored-libgit2", "unstable-sha256"] }
 # GPUI 运行时（M2 底层切换）：从 gpui-ce 换到 gpui-pre，靠 Cargo 别名让现有
 # `use gpui::…` 原样保留。gpui-ce 0.3.2/0.3.3 已在 crates.io 被 yank，任何重新
 # 解析都会失败，所以只能整体切换，不能两套并存。gpui-kit 是同一套 gpui-pre 的
@@ -46,6 +47,7 @@ gpui = { package = "gpui-pre", version = "=0.3.5" }
 gpui-kit = "=0.6.4"
 json5 = "1"
 base64 = "0.22"
+percent-encoding = "2"
 flate2 = "1"
 tar = "0.4"
 jsonschema = { version = "=0.33.0", default-features = false }
@@ -103,16 +105,19 @@ tree-sitter-kotlin-ng = "1.1.0"
 ignore = "0.4.33"
 # 主机信任在所有平台复用 libssh2 的 known_hosts 解析与匹配。
 libssh2-sys = "0.3"
+# 子模块首次获取在独立目录内校验对象，避免错配留下工作树和元数据。
+tempfile = "3"
+
+# 智能推送的协议适配和 Windows checkout 共用 git2 锁定的实验性 ABI。
+libgit2-sys = { version = "=0.18.9", features = ["vendored", "unstable-sha256"] }
 
 [target.'cfg(windows)'.dependencies]
-# git2 0.21 尚未暴露跳过被占用目录的 checkout 选项，Windows 工作区操作需直接配置 libgit2。
-libgit2-sys = "0.18"
 # 为 git2 共用的 libssh2 启用 Ed25519/ECDSA；OpenSSL 由脚本准备预编译静态库，
 # 不启用 vendored-openssl，避免本地和 CI 从源码构建 OpenSSL。
 libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
 raw-window-handle = "0.6"
 tray-icon = { version = "0.24.2", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_DataExchange"] }
 # ITaskbarList3（任务栏按钮进度叠加）仅 windows crate 提供，windows-sys 无此 COM 接口；
 # 与 gpui 依赖的 0.62 同版本，feature 已被传递依赖统一，不产生重复编译。
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com"] }
@@ -121,7 +126,6 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", 
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 # 用测试平台验证原生编辑器绘制与跨帧滚动，版本与运行时保持一致。
 gpui = { package = "gpui-pre", version = "=0.3.5", features = ["test-support"] }
 
@@ -129,6 +133,7 @@ gpui = { package = "gpui-pre", version = "=0.3.5", features = ["test-support"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
 
 [build-dependencies]
+cc = "1"
 embed-resource = "3"
 
 [profile.release-perf]

@@ -105,7 +105,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
             let result = run_read(|| {
-                let repo = Repository::open(&repo_path)?;
+                let repo = khaslana::GitService::open_repository(&repo_path)?;
                 let sources = service.reflog_sources(&repo)?;
                 let snapshot = service.read_reflog_snapshot(&repo, &scope, &cancel)?;
                 if snapshot.identity != sources.identity {
@@ -183,7 +183,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = run_read(|| {
-                let repo = Repository::open(&repo_path)?;
+                let repo = khaslana::GitService::open_repository(&repo_path)?;
                 verify_identity(&service, &repo, &identity)?;
                 service.branches(&repo)
             });
@@ -280,7 +280,7 @@ impl RepositoryView {
         let cancel = self.recovery.cancel.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let values = run_read(|| {
-                let repo = Repository::open(&key.repo_path)?;
+                let repo = khaslana::GitService::open_repository(&key.repo_path)?;
                 verify_identity(&service, &repo, &snapshot.identity)?;
                 let mut values = Vec::new();
                 for oid in oids {
@@ -342,7 +342,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = run_read(|| {
-                let repo = Repository::open(&key.repo_path)?;
+                let repo = khaslana::GitService::open_repository(&key.repo_path)?;
                 verify_identity(&service, &repo, &snapshot.identity)?;
                 service.recovery_commit_details(&repo, &oid)
             });
@@ -384,7 +384,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = run_read(|| {
-                let repo = Repository::open(&key.repo_path)?;
+                let repo = khaslana::GitService::open_repository(&key.repo_path)?;
                 verify_identity(&service, &repo, &snapshot.identity)?;
                 service.commit_files(&repo, &oid)
             });
@@ -437,7 +437,7 @@ impl RepositoryView {
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Short, move || {
             let result = run_read(|| {
-                let repo = Repository::open(&key.repo_path)?;
+                let repo = khaslana::GitService::open_repository(&key.repo_path)?;
                 verify_identity(&service, &repo, &snapshot.identity)?;
                 service.commit_file_diff_with_options(
                     &repo,
@@ -595,7 +595,7 @@ impl RepositoryView {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(GitError::Message(khaslana::ui_i18n::encode(messages::CREATION_CANCELLED_NO_REFERENCES_WERE_WRITTEN, &[])));
                 }
-                let repo = Repository::open(&repo_path)?;
+                let repo = khaslana::GitService::open_repository(&repo_path)?;
                 if cancel.load(Ordering::Relaxed) {
                     return Err(GitError::Message(khaslana::ui_i18n::encode(messages::CREATION_CANCELLED_NO_REFERENCES_WERE_WRITTEN, &[])));
                 }
@@ -604,7 +604,7 @@ impl RepositoryView {
             // 创建成功后再做独立元数据刷新；刷新异常不能抹去已经发生的创建。
             let branches = if result.is_ok() {
                 run_read(|| {
-                    let repo = Repository::open(&repo_path)?;
+                    let repo = khaslana::GitService::open_repository(&repo_path)?;
                     verify_identity(&service, &repo, &request.identity)?;
                     service.branches(&repo)
                 })

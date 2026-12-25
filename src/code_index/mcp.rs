@@ -123,7 +123,7 @@ impl McpServer {
         let repo_root = repo_path
             .canonicalize()
             .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::REPOSITORY_PATH_UNAVAILABLE, &[("value0", &format!("{}", repo_path.display())), ("e", &format!("{}", e))])))?;
-        let repo = git2::Repository::open(&repo_root)
+        let repo = crate::GitService::open_repository(&repo_root)
             .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::IS_NOT_A_GIT_REPOSITORY, &[("value0", &format!("{}", repo_root.display())), ("e", &format!("{}", e))])))?;
         let repo_root = repo.workdir().ok_or_else(|| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::A_BARE_REPOSITORY_HAS_NO_WORKING_TREE_CANNOT_BUILD_A_WORKING_TREE_CODE_INDEX, &[])))?
             .canonicalize().map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::REPOSITORY_WORKING_TREE_UNAVAILABLE, &[("e", &format!("{}", e))])))?;

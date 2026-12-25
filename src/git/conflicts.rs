@@ -168,6 +168,7 @@ impl GitService {
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::APPLYING_CONFLICT_DRAFT).into()));
         let conflict = conflict_for_path(&repo.index()?, path)?;
         let encoding = detect_conflict_stage_encoding(repo, &conflict)?.unwrap_or(UTF_8);
+        super::preflight_worktree_write(repo)?;
         write_conflict_draft_with_encoding(repo, path, draft, encoding)?;
         self.progress
             .emit(OperationEvent::Finished(crate::ui_i18n::text(domain_ui_resources::CONFLICT_DRAFT_APPLIED_TO_THE_WORKING_TREE).into()));
@@ -185,6 +186,7 @@ impl GitService {
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::APPLYING_RESULT_AND_MARKING_CONFLICT_AS_RESOLVED).into()));
         let conflict = conflict_for_path(&repo.index()?, path)?;
         let encoding = detect_conflict_stage_encoding(repo, &conflict)?.unwrap_or(UTF_8);
+        super::preflight_worktree_write(repo)?;
         write_conflict_draft_with_encoding(repo, path, draft, encoding)?;
         let snapshot = self.mark_conflict_resolved_inner(repo, path)?;
         self.progress
@@ -215,7 +217,10 @@ impl GitService {
             crate::ui_i18n::text(domain_ui_resources::WAITING_FOR_INTELLIJ_IDEA_TO_FINISH_MERGING).into(),
         ));
         conflict_for_path(&repo.index()?, path)?;
+        super::preflight_worktree_write(repo)?;
         let result = external_merge::run_intellij_idea_merge_with_settings(repo, path, settings)?;
+        // 等待外部编辑器期间，父仓库 HEAD 或子仓库配置可能已改变。
+        super::preflight_worktree_write(repo)?;
         write_conflict_result_bytes(repo, path, &result)?;
         let snapshot = self.mark_conflict_resolved_inner(repo, path)?;
         self.progress.emit(OperationEvent::Finished(
@@ -240,6 +245,7 @@ impl GitService {
 
         let mut index = repo.index()?;
         let conflict = conflict_for_path(&index, path)?;
+        super::preflight_worktree_write(repo)?;
         let selected_entry = match side {
             ConflictResolutionSide::Ours => conflict.our.as_ref(),
             ConflictResolutionSide::Theirs => conflict.their.as_ref(),
@@ -288,6 +294,7 @@ impl GitService {
         path: &Path,
     ) -> Result<RepositorySnapshot> {
         ensure_worktree_relative_path(path, crate::ui_i18n::text(domain_ui_resources::CANNOT_MARK_THE_CONFLICT_AS_RESOLVED))?;
+        super::preflight_worktree_write(repo)?;
         self.progress
             .emit(OperationEvent::Started(crate::ui_i18n::text(domain_ui_resources::MARKING_CONFLICT_AS_RESOLVED).into()));
         let snapshot = self.mark_conflict_resolved_inner(repo, path)?;

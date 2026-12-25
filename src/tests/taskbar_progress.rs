@@ -19,7 +19,6 @@ fn clone_task(phase: ClonePhase, cancelled: bool, done: usize, total: usize) -> 
         error: None,
         cancelled,
         cancel_flag: Arc::new(AtomicBool::new(false)),
-        leftover_at_failure: false,
     }
 }
 

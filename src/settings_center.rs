@@ -42,7 +42,7 @@ use crate::{RepositoryView, SettingsCategory, ui::theme::{self as ui_theme, rgb}
 
 /// 设置中心分类的固定顺序：侧栏与 `Settings` 页码共用这一份，
 /// 增删分类必须同步 `page_index` 的映射语义（按位置查找）。
-pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 10] = [
+pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 10 + cfg!(windows) as usize] = [
     SettingsCategory::Credentials,
     SettingsCategory::GitConfig,
     SettingsCategory::Proxy,
@@ -50,6 +50,8 @@ pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 10] = [
     SettingsCategory::ExternalMerge,
     SettingsCategory::CodeIndex,
     SettingsCategory::Theme,
+    #[cfg(windows)]
+    SettingsCategory::SystemIntegration,
     SettingsCategory::Update,
     SettingsCategory::Shortcuts,
     SettingsCategory::About,
@@ -65,6 +67,8 @@ pub(crate) fn category_icon(category: SettingsCategory) -> IconName {
         SettingsCategory::ExternalMerge => IconName::GitMerge,
         SettingsCategory::CodeIndex => IconName::SearchCode,
         SettingsCategory::Theme => IconName::Palette,
+        #[cfg(windows)]
+        SettingsCategory::SystemIntegration => IconName::Settings2,
         SettingsCategory::Update => IconName::RefreshCw,
         SettingsCategory::Shortcuts => IconName::Keyboard,
         SettingsCategory::About => IconName::Info,
@@ -244,6 +248,7 @@ where
     settings_item_row(title, description, move |options, _window, cx| {
         let set_value = set_value.clone();
         Switch::new("check")
+            .accessibility_label(title)
             .checked(value(cx))
             .disabled(options.is_disabled())
             .with_size(options.size())
@@ -302,6 +307,11 @@ pub(crate) fn settings_pane_meta(category: SettingsCategory) -> SettingsPaneMeta
             title: khaslana::ui_i18n::text(crate::main_ui_resources::APPEARANCE),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::APPEARANCE_DESCRIPTION),
         },
+        #[cfg(windows)]
+        SettingsCategory::SystemIntegration => SettingsPaneMeta {
+            title: khaslana::ui_i18n::text(crate::system_integration::messages::TITLE),
+            description: khaslana::ui_i18n::text(crate::system_integration::messages::DESCRIPTION),
+        },
         SettingsCategory::Update => SettingsPaneMeta {
             title: khaslana::ui_i18n::text(crate::main_ui_resources::UPDATE),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::UPDATE_DESCRIPTION),
@@ -346,7 +356,7 @@ impl RepositoryView {
         .pages(pages)
     }
 
-    /// 九个分类共用同一个导航状态；AI 只定制右侧组内内容。
+    /// 各分类共用同一个导航状态；AI 只定制右侧组内内容。
     fn settings_pane_pages(&self, window: &Window, cx: &mut Context<Self>) -> Vec<SettingPage> {
         SETTINGS_CATEGORY_ORDER
             .iter()
@@ -428,6 +438,8 @@ impl RepositoryView {
             SettingsCategory::ExternalMerge => self.settings_external_merge_groups(window, cx),
             SettingsCategory::CodeIndex => self.settings_code_index_groups(window, cx),
             SettingsCategory::Theme => self.settings_theme_groups(window, cx),
+            #[cfg(windows)]
+            SettingsCategory::SystemIntegration => self.settings_system_groups(cx),
             SettingsCategory::Update => self.settings_update_groups(cx),
             SettingsCategory::Shortcuts => self.settings_shortcuts_groups(cx),
             SettingsCategory::About => self.settings_about_groups(cx),

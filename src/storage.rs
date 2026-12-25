@@ -979,6 +979,13 @@ pub enum ExeRelocationOutcome {
 /// 任一步失败不 panic：记录日志、删除标记（避免启动循环）、照常启动。
 /// 成功路径直接 `exit(0)`，不返回。
 pub fn apply_pending_exe_relocation() -> ExeRelocationOutcome {
+    apply_pending_exe_relocation_with(|exe| std::process::Command::new(exe).spawn().map(|_| ()))
+}
+
+/// 启动方负责转交尚未处理的打开请求，文件搬迁和标记清理仍由存储层负责。
+pub fn apply_pending_exe_relocation_with(
+    launch: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> ExeRelocationOutcome {
     let Some(marker) = exe_relocation_pending_marker() else {
         return ExeRelocationOutcome::Noop;
     };
@@ -990,7 +997,7 @@ pub fn apply_pending_exe_relocation() -> ExeRelocationOutcome {
     let _ = fs::remove_file(&marker);
     match outcome {
         Ok(target_exe) => {
-            if let Err(err) = std::process::Command::new(&target_exe).spawn() {
+            if let Err(err) = launch(&target_exe) {
                 tracing::error!("启动搬迁后的新实例失败：{err}");
                 return ExeRelocationOutcome::Failed(crate::ui_i18n::format(domain_ui_resources::FAILED_TO_START_THE_NEW_INSTANCE, &[("err", &format!("{}", err))]));
             }
@@ -1329,7 +1336,10 @@ fn save_session_state_tx(tx: &Transaction<'_>, state: &SessionState) -> Result<(
 }
 
 fn upsert_recent_repo_tx(tx: &Transaction<'_>, path: &Path) -> Result<()> {
-    // path 为主键，重复打开只刷新最后打开时间，不产生重复行。
+    // 资源管理器使用反斜杠，切回标签时 Git 快照使用带末尾正斜杠的工作区路径。
+    // 在写主键前统一两种表示，无需访问磁盘或改变数据库选址。
+    #[cfg(windows)]
+    let path = path.components().collect::<PathBuf>();
     tx.execute(
         "INSERT INTO recent_repositories (path, last_opened_at) VALUES (?1, ?2)
          ON CONFLICT(path) DO UPDATE SET last_opened_at = excluded.last_opened_at",

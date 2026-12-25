@@ -528,6 +528,25 @@ fn required_input_values_must_not_be_empty() {
 }
 
 #[test]
+fn sha256_operations_workflow_head_roundtrips_full_commit_identity() {
+    let definition = parse_workflow_json5(
+        r#"{version: 1, vars: { target: "${git.head}" }, steps: [{op: "createBranch", name: "review/${target}"}]}"#,
+    ).unwrap();
+    for format in ["sha1", "sha256"] {
+        let (dir, repo, service) = git_support::cli_repo(format);
+        for content in ["first", "second"] {
+            git_support::write_file(dir.path(), "file", content);
+            let commit = git_support::commit_all(&repo, content);
+            let id = WorkflowExecutor::new(&service).resolve_template(
+                &repo, &definition, &WorkflowRunOptions::default(), "${target}",
+            ).unwrap();
+            assert_eq!(id, git_support::git(dir.path(), &["rev-parse", "HEAD"]).trim());
+            assert_eq!(service.find_commit_by_oid(&repo, &id).unwrap().id(), commit);
+        }
+    }
+}
+
+#[test]
 fn resolves_input_defaults_with_existing_variables() {
     let (dir, repo, service) = git_support::init_repo();
     git_support::write_file(dir.path(), "README.md", "hello\n");
