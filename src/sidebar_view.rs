@@ -48,6 +48,11 @@ pub(crate) fn branch_context_menu_height(kind: &BranchKind, is_head: bool, has_u
     10.0 + rows as f32 * 28.0 + separators as f32 * 9.0
 }
 
+/// 远程首版只可切换到设备已有的其他本地分支，不能从跟踪分支创建本地分支。
+fn remote_checkout_target(branch: &BranchInfo) -> bool {
+    branch.kind == BranchKind::Local && !branch.is_head
+}
+
 fn branch_workflow_menu_height(template_count: usize) -> f32 {
     (47.0 + template_count as f32 * 28.0).min(300.0)
 }
@@ -370,6 +375,12 @@ impl RepositoryView {
         ];
         let mut children: Vec<gpui::AnyElement> = Vec::new();
         for section in sections {
+            // 离线仍可能保存上次快照，不能让旧行触发切换分支或远端操作。
+            if self.is_remote_workspace()
+                && (!self.workspace_ready() || matches!(section, SidebarSection::Tags | SidebarSection::Stashes))
+            {
+                continue;
+            }
             if !sidebar_section_is_visible(section, has_stashes) {
                 continue;
             }
@@ -591,16 +602,25 @@ impl RepositoryView {
         } else {
             ToolbarIcon::Search
         };
-        self.sidebar_header_icon_button(
-            sidebar_branch_search_button_id(section),
+        let label = khaslana::ui_i18n::text(if open {
+            crate::ssh_ui_resources::CLOSE
+        } else {
+            crate::app_ui_resources::SEARCH
+        });
+        crate::ui::components::icon_command_button(
+            sidebar_branch_search_button_id(section).to_string(),
             icon,
-            open,
-            self.repo_path.is_some(),
-            None,
-            None,
-            move |this, window, cx| this.toggle_sidebar_branch_search(section, window, cx),
+            label,
+            self.workspace_ready(),
+            move |this, window, cx| {
+                cx.stop_propagation();
+                this.toggle_sidebar_branch_search(section, window, cx);
+            },
             cx,
         )
+        .size(px(20.0))
+        .when(open, |this| this.bg(rgb(ui_theme::STATE_HOVER)))
+        .into_any_element()
     }
 
     fn sidebar_header_icon_button(
@@ -789,7 +809,9 @@ impl RepositoryView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.sidebar_create_branch_button(cx))
+                    .when(!self.is_remote_workspace(), |this| {
+                        this.child(self.sidebar_create_branch_button(cx))
+                    })
                     .child(self.sidebar_branch_search_button(
                         section,
                         self.sidebar_local_branch_search_open,
@@ -797,6 +819,7 @@ impl RepositoryView {
                     ))
                     .into_any_element(),
             ),
+            SidebarSection::Remotes if self.is_remote_workspace() => None,
             SidebarSection::Remotes => {
                 let enabled = sidebar_remote_manage_enabled(self.repo_path.is_some(), self.busy);
                 let disabled_reason =
@@ -838,6 +861,7 @@ impl RepositoryView {
         let selected = self.current_remote().as_deref() == Some(remote.name.as_str());
         let name = remote.name.clone();
         let right_click_name = remote.name.clone();
+        let enabled = !self.is_remote_workspace() || (self.workspace_ready() && !self.busy);
 
         // 设计图：globe icon 14px + 名称 fontWeight 500, padding [6,16,6,24]
         let name_color = if selected {
@@ -846,10 +870,15 @@ impl RepositoryView {
             ui_theme::CONTENT_PRIMARY
         };
 
-        sidebar_full_width_row()
-            .id(format!("remote-{}", remote.name))
+        gpui_kit::base::Button::new(format!("remote-{}", remote.name))
+            .disabled(!enabled)
+            .accessibility_label(name.clone())
+            .selected(selected)
+            .focus_visible(|this| this.border_1().border_color(rgb(ui_theme::PRIMARY)))
             .relative()
             .flex()
+            .w_full()
+            .justify_start()
             .items_center()
             .gap(px(8.0))
             .px(px(16.0))
@@ -870,7 +899,12 @@ impl RepositoryView {
                     this.bg(rgb(ui_theme::STATE_HOVER))
                 }
             })
-            .cursor_pointer()
+            .when(enabled, |this| this.cursor_pointer())
+            .when(!enabled, |this| {
+                this.cursor_not_allowed().tooltip(|_, cx| {
+                    tooltip_text(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT), cx)
+                })
+            })
             // globe icon 14px, $--sidebar-foreground 色
             .child(toolbar_icon(
                 ToolbarIcon::Globe,
@@ -888,9 +922,15 @@ impl RepositoryView {
                     .child(remote.name),
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
+                if !enabled || (this.is_remote_workspace() && (this.busy || !this.workspace_ready())) {
+                    return;
+                }
                 this.selected_remote = Some(name.clone());
                 this.close_popups();
-                if let Some((tab_id, path, remote, load_id, request_id)) =
+                if this.is_remote_workspace() {
+                    // 远程没有用于本机同步查询的路径，切换目标后由设备重新计算状态。
+                    this.refresh();
+                } else if let Some((tab_id, path, remote, load_id, request_id)) =
                     this.prepare_branch_sync_status_request()
                 {
                     this.load_branch_sync_status_for_tab(tab_id, path, remote, load_id, request_id);
@@ -900,6 +940,9 @@ impl RepositoryView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if this.is_remote_workspace() {
+                        return;
+                    }
                     this.selected_remote = Some(right_click_name.clone());
                     this.active_dialog = None;
                     this.branch_context_menu = None;
@@ -923,6 +966,9 @@ impl RepositoryView {
     }
 
     pub(crate) fn render_remote_context_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_remote_workspace() {
+            return div().into_any_element();
+        }
         let Some(menu) = self.remote_context_menu.clone() else {
             return div().into_any_element();
         };
@@ -1064,8 +1110,12 @@ impl RepositoryView {
     }
 
     fn branch_row(&self, branch: BranchInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let remote_workspace = self.is_remote_workspace();
         let is_local = branch.kind == BranchKind::Local;
         let is_current = branch.is_head;
+        let show_checkout = remote_workspace && remote_checkout_target(&branch);
+        let can_checkout = self.workspace_ready() && !self.busy
+            && self.remote_checkout_blocker().is_none();
         let name = branch.name.clone();
         let click_name = branch.name.clone();
         let click_kind = branch.kind.clone();
@@ -1119,7 +1169,7 @@ impl RepositoryView {
 
         let name_el = div()
             .flex_1()
-            .min_w(px(120.0))
+            .min_w(px(if remote_workspace { 0.0 } else { 120.0 }))
             .text_size(px(12.0))
             .font_weight(name_weight)
             .text_color(rgb(name_color))
@@ -1142,20 +1192,44 @@ impl RepositoryView {
             .when(selected, |this| {
                 this.border_l_2().border_color(rgb(ui_theme::PRIMARY))
             })
-            .hover(move |this| {
-                if is_current {
-                    this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
-                } else if selected {
-                    this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG))
-                } else {
-                    this.bg(rgb(ui_theme::STATE_HOVER))
-                }
+            .when(!remote_workspace || (show_checkout && can_checkout), |this| {
+                this.cursor_pointer().hover(move |this| {
+                    if is_current {
+                        this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
+                    } else if selected {
+                        this.bg(rgb(ui_theme::LIST_ROW_SELECTED_BG))
+                    } else {
+                        this.bg(rgb(ui_theme::STATE_HOVER))
+                    }
+                })
             })
-            .cursor_pointer()
             .child(leading)
             .child(name_el)
             .when(ahead > 0, |this| this.child(sync_badge("↑", ahead)))
-            .when(behind > 0, |this| this.child(sync_badge("↓", behind)));
+            .when(behind > 0, |this| this.child(sync_badge("↓", behind)))
+            .when(show_checkout, |this| {
+                // 远程分支菜单不可用，保留双击并给键盘用户一个显式切换入口。
+                let checkout_name = branch.name.clone();
+                let label = self.remote_checkout_blocker()
+                    .or_else(|| self.busy.then_some(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT))
+                    .unwrap_or(messages::SWITCH_TO_THIS_BRANCH);
+                this.child(self.change_row_icon_button(
+                    format!("remote-checkout-{checkout_name}"),
+                    khaslana::ui_i18n::text(label),
+                    ToolbarIcon::Check,
+                    ui_theme::CONTENT_SECONDARY,
+                    can_checkout,
+                    move |this, _, cx| {
+                        cx.stop_propagation();
+                        if this.is_remote_workspace() && this.workspace_ready() && !this.busy
+                            && this.remote_checkout_blocker().is_none()
+                        {
+                            this.checkout(checkout_name.clone());
+                        }
+                    },
+                    cx,
+                ))
+            });
 
         // 本地分支悬停时显示 upstream 和同步数量，便于确认推送/拉取目标。
         let row = if let Some(up) = upstream.filter(|_| is_local) {
@@ -1166,6 +1240,11 @@ impl RepositoryView {
         };
 
         row.on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+            if this.is_remote_workspace() && (!show_checkout || !this.workspace_ready()
+                || this.busy || this.remote_checkout_blocker().is_some())
+            {
+                return;
+            }
             this.selected_branch = Some(name.clone());
             this.branch_context_menu = None;
             this.change_context_menu = None;
@@ -1174,7 +1253,8 @@ impl RepositoryView {
             if event.standard_click() && event.click_count() >= 2 && !this.busy {
                 match click_kind {
                     BranchKind::Local if !click_is_head => this.checkout(click_name.clone()),
-                    BranchKind::Remote if !this.has_local_branch_for_remote(&click_name) => {
+                    BranchKind::Remote if !this.is_remote_workspace()
+                        && !this.has_local_branch_for_remote(&click_name) => {
                         this.checkout_remote_branch(click_name.clone())
                     }
                     _ => {}
@@ -1185,6 +1265,9 @@ impl RepositoryView {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if this.is_remote_workspace() {
+                    return;
+                }
                 this.selected_branch = Some(right_click_name.clone());
                 this.active_dialog = None;
                 let height = branch_context_menu_height(
@@ -1218,6 +1301,9 @@ impl RepositoryView {
     }
 
     pub(crate) fn render_branch_context_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_remote_workspace() {
+            return div().into_any_element();
+        }
         let Some(menu) = self.branch_context_menu.clone() else {
             return div().into_any_element();
         };

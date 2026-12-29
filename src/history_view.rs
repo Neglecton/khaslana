@@ -84,44 +84,18 @@ impl RepositoryView {
     ) -> impl IntoElement {
         // 「没有仓库」是页面级空态：与工作区共用同一套文案与入口，
         // 避免无仓库时渲染空导航列 + 「请先打开一个仓库」的孤立占位行。
-        if self.repo_path.is_none() {
-            return floating_panel()
-                .flex()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(
-                    EmptyState::new(khaslana::ui_i18n::text(messages::NO_REPOSITORY_OPEN))
-                        .detail(khaslana::ui_i18n::text(messages::OPEN_A_LOCAL_REPOSITORY_OR_CLONE_A_REMOTE_REPOSITORY_TO))
-                        .fill()
-                        .action(
-                            self.button(
-                                khaslana::ui_i18n::text(messages::OPEN_REPOSITORY),
-                                true,
-                                |this, _window, _cx| {
-                                    this.browse_open();
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        )
-                        .action(
-                            self.button(
-                                khaslana::ui_i18n::text(messages::CLONE_REPOSITORY),
-                                true,
-                                |this, window, cx| {
-                                    this.open_clone_dialog(window, cx);
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        )
-                        .build(),
-                )
-                .into_any_element();
+        if !self.workspace_ready() {
+            return self.render_workspace_placeholder(
+                EmptyState::new(khaslana::ui_i18n::text(messages::NO_REPOSITORY_OPEN))
+                    .detail(khaslana::ui_i18n::text(messages::OPEN_A_LOCAL_REPOSITORY_OR_CLONE_A_REMOTE_REPOSITORY_TO)),
+                messages::OPEN_REPOSITORY,
+                messages::CLONE_REPOSITORY,
+                cx,
+            );
         }
 
-        if self.recovery.show_recovery {
+        let remote = self.is_remote_workspace();
+        if !remote && self.recovery.show_recovery {
             return self.render_recovery_view(window, cx).into_any_element();
         }
 
@@ -131,13 +105,17 @@ impl RepositoryView {
         let layout = history_inspector_layout(
             available_height,
             self.history_inspector_height,
-            self.history_inspector_files_width,
+            self.workspace_column_widths(window, self.history_inspector_files_width).1,
             self.history_details_height,
             self.history_details_collapsed,
         );
 
-        let search_query = self.commit_graph_search.value.trim().to_string();
-        let graph_visible = search_query.is_empty() && self.history_file_filter.is_none();
+        let search_query = if remote {
+            String::new()
+        } else {
+            self.commit_graph_search.value.trim().to_string()
+        };
+        let graph_visible = !remote && search_query.is_empty() && self.history_file_filter.is_none();
 
         div()
             .flex()
@@ -145,7 +123,7 @@ impl RepositoryView {
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .child(self.render_history_section_tabs(cx))
+            .when(!remote, |this| this.child(self.render_history_section_tabs(cx)))
             .child(
                 floating_panel()
                     .relative()
@@ -154,21 +132,36 @@ impl RepositoryView {
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(page_header(khaslana::ui_i18n::text(messages::COMMIT_GRAPH), Some(khaslana::ui_i18n::text(messages::BRANCH_TOPOLOGY_AND_LINEAGE_TRACKING))).child(
-                        icon_button(
-                            "history-graph-fullscreen".into(),
-                            ToolbarIcon::Fullscreen,
-                            khaslana::ui_i18n::text(messages::VIEW_COMMIT_GRAPH_FULL_SCREEN),
-                            true,
-                        )
+                    .when(remote, |this| {
+                        let mut header = panel_section_header(khaslana::ui_i18n::text(
+                            crate::app_ui_resources::HISTORY,
+                        ))
+                        .top_rounded();
+                        if let Some(path) = self.history_file_filter.as_deref() {
+                            header = header.action(history_file_filter_chip(path, cx).into_any_element());
+                        }
+                        this.child(header.build())
+                    })
+                    .when(!remote, |this| {
+                        this.child(page_header(
+                            khaslana::ui_i18n::text(messages::COMMIT_GRAPH),
+                            Some(khaslana::ui_i18n::text(messages::BRANCH_TOPOLOGY_AND_LINEAGE_TRACKING)),
+                        ).child(
+                            icon_button(
+                                "history-graph-fullscreen".into(),
+                                ToolbarIcon::Fullscreen,
+                                khaslana::ui_i18n::text(messages::VIEW_COMMIT_GRAPH_FULL_SCREEN),
+                                true,
+                            )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.open_commit_graph();
                                 cx.notify();
                             })),
-                    ))
-                    .child(self.render_commit_graph_toolbar(window, cx))
+                        ))
+                        .child(self.render_commit_graph_toolbar(window, cx))
+                    })
                     .child(self.render_commit_graph_list(search_query, cx))
-                    .when(self.commit_graph.branch_menu_open, |this| {
+                    .when(!remote && self.commit_graph.branch_menu_open, |this| {
                         this.child(self.render_commit_graph_branch_menu(window, cx))
                     })
                     .when(
@@ -561,6 +554,9 @@ impl RepositoryView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if !this.workspace_ready() {
+                        return;
+                    }
                     this.select_history_file(right_click_path.clone());
                     this.open_file_path_context_menu(right_click_path.clone(), event, window);
                     cx.notify();

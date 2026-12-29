@@ -58,6 +58,64 @@ fn textarea_press_enter_never_submits_after_mutating_the_value() {
     assert!(kit_press_enter_submits(false));
 }
 
+#[gpui::test]
+fn proxy_exclusions_submit_only_after_ime_commit(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    // 只挂载代理输入框，保留设置页的焦点归属、Kit 输入订阅和应用快捷键。
+    struct ProxyInput(Entity<RepositoryView>);
+    impl Render for ProxyInput {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                view.sync_kit_field(FieldId::ProxyExclusions, window, cx);
+                gpui::div()
+                    .track_focus(&view.settings_center_focus)
+                    .on_action(cx.listener(RepositoryView::text_submit))
+                    .child(view.input(FieldId::ProxyExclusions, false, window, cx))
+            })
+        }
+    }
+
+    let view = cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::register_all_key_bindings(cx, &Default::default(), &Default::default(), false);
+        cx.new(RepositoryView::in_memory_for_test)
+    });
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.settings_center = Some(crate::SettingsCategory::Proxy);
+            view.proxy_exclusions.set_value("");
+            view.spawn_kit_field(FieldId::ProxyExclusions, window, cx);
+            window.focus(&view.proxy_exclusions.focus, cx);
+        });
+        ProxyInput(view.clone())
+    });
+    cx.run_until_parked();
+    let input = cx.read(|cx| match &view.read(cx).kit_field(FieldId::ProxyExclusions).unwrap().input {
+        KitFieldInput::Multi(input) => input.clone(),
+        _ => panic!("排除规则必须使用多行输入"),
+    });
+    let saved = |cx: &gpui::VisualTestContext| {
+        cx.read(|cx| view.read(cx).storage.load_proxy_settings().unwrap().exclusions)
+    };
+    let before = saved(cx);
+    cx.simulate_input("nas.test");
+    cx.simulate_keystrokes("enter");
+    cx.read(|cx| assert_eq!(view.read(cx).proxy_exclusions.value, "nas.test\n"));
+    assert_eq!(saved(cx), before);
+    cx.update(|window, cx| input.update(cx, |state, cx| {
+        state.replace_and_mark_text_in_range(None, "ce", None, window, cx);
+    }));
+    cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(saved(cx), before);
+    cx.update(|window, cx| input.update(cx, |state, cx| {
+        assert!(state.marked_text_range(window, cx).is_some());
+        state.replace_text_in_range(None, "测试.example", window, cx);
+    }));
+    cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(saved(cx), "nas.test\n测试.example");
+}
+
 #[test]
 fn language_only_placeholder_update_keeps_the_editing_entity() {
     let host = super::KitFieldIdentity { uid: 7, placeholder: "提交信息".into() };

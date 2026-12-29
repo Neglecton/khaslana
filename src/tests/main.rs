@@ -447,6 +447,7 @@ fn layout_preference_clamp_ranges_cover_defaults() {
 fn settings_categories_include_about_with_unique_labels() {
     let categories = [
         (SettingsCategory::Credentials, "凭据管理"),
+        (SettingsCategory::Ssh, "SSH 管理"),
         (SettingsCategory::GitConfig, "Git 配置"),
         (SettingsCategory::Proxy, "网络代理"),
         (SettingsCategory::Ai, "AI 设置"),
@@ -460,6 +461,12 @@ fn settings_categories_include_about_with_unique_labels() {
         (SettingsCategory::About, "关于"),
     ];
     assert_eq!(categories.map(|(category, _)| category), crate::settings_center::SETTINGS_CATEGORY_ORDER);
+    assert_eq!(crate::settings_center::settings_page_index(SettingsCategory::Ssh), 1);
+    assert_eq!(crate::settings_center::settings_pane_meta(SettingsCategory::Ssh).title,
+        khaslana::ui_i18n::text(crate::main_ui_resources::SSH));
+    for (language, title) in [(khaslana::language::Language::ZhCn, "SSH 管理"), (khaslana::language::Language::En, "SSH management")] {
+        assert_eq!(khaslana::ui_i18n::text_in(language, crate::main_ui_resources::SSH), title);
+    }
     let mut labels: Vec<&str> = categories.iter().map(|(_, label)| *label).collect();
     labels.sort_unstable();
     labels.dedup();
@@ -1349,6 +1356,7 @@ fn repo_switcher_sections_actions_fixed_order() {
             RepoSwitcherAction::Create,
             RepoSwitcherAction::Clone,
             RepoSwitcherAction::Open,
+            RepoSwitcherAction::ConnectDevice,
         ]
     );
     assert!(sections.open.is_empty());
@@ -1445,6 +1453,7 @@ fn repo_switcher_filter_sections_filters_both_areas() {
             RepoSwitcherAction::Create,
             RepoSwitcherAction::Clone,
             RepoSwitcherAction::Open,
+            RepoSwitcherAction::ConnectDevice,
         ]
     );
 

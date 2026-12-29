@@ -928,7 +928,7 @@ impl RepositoryView {
                                 if indices_for_rows.is_empty() {
                                     let placeholder = if this.history_loading.commits {
                                         khaslana::ui_i18n::text(messages::LOADING_COMMIT_HISTORY)
-                                    } else if this.repo_path.is_none() {
+                                    } else if !this.workspace_ready() {
                                         khaslana::ui_i18n::text(messages::OPEN_A_REPOSITORY_FIRST)
                                     } else {
                                         khaslana::ui_i18n::text(messages::NO_MATCHING_COMMITS)
@@ -965,6 +965,11 @@ impl RepositoryView {
                                 else {
                                     return placeholder_row("").into_any_element();
                                 };
+                                // 远程历史只复用提交行和分页，不能套用本机的泳道、追踪或淡化偏好。
+                                if this.is_remote_workspace() {
+                                    return this.commit_graph_list_row(commit, None, false, cx)
+                                        .into_any_element();
+                                }
                                 // 搜索或文件过滤激活时泳道隐藏（断线规避）。
                                 let graph_visible =
                                     !search_active && this.history_file_filter.is_none();
@@ -1062,6 +1067,9 @@ impl RepositoryView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    if this.is_remote_workspace() {
+                        return;
+                    }
                     this.open_commit_context_menu(
                         right_click_oid.clone(),
                         right_click_short_oid.clone(),

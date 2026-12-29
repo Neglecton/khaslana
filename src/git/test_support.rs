@@ -1,5 +1,7 @@
 #[path = "../tests/git/cli.rs"]
 pub(crate) mod cli;
+#[path = "../tests/proxy_tls_fixture.rs"]
+pub(crate) mod proxy_tls;
 
 /// Git 测试共享辅助模块。
 ///

@@ -725,7 +725,8 @@ impl RepositoryView {
         let service = self.service_for_tab(tab_id);
         let ai_settings = self.ai_settings.clone();
         let languages = khaslana::language::TaskLanguages::new(self.ui_language, self.language_preferences.prompt);
-        let ai_proxy = self.proxy_settings.proxy_url_for_target(&ai_settings.normalized_base_url());
+        // 纯 Git、JS 或 MCP 工作流无需配置 AI，只有 Skill 发出请求时才解析供应商地址。
+        let ai_proxy = self.proxy_settings.clone();
         let external_data_dir = external.as_ref().and_then(|_| khaslana::storage::active_data_dir());
         let tx = self.tx.clone();
         let options = self.workflow_run_options();

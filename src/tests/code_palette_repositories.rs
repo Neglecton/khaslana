@@ -26,6 +26,23 @@ fn saved_paths_exclude_open_repositories_and_duplicate_windows_paths() {
 }
 
 #[test]
+fn empty_snapshot_paths_and_device_keys_never_reach_local_search() {
+    let device_key = PathBuf::from(khaslana::remote_workspace::RemoteLocation {
+        device_id: "server".into(),
+        root: "D:/repos/same-name".into(),
+    }.key());
+    let local = PathBuf::from("D:/repos/same-name");
+    let paths = unopened_repository_paths(
+        [device_key.clone(), PathBuf::new()],
+        [PathBuf::new(), device_key, local.clone()],
+    );
+    assert_eq!(paths, [local.clone()]);
+    let entries = saved_repository_switch_entries(&paths);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].target, SearchTarget::SavedRepository(local));
+}
+
+#[test]
 fn results_from_old_sessions_or_unregistered_paths_do_not_finish_current_scan() {
     let path = PathBuf::from("D:/repos/saved");
     let mut catalog = RepositorySearchCatalog::new(2, vec![path.clone()]);

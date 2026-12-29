@@ -29,21 +29,30 @@ impl ChatClient {
     pub(super) fn request_protocol(&self, messages: &[AgentChatMessage], tools: &[ToolSchema], max_tokens: u32, stream: bool, on_delta: &mut impl FnMut(StreamDelta), should_stop: &impl Fn() -> bool) -> Result<AgentTurn, AgentStreamError> {
         if should_stop() { return Err(AgentStreamError::fatal_error(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted"))); }
         let body = build_body(&self.settings, messages, tools, max_tokens, stream)?;
-        let agent = if stream { self.build_streaming_agent() } else { self.build_agent() }.map_err(|e| AgentStreamError::fatal_error(e))?;
         let url = format!("{}{}", self.settings.normalized_base_url(), self.settings.api_type.endpoint_path());
-        let mut request = agent.post(&url).header("Content-Type", "application/json").header("User-Agent", AI_USER_AGENT);
-        if self.settings.api_type == AiApiType::AnthropicMessages {
-            request = request.header("x-api-key", &self.settings.api_key).header("anthropic-version", "2023-06-01");
-        } else {
-            request = request.header("Authorization", format!("Bearer {}", self.settings.api_key));
-        }
-        let mut response = request.send_json(body).map_err(classify_agent_http_error)?;
+        let started = std::time::Instant::now();
+        let mut response = http::authenticated_request(&url, ureq::http::Method::POST, |target| {
+            if should_stop() {
+                return Err(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted").into());
+            }
+            let agent = self.build_agent(target, stream, started)?;
+            let mut request = agent.post(target).header("Content-Type", "application/json").header("User-Agent", AI_USER_AGENT);
+            if self.settings.api_type == AiApiType::AnthropicMessages {
+                request = request.header("x-api-key", &self.settings.api_key).header("anthropic-version", "2023-06-01");
+            } else {
+                request = request.header("Authorization", format!("Bearer {}", self.settings.api_key));
+            }
+            Ok(request.send_json(&body)?)
+        }).map_err(|error| match error {
+            http::RequestError::Policy(error) => AgentStreamError::fatal_error(error),
+            http::RequestError::Transport(error) => classify_agent_http_error(error),
+        })?;
         if should_stop() { return Err(AgentStreamError::fatal_error(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted"))); }
         let turn = if stream {
             let mut body = response.into_body();
             sse::read(BufReader::new(body.as_reader()), self.settings.api_type, max_tokens, on_delta, should_stop)?
         } else {
-            let value: Value = response.body_mut().read_json().map_err(|e| AgentStreamError::transient_error(ai_error!("ai.protocols.2a3a2b1cc472", "AI 响应解析失败：{e}", "Failed to parse AI response: {e}", "e" => e)))?;
+            let value: Value = response.body_mut().read_json().map_err(|e| AgentStreamError::transient_error(ai_error!("ai.protocols.2a3a2b1cc472", "AI 响应解析失败：{e}", "Failed to parse AI response: {e}", "e" => http::safe_error(&e))))?;
             parse_turn(self.settings.api_type, &value, max_tokens)?
         };
         if should_stop() { return Err(AgentStreamError::fatal_error(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted"))); }

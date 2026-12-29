@@ -7,6 +7,7 @@ pub mod language;
 pub mod language_resources;
 pub mod ui_i18n;
 pub mod proxy;
+pub mod remote_workspace;
 mod process;
 pub mod storage;
 pub mod ssh_keys;

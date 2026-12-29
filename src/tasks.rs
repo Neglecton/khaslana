@@ -15,6 +15,7 @@ pub(crate) struct TaskExecutor {
     wiki_pool: Arc<ThreadPool>,
     index_pool: Arc<ThreadPool>,
     external_pool: Arc<ThreadPool>,
+    remote_pool: Arc<ThreadPool>,
     event_tx: async_channel::Sender<UiEvent>,
 }
 
@@ -40,6 +41,7 @@ impl TaskExecutor {
             wiki_pool: Arc::new(build_pool("khaslana-wiki", 1)),
             index_pool: khaslana::code_index::index_task_pool(),
             external_pool: Arc::new(build_pool("khaslana-external", 2)),
+            remote_pool: Arc::new(build_pool("klado-ssh", 2)),
             event_tx,
         }
     }
@@ -69,6 +71,7 @@ impl TaskExecutor {
             TaskKind::Wiki => self.wiki_pool.spawn(wrapped),
             TaskKind::Index => self.index_pool.spawn(wrapped),
             TaskKind::External => self.external_pool.spawn(wrapped),
+            TaskKind::Remote => self.remote_pool.spawn(wrapped),
         }
     }
 }
@@ -98,6 +101,8 @@ pub(crate) enum TaskKind {
     Index,
     /// MCP/JS 可能持续几十秒，不占用网络 Git 的 long 池。
     External,
+    /// SSH 握手、主机确认及设备端 Git 等待不能占用本机 Git 的短任务池。
+    Remote,
 }
 
 fn build_pool(name: &'static str, threads: usize) -> ThreadPool {

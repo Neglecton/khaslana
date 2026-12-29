@@ -60,6 +60,14 @@ pub(crate) fn is_full_file_too_large_error(error: &str) -> bool {
     khaslana::ui_i18n::message_key(error).as_deref() == Some("domain.full_file_too_large")
 }
 
+/// 远程差异读取期间没有可供重新请求的目标。全文超限后仍允许关闭全文，避免锁住视图。
+fn show_diff_view_options(remote: bool, binary: Option<bool>, full_file_error: bool) -> bool {
+    match binary {
+        Some(is_binary) => !is_binary,
+        None => !remote || full_file_error,
+    }
+}
+
 impl RepositoryView {
     /// 全文/差异切换按钮，放在差异区域标题栏编码按钮旁。
     /// 激活（全文）态使用强调色高亮，非激活态使用弱化样式。
@@ -140,7 +148,7 @@ impl RepositoryView {
         } else {
             khaslana::ui_i18n::encode(messages::SHOWING_WHITESPACE_CHANGES, &[])
         };
-        self.reload_visible_diffs_after_full_file_change();
+        self.reload_visible_diffs_after_options_change();
         cx.notify();
     }
 
@@ -153,17 +161,29 @@ impl RepositoryView {
         } else {
             khaslana::ui_i18n::encode(messages::SWITCHED_TO_DIFF_VIEW, &[])
         };
-        self.reload_visible_diffs_after_full_file_change();
+        self.reload_visible_diffs_after_options_change();
         cx.notify();
     }
 
-    /// 切换全文开关后扇出重新加载当前可见的三类差异（工作区/历史/贮藏）。
-    fn reload_visible_diffs_after_full_file_change(&mut self) {
-        if let Some(diff) = self.diff.clone() {
+    /// 差异选项属于当前标签，切换时保留两处选中的文件。
+    pub(crate) fn reload_visible_diffs_after_options_change(&mut self) {
+        let replace_pending_history = if self.is_remote_workspace() && self.main_mode != MainMode::History {
+            // 隐藏的历史正文等回到历史页再读。已有请求则须立即换代，防止旧选项的结果回填。
+            self.history_diff = None;
+            self.history_diff_syntax = None;
+            self.history_diff_headers_expanded = false;
+            std::mem::take(&mut self.history_loading.diff)
+        } else {
+            false
+        };
+        if let Some((path, scope)) = self.pending_remote_diff() {
+            // 远程请求发出时会清空上一份差异，回退到紧凑视图仍需保留本次文件身份。
+            self.load_diff(path, scope);
+        } else if let Some(diff) = self.diff.clone() {
             self.load_diff(diff.path.clone(), diff.scope.clone());
         }
-        if self.main_mode == MainMode::History {
-            if self.recovery.show_recovery {
+        if self.main_mode == MainMode::History || replace_pending_history {
+            if !self.is_remote_workspace() && self.recovery.show_recovery {
                 self.reload_recovery_diff();
             } else if let Some(path) = self.history_selected_file.clone() {
                 self.select_history_file_with_reload(path, true);
@@ -183,6 +203,28 @@ impl RepositoryView {
         }
     }
 
+    fn missing_remote_history_diff(&self) -> Option<String> {
+        if self.is_remote_workspace()
+            && self.main_mode == MainMode::History
+            && !self.busy
+            && !self.history_refreshing
+            && self.history_loading == crate::HistoryLoading::default()
+            && self.history_selected_commit.is_some()
+            && self.history_diff.is_none()
+        {
+            return self.history_selected_file.clone();
+        }
+        None
+    }
+
+    pub(crate) fn resume_remote_history_diff(&mut self) {
+        if let Some(path) = self.missing_remote_history_diff()
+            && self.workspace_ready()
+        {
+            self.select_history_file(path);
+        }
+    }
+
     /// 全文视图加载因文件过大失败时，自动回退到紧凑差异视图。
     /// 在错误事件处理闭包末尾调用，检测 `last_error` 是否为全文过大错误。
     pub(crate) fn revert_full_file_if_too_large_error(&mut self) {
@@ -194,15 +236,77 @@ impl RepositoryView {
             self.full_file_view = false;
             self.last_error = None;
             self.status = full_file_fallback_status();
-            self.reload_visible_diffs_after_full_file_change();
+            self.reload_visible_diffs_after_options_change();
         }
     }
+
+    // 远程历史的差异栏既窄又靠近窗口底部，交给 Kit 选择弹出方向并处理键盘导航。
+    fn remote_diff_options(
+        &self,
+        diff: &FileDiff,
+        target: EncodingMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use crate::remote_workspace_resources as remote;
+        use crate::ui::components::workbench_command_button;
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use khaslana::ui_i18n::{format, text};
+
+        let (id, title) = match target {
+            EncodingMenuTarget::Worktree => ("device-worktree-options", messages::WORKING_TREE_DIFF_ENCODING),
+            EncodingMenuTarget::History => ("device-history-options", messages::COMMIT_DIFF_ENCODING),
+            _ => return div().into_any_element(),
+        };
+        let label = format(remote::DIFF_OPTIONS, &[("encoding", diff.encoding.resolved.label())]);
+        let current = self.current_diff_encoding_choice();
+        let full = self.full_file_view;
+        let ignore = self.ignore_whitespace;
+        let entity = cx.entity();
+        let tab = self.active_tab_id();
+        let generation = self.repository_load_id;
+        let mode = self.main_mode;
+        let valid = move |view: &RepositoryView| {
+            view.active_tab_id() == tab && view.repository_load_id == generation && view.main_mode == mode
+                && view.active_dialog.is_none() && view.workspace_ready() && !view.busy
+        };
+        let trigger = workbench_command_button(id, label, full || ignore, !self.busy, cx)
+            .h(px(24.0)).min_h(px(24.0)).py_0().px_2()
+            .dropdown_caret(true);
+        if self.busy {
+            return trigger.tooltip(text(remote::BUSY)).into_any_element();
+        }
+        trigger.tooltip(diff_encoding_label(diff))
+            .dropdown_menu(move |menu, window, _| {
+                let mut menu = menu
+                    .item(PopupMenuItem::new(text(messages::FULL_FILE)).checked(full)
+                        .on_click(window.listener_for(&entity, move |this, _, _, cx| {
+                            if valid(this) { this.toggle_full_file_view(cx); }
+                        })))
+                    .item(PopupMenuItem::new(text(messages::IGNORE_WHITESPACE)).checked(ignore)
+                        .on_click(window.listener_for(&entity, move |this, _, _, cx| {
+                            if valid(this) { this.toggle_ignore_whitespace(cx); }
+                        })))
+                    .separator().label(text(title));
+                for choice in [DiffEncodingChoice::Auto, DiffEncodingChoice::Utf8, DiffEncodingChoice::Gb18030, DiffEncodingChoice::Big5] {
+                    menu = menu.item(PopupMenuItem::new(choice.label()).checked(choice == current)
+                        .on_click(window.listener_for(&entity, move |this, _, _, cx| {
+                            if valid(this) && choice != this.current_diff_encoding_choice() {
+                                this.choose_diff_encoding(choice);
+                                cx.notify();
+                            }
+                        })));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_encoding_dropdown(
         &self,
         target: EncodingMenuTarget,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        if self.encoding_menu_target != Some(target) {
+        if self.is_remote_workspace() || self.encoding_menu_target != Some(target) {
             return div().into_any_element();
         }
         let current = self.current_diff_encoding_choice();
@@ -339,6 +443,10 @@ impl RepositoryView {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.code_viewer_mouse_down(viewer, event, window, cx);
+                    // 保留正文文本拖选与复制，取消鼠标松开时自动选中整行的兜底行为。
+                    if viewer == CodeViewerId::WorktreeDiff && this.is_remote_workspace() {
+                        this.code_selection.pending_worktree_line_toggle = None;
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
@@ -422,8 +530,9 @@ impl RepositoryView {
         // 文档的文本化差异是提取合成的，不能按块/按行回写（部分暂存守卫在
         // 服务层同样拒绝）；开启「忽略空白」时差异行号与原字节可能不精确匹配，
         // 同样禁止按块/按行暂存与丢弃。
-        let row_selectable =
-            header_target == DiffHeaderTarget::Worktree && !diff.is_some_and(|d| d.is_binary);
+        let row_selectable = header_target == DiffHeaderTarget::Worktree
+            && !self.is_remote_workspace()
+            && !diff.is_some_and(|d| d.is_binary);
         let partial_stage_enabled = row_selectable && !self.ignore_whitespace;
         let partial_discard_enabled = partial_stage_enabled
             && diff.is_some_and(|d| d.scope == DiffScope::Unstaged && !d.untracked);
@@ -652,19 +761,32 @@ impl RepositoryView {
             // 追溯视图没有 FileDiff；该 target 不经此头部渲染
             EncodingMenuTarget::Blame => None,
         };
+        let remote = self.is_remote_workspace();
+        let show_options = show_diff_view_options(
+            remote,
+            diff.map(|diff| diff.is_binary),
+            remote && diff.is_none() && self.full_file_view
+                && self.last_error.as_deref().is_some_and(is_full_file_too_large_error),
+        );
         let tools = div()
             .flex()
             .items_center()
             .gap_2()
-            // 二进制文件没有全文/空白/编码差异可言，隐藏这些工具按钮
-            .when(!diff.is_some_and(|diff| diff.is_binary), |this| {
+            .when(show_options, |this| {
+                if remote && let Some(diff) = diff {
+                    return this.child(self.remote_diff_options(diff, target, cx));
+                }
                 this.child(self.full_file_toggle_button(target, cx))
-                    .child(self.ignore_whitespace_toggle_button(target, cx))
-                    .child(self.encoding_button(diff, target, cx))
+                    .when(!remote, |this| {
+                        this.child(self.ignore_whitespace_toggle_button(target, cx))
+                            .child(self.encoding_button(diff, target, cx))
+                    })
             })
             // 按行选择非空时的部分暂存 / 丢弃 / 复制入口（仅工作区差异视图）。
             .when(
-                target == EncodingMenuTarget::Worktree && !self.diff_line_selection.is_empty(),
+                target == EncodingMenuTarget::Worktree
+                    && !self.is_remote_workspace()
+                    && !self.diff_line_selection.is_empty(),
                 |this| {
                     let count = self.diff_line_selection.len();
                     let is_stage = self
@@ -729,6 +851,7 @@ impl RepositoryView {
             //（规格严格复用「全文/编码」工具按钮；二进制文件不提供）。
             .when(
                 target == EncodingMenuTarget::Worktree
+                    && !self.is_remote_workspace()
                     && self.diff.as_ref().is_some_and(|diff| !diff.is_binary),
                 |this| {
                     let path = self

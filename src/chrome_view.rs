@@ -20,8 +20,9 @@ use gpui_kit::{
 
 use crate::{
     MainMode, RemoteBranchOperationKind, RepositoryView, WINDOW_CONTROLS_WIDTH,
+    remote_workspace_resources as remote_messages,
     ui::{
-        components::{control_shadow, icon_command_button},
+        components::{control_shadow, icon_command_button, status_pill_badge, tooltip_text},
         icons::{ToolbarIcon, toolbar_icon, toolbar_icon_with_size},
         theme::{self, rgb, rgba},
     },
@@ -329,6 +330,21 @@ pub(crate) const fn shell_layout_policy(width: f32) -> ShellLayoutPolicy {
     }
 }
 
+/// 远程差异区至少能容纳英文提交按钮组和全文、忽略空白工具。仅限制本帧的展示宽度，
+/// 不改写用户保存的侧栏及文件列偏好。悬浮导航仍只占收起窄条的空间。
+fn remote_column_widths(viewport: f32, docked: bool, sidebar: f32, files: f32) -> (f32, f32) {
+    const MIN_DIFF_WIDTH: f32 = 304.0;
+    let available = viewport - SHELL_PADDING * 3.0 - theme::SPACE_2 - MIN_DIFF_WIDTH;
+    let navigator = if docked {
+        sidebar
+            .min(available - crate::MIN_COLUMN_WIDTH)
+            .max(crate::MIN_COLUMN_WIDTH)
+    } else {
+        theme::NAVIGATOR_COLLAPSED_WIDTH
+    };
+    (navigator, files.min((available - navigator).max(crate::MIN_COLUMN_WIDTH)))
+}
+
 /// 模式的中文名（收起窄条的图标按钮用 tooltip 表达；展开态按钮直接显示文字）。
 fn navigator_mode_label(mode: MainMode) -> &'static str {
     match mode {
@@ -423,6 +439,57 @@ impl RepositoryView {
         )
     }
 
+    pub(crate) fn workspace_column_widths(&self, window: &Window, files: f32) -> (f32, f32) {
+        if !self.is_remote_workspace() {
+            return (self.sidebar_width, files);
+        }
+        remote_column_widths(
+            window.viewport_size().width.into(),
+            self.context_navigator_presentation(window) == ContextNavigatorPresentation::Docked,
+            self.sidebar_width,
+            files,
+        )
+    }
+
+    /// 远程标识与仓库下拉分开。窄窗只收起设备和路径，完整位置仍可通过悬停确认。
+    pub(crate) fn render_remote_workspace_label(
+        &self,
+        id: &'static str,
+        location_width: Option<f32>,
+    ) -> impl IntoElement {
+        let (background, foreground) = if self.remote_workspace_offline() {
+            (theme::FEEDBACK_WARNING_BG, theme::FEEDBACK_WARNING_TEXT)
+        } else {
+            (theme::PRIMARY_SUBTLE, theme::PRIMARY)
+        };
+        div()
+            .id(id)
+            .flex()
+            .min_w(px(0.0))
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .child(status_pill_badge(
+                khaslana::ui_i18n::text(remote_messages::REMOTE),
+                background,
+                foreground,
+            ))
+            .when_some(self.remote_workspace_label(), |this, label| {
+                let tooltip = label.clone();
+                this.tooltip(move |_, cx| tooltip_text(tooltip.clone(), cx))
+                    .when_some(location_width, |this, width| {
+                        this.child(
+                            div()
+                                .min_w(px(0.0))
+                                .max_w(px(width))
+                                .truncate()
+                                .text_size(px(theme::TYPE_BODY))
+                                .text_color(rgb(theme::CONTENT_SECONDARY))
+                                .child(label),
+                        )
+                    })
+            })
+    }
+
     pub(crate) fn render_chrome_titlebar(
         &self,
         window: &Window,
@@ -431,9 +498,13 @@ impl RepositoryView {
         let policy = self.shell_layout_policy(window);
         // 窄档只留图标 + tooltip：顶栏 60px 里放得下全部命令，但不放长文案。
         let compact = policy.band == LayoutBand::Narrow;
-        let repo_open = self.repo_path.is_some();
+        let remote = self.is_remote_workspace();
+        let repo_open = self.workspace_ready();
         let remote_open = !self.loading.remote() && self.current_remote().is_some();
         let merge_in_progress = self.merge_in_progress();
+        let can_fetch = repo_open && remote_open && !self.busy
+            && self.remote_workspace_write_blocker().is_none();
+        let can_sync = can_fetch && !merge_in_progress;
         let behind_count = self
             .branch_sync_status
             .as_ref()
@@ -466,6 +537,12 @@ impl RepositoryView {
             .child(self.render_repo_switcher_button(cx))
             .child(
                 chrome_command_group()
+                    .when(remote, |this| {
+                        this.child(self.render_remote_workspace_label(
+                            "titlebar-remote-location",
+                            (policy.band == LayoutBand::Comfortable).then_some(160.0),
+                        ))
+                    })
                     .child(self.chrome_command_button(
                         khaslana::ui_i18n::text(messages::REFRESH),
                         IconName::RefreshCw,
@@ -479,7 +556,7 @@ impl RepositoryView {
                         khaslana::ui_i18n::text(messages::FETCH),
                         IconName::CloudDownload,
                         None,
-                        repo_open && remote_open && !self.busy,
+                        can_fetch,
                         compact,
                         |this, _window, _cx| this.fetch(),
                         cx,
@@ -488,7 +565,7 @@ impl RepositoryView {
                         khaslana::ui_i18n::text(messages::PULL),
                         IconName::ArrowDownToLine,
                         (behind_count > 0).then(|| format!("↓{behind_count}")),
-                        repo_open && remote_open && !self.busy && !merge_in_progress,
+                        can_sync && self.remote_sync_blocker(RemoteBranchOperationKind::Pull).is_none(),
                         compact,
                         |this, _window, _cx| {
                             this.open_remote_branch_operation(RemoteBranchOperationKind::Pull)
@@ -499,33 +576,33 @@ impl RepositoryView {
                         khaslana::ui_i18n::text(messages::PUSH),
                         IconName::ArrowUpFromLine,
                         (ahead_count > 0).then(|| format!("↑{ahead_count}")),
-                        repo_open && remote_open && !self.busy && !merge_in_progress,
+                        can_sync && self.remote_sync_blocker(RemoteBranchOperationKind::Push).is_none(),
                         compact,
                         |this, _window, _cx| {
                             this.open_remote_branch_operation(RemoteBranchOperationKind::Push)
                         },
                         cx,
                     ))
-                    // 「贮藏」「子模块」与刷新/获取/拉取/推送同一策略：宽窗显示
-                    // 图标 + 文字，窄档（< 1120）自动收成纯图标，顶栏宽度可控。
-                    .child(self.chrome_command_button(
-                        khaslana::ui_i18n::text(messages::STASHES),
-                        IconName::Archive,
-                        None,
-                        repo_open && !self.busy && !merge_in_progress,
-                        compact,
-                        |this, _window, _cx| this.open_stash_dialog(),
-                        cx,
-                    ))
-                    .child(self.chrome_command_button(
-                        khaslana::ui_i18n::text(messages::SUBMODULES),
-                        IconName::Boxes,
-                        None,
-                        repo_open && !self.busy,
-                        compact,
-                        |this, _window, _cx| this.open_submodule_manager(),
-                        cx,
-                    )),
+                    .when(!remote, |this| {
+                        this.child(self.chrome_command_button(
+                            khaslana::ui_i18n::text(messages::STASHES),
+                            IconName::Archive,
+                            None,
+                            repo_open && !self.busy && !merge_in_progress,
+                            compact,
+                            |this, _window, _cx| this.open_stash_dialog(),
+                            cx,
+                        ))
+                        .child(self.chrome_command_button(
+                            khaslana::ui_i18n::text(messages::SUBMODULES),
+                            IconName::Boxes,
+                            None,
+                            repo_open && !self.busy,
+                            compact,
+                            |this, _window, _cx| this.open_submodule_manager(),
+                            cx,
+                        ))
+                    }),
             )
             // 中等窗口仍有完整命令文字，搜索入口先缩短文案，保留窗口按钮的空间。
             .child(self.render_chrome_search_entry(policy.band != LayoutBand::Comfortable, cx))
@@ -606,7 +683,7 @@ impl RepositoryView {
             self.main_mode == MainMode::Worktree,
             MainMode::Worktree,
         )];
-        if has_conflicts {
+        if has_conflicts && !self.is_remote_workspace() {
             entries.push((
                 "nav-conflict",
                 ToolbarIcon::Ai,
@@ -622,20 +699,22 @@ impl RepositoryView {
             self.main_mode == MainMode::History,
             MainMode::History,
         ));
-        entries.push((
-            "nav-workflow",
-            ToolbarIcon::Workflow,
-            khaslana::ui_i18n::text(messages::WORKFLOWS),
-            self.main_mode == MainMode::Workflow,
-            MainMode::Workflow,
-        ));
-        entries.push((
-            "nav-wiki",
-            ToolbarIcon::Wiki,
-            khaslana::ui_i18n::text(messages::CODE_WIKI),
-            self.main_mode == MainMode::Wiki,
-            MainMode::Wiki,
-        ));
+        if !self.is_remote_workspace() {
+            entries.push((
+                "nav-workflow",
+                ToolbarIcon::Workflow,
+                khaslana::ui_i18n::text(messages::WORKFLOWS),
+                self.main_mode == MainMode::Workflow,
+                MainMode::Workflow,
+            ));
+            entries.push((
+                "nav-wiki",
+                ToolbarIcon::Wiki,
+                khaslana::ui_i18n::text(messages::CODE_WIKI),
+                self.main_mode == MainMode::Wiki,
+                MainMode::Wiki,
+            ));
+        }
         entries
     }
 
@@ -810,12 +889,17 @@ impl RepositoryView {
                     .child(self.navigator_expanded_mode_button(id, icon, label, active, mode, cx))
             },
         );
+        let width = if overlay {
+            self.sidebar_width
+        } else {
+            self.workspace_column_widths(window, self.changes_width).0
+        };
         crate::ui::components::navigator_panel()
             .id("context-navigator")
             .flex()
             .flex_none()
             .flex_col()
-            .w(px(self.sidebar_width))
+            .w(px(width))
             .h_full()
             .min_h(px(0.0))
             .child(mode_buttons)
@@ -1034,24 +1118,28 @@ impl RepositoryView {
     ) -> BaseButton {
         let disabled_reason = if enabled {
             None
+        } else if self.remote_workspace_offline() {
+            Some(khaslana::ui_i18n::text(remote_messages::OFFLINE))
+        } else if self.is_remote_workspace() && !self.workspace_ready() {
+            Some(khaslana::ui_i18n::text(remote_messages::CONNECTING))
         } else {
-            // 业务守卫仍接收既有操作标识，显示语言不参与判断。
-            let operation = match icon_kind {
-                IconName::CloudDownload => "fetch",
-                IconName::ArrowDownToLine => "pull",
-                IconName::ArrowUpFromLine => "push",
-                _ => "local",
+            let (operation, blocker) = match icon_kind {
+                IconName::CloudDownload => ("fetch", self.remote_workspace_write_blocker()),
+                IconName::ArrowDownToLine => ("pull", self.remote_sync_blocker(RemoteBranchOperationKind::Pull)),
+                IconName::ArrowUpFromLine => ("push", self.remote_sync_blocker(RemoteBranchOperationKind::Push)),
+                _ => ("local", None),
             };
             chrome_action_disabled_reason(
                 operation,
-                self.repo_path.is_some(),
+                self.workspace_ready(),
                 !self.loading.remote() && self.current_remote().is_some(),
                 self.busy,
-                self.merge_in_progress(),
-            )
+                !self.is_remote_workspace() && self.merge_in_progress(),
+            ).or_else(|| blocker.map(khaslana::ui_i18n::text))
         };
         // 图标按钮（窄档与「贮藏/子模块」）靠 tooltip 传达命令名；
         // 禁用时优先说明原因，避免只有灰掉的图标。
+        let compact_remote = compact && self.is_remote_workspace();
         let tooltip_label = disabled_reason.or(compact.then_some(label));
         BaseButton::new(format!("chrome-command-{label}"))
             .disabled(!enabled)
@@ -1101,7 +1189,7 @@ impl RepositoryView {
                     })),
             )
             .when(!compact, |this| this.child(label))
-            .when_some(sync_label, |this, label| {
+            .when_some(sync_label.filter(|_| !compact_remote), |this, label| {
                 this.child(
                     div()
                         .text_size(px(theme::TYPE_META))

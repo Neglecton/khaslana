@@ -10,7 +10,10 @@
 //!   公开客户端不能内置 client_secret，故 token 交换由部署在 EdgeOne 等边缘平台的
 //!   broker 代办（见独立仓库 khaslana-broker 的 `edge-functions/gitee.js`），客户端只持 client_id + broker URL。
 
+use khaslana::proxy::{NetworkProxySettings, http::{self, RequestError}};
 use khaslana::types::domain_ui_resources;
+use khaslana::ui_i18n::{LocalizedMessage, UiMessage};
+use ureq::http::Method;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,27 +43,40 @@ pub(crate) fn is_configured() -> bool {
     !GITHUB_OAUTH_CLIENT_ID.trim().is_empty()
 }
 
-/// 构建带代理和超时的 ureq Agent（与代理设置保持一致）。
-///
-/// 代理 URL 无效时返回错误而不是静默直连：用户显式配置的代理被绕过会暴露
-/// 真实网络路径，必须让请求失败并提示。未配置时显式传 `None`，关闭 ureq 3
-/// 默认的环境变量代理自动检测（系统代理模式由调用方读取环境变量后传入）。
-fn build_agent(proxy_url: Option<String>) -> Result<ureq::Agent, String> {
-    let proxy = proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| {
-            ureq::Proxy::new(url).map_err(|err| khaslana::ui_i18n::format(domain_ui_resources::INVALID_PROXY_CONFIGURATION_OAUTH_REQUEST_CANCELLED, &[("err", &format!("{}", err))]))
-        })
-        .transpose()?;
-    let builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(20)))
-        .timeout_send_body(Some(Duration::from_secs(20)))
-        .proxy(proxy);
-    Ok(builder.build().new_agent())
+/// 设备端点、API 与 broker 的排除规则可能不同，按本次实际发送的地址构建客户端。
+fn oauth_request(
+    settings: &NetworkProxySettings,
+    target: &str,
+    method: Method,
+    cancel: Option<&AtomicBool>,
+    send: impl Fn(&ureq::Agent, &str) -> Result<http::HttpResponse, ureq::Error>,
+) -> http::HttpResult {
+    http::authenticated_request(target, method, |url| {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(khaslana::GitError::Localized(LocalizedMessage::new(domain_ui_resources::CANCELLED, &[])).into());
+        }
+        let timeout = Some(Duration::from_secs(20));
+        let agent = http::builder_for_target(settings, url)?.build(|config| {
+            config.timeout_connect(timeout)
+                .timeout_recv_response(timeout)
+                .timeout_recv_body(timeout)
+                .timeout_send_body(timeout)
+                // GitHub 令牌轮询需解析 HTTP 400 的 pending、slow_down 和过期等状态。
+                .http_status_as_error(target != TOKEN_URL)
+        });
+        Ok(send(&agent, url)?)
+    })
+}
+
+fn request_error(message: UiMessage, error: RequestError) -> String {
+    match error {
+        RequestError::Policy(error) => error.to_string(),
+        RequestError::Transport(error) => response_error(message, &error),
+    }
+}
+
+fn response_error(message: UiMessage, error: &ureq::Error) -> String {
+    khaslana::ui_i18n::format(message, &[("e", &http::safe_error(error))])
 }
 
 /// 设备码请求响应。
@@ -88,19 +104,15 @@ impl DeviceCodeResponse {
 }
 
 /// 请求设备码。
-pub(crate) fn request_device_code(proxy_url: Option<String>) -> Result<DeviceCodeResponse, String> {
-    let agent = build_agent(proxy_url)?;
-    let mut resp = agent
-        .post(DEVICE_CODE_URL)
-        .header("Accept", "application/json")
-        .send_form([
+pub(crate) fn request_device_code(settings: &NetworkProxySettings, cancel: &AtomicBool) -> Result<DeviceCodeResponse, String> {
+    let mut resp = oauth_request(settings, DEVICE_CODE_URL, Method::POST, Some(cancel), |agent, url| {
+        agent.post(url).header("Accept", "application/json").send_form([
             ("client_id", GITHUB_OAUTH_CLIENT_ID),
             ("scope", GITHUB_OAUTH_SCOPES),
         ])
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_REQUEST_A_DEVICE_CODE, &[("e", &format!("{}", e))]))?;
-    resp.body_mut()
-        .read_json::<DeviceCodeResponse>()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_PARSE_THE_DEVICE_CODE_RESPONSE, &[("e", &format!("{}", e))]))
+    }).map_err(|e| request_error(domain_ui_resources::FAILED_TO_REQUEST_A_DEVICE_CODE, e))?;
+    resp.body_mut().read_json::<DeviceCodeResponse>()
+        .map_err(|e| response_error(domain_ui_resources::FAILED_TO_PARSE_THE_DEVICE_CODE_RESPONSE, &e))
 }
 
 /// GitHub 令牌端点响应（成功与待定/错误共用同一结构，按字段是否存在判定）。
@@ -141,39 +153,17 @@ fn classify_token(parsed: TokenResponse, interval: &mut u64) -> Result<Option<St
     }
 }
 
-/// 轮询令牌专用 Agent：关闭“HTTP 状态码转错误”，因为 GitHub 在待定/过期时
-/// 返回 400 且错误详情在响应体里，需要拿到完整响应自行解析。
-fn build_token_poll_agent(proxy_url: Option<String>) -> Result<ureq::Agent, String> {
-    let proxy = proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(|url| {
-            ureq::Proxy::new(url).map_err(|err| khaslana::ui_i18n::format(domain_ui_resources::INVALID_PROXY_CONFIGURATION_OAUTH_REQUEST_CANCELLED, &[("err", &format!("{}", err))]))
-        })
-        .transpose()?;
-    let builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(20)))
-        .timeout_send_body(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .proxy(proxy);
-    Ok(builder.build().new_agent())
-}
-
 /// 轮询 access token，直到成功、被取消或设备码过期。
 ///
 /// `interval` 为初始轮询间隔（来自设备码响应），遇到 `slow_down` 会自动递增。
 /// `cancel` 被置位时立即返回错误，便于 UI 取消登录。
 pub(crate) fn poll_for_token(
-    proxy_url: Option<String>,
+    settings: &NetworkProxySettings,
     device_code: String,
     mut interval: u64,
     expires_in: u64,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let agent = build_token_poll_agent(proxy_url)?;
     let deadline = Instant::now() + Duration::from_secs(expires_in);
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -190,21 +180,22 @@ pub(crate) fn poll_for_token(
             std::thread::sleep(Duration::from_secs(1));
         }
 
-        // 400 响应（如 unsupported_grant_type）的 body 里也带 error 字段，
-        // 因此不做状态码判断，统一尝试解析响应体。
-        let parsed_opt = match agent
-            .post(TOKEN_URL)
-            .header("Accept", "application/json")
-            .send_form([
+        if Instant::now() >= deadline {
+            return Err(khaslana::ui_i18n::text(domain_ui_resources::THE_DEVICE_CODE_HAS_EXPIRED_SIGN_IN_AGAIN).into());
+        }
+        let result = oauth_request(settings, TOKEN_URL, Method::POST, Some(cancel), |agent, url| {
+            agent.post(url).header("Accept", "application/json").send_form([
                 ("client_id", GITHUB_OAUTH_CLIENT_ID),
                 ("device_code", &device_code),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ]) {
+            ])
+        });
+        let parsed_opt = match result {
             Ok(mut resp) => resp.body_mut().read_json::<TokenResponse>().ok(),
-            // http_status_as_error 已关闭，能走到 Err 的都是网络层错误；
-            // 瞬时失败等待下一轮重试（受 expires_in 兜底）。
-            Err(err) => {
-                tracing::warn!(target: "khaslana::oauth", "轮询令牌请求错误：{err}");
+            Err(RequestError::Policy(error)) => return Err(error.to_string()),
+            // 只有瞬时网络错误才进入下一轮，代理解析失败或不安全的跳转立即终止。
+            Err(RequestError::Transport(err)) => {
+                tracing::warn!(target: "khaslana::oauth", "轮询令牌请求错误：{}", http::safe_error(&err));
                 None
             }
         };
@@ -220,19 +211,16 @@ pub(crate) fn poll_for_token(
 }
 
 /// 用 access token 获取用户登录名（作为 git 认证的用户名）。
-pub(crate) fn fetch_login(proxy_url: Option<String>, token: &str) -> Result<String, String> {
-    let agent = build_agent(proxy_url)?;
-    let mut resp = agent
-        .get(USER_URL)
-        .header("Accept", "application/json")
-        .header("Authorization", format!("token {token}"))
-        .header("User-Agent", khaslana::APP_NAME)
-        .call()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_FETCH_USER_INFORMATION, &[("e", &format!("{}", e))]))?;
-    let user: GithubUser = resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_PARSE_USER_INFORMATION, &[("e", &format!("{}", e))]))?;
+pub(crate) fn fetch_login(settings: &NetworkProxySettings, token: &str, cancel: &AtomicBool) -> Result<String, String> {
+    let mut resp = oauth_request(settings, USER_URL, Method::GET, Some(cancel), |agent, url| {
+        agent.get(url)
+            .header("Accept", "application/json")
+            .header("Authorization", format!("token {token}"))
+            .header("User-Agent", khaslana::APP_NAME)
+            .call()
+    }).map_err(|e| request_error(domain_ui_resources::FAILED_TO_FETCH_USER_INFORMATION, e))?;
+    let user: GithubUser = resp.body_mut().read_json()
+        .map_err(|e| response_error(domain_ui_resources::FAILED_TO_PARSE_USER_INFORMATION, &e))?;
     user.login.ok_or_else(|| khaslana::ui_i18n::text(domain_ui_resources::GITHUB_DID_NOT_RETURN_A_LOGIN_NAME).into())
 }
 
@@ -280,7 +268,7 @@ pub(crate) fn gitee_authorize_url(state: &str) -> String {
 /// `on_ready` 在本地监听就绪后回调一次（用于打开浏览器，避免浏览器早于监听）。
 /// 成功返回 `(access_token, 登录名)`。
 pub(crate) fn gitee_run_code_flow<F>(
-    proxy_url: Option<String>,
+    settings: &NetworkProxySettings,
     cancel: &AtomicBool,
     on_ready: F,
 ) -> Result<GiteeLoginGrant, String>
@@ -334,10 +322,10 @@ where
     };
 
     // 4. 通过 broker 用 code 换 token（客户端不带 client_secret）。
-    let grant = exchange_via_broker(proxy_url.clone(), &code)?;
+    let grant = exchange_via_broker(settings, &code, cancel)?;
     let access_token = grant.access_token.clone();
     // 5. 取登录名。
-    let login = fetch_gitee_login(proxy_url, &access_token)?;
+    let login = fetch_gitee_login(settings, &access_token, cancel)?;
     Ok(GiteeLoginGrant {
         access_token,
         username: login,
@@ -376,30 +364,18 @@ pub(crate) fn gitee_needs_refresh(expires_at: i64, now_secs: i64) -> bool {
 }
 
 /// 经 broker 用 refresh_token 换新 access_token（broker 持 client_secret
-/// 向 Gitee 发起 `grant_type=refresh_token`）。失败返回面向用户的中文错误。
+/// 向 Gitee 发起 `grant_type=refresh_token`）。
 pub(crate) fn gitee_refresh_via_broker(
-    proxy_url: Option<String>,
+    settings: &NetworkProxySettings,
     refresh_token: &str,
 ) -> Result<GiteeRefreshedGrant, String> {
-    let agent = build_agent(proxy_url)?;
-    let body = serde_json::json!({
-        "refresh_token": refresh_token,
-    });
-    let mut resp = agent
-        .post(GITEE_BROKER_URL)
-        .header("Accept", "application/json")
-        .send_json(&body)
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::REFRESH_REQUEST_FAILED_BROKER, &[("e", &format!("{}", e))]))?;
-    let parsed: BrokerTokenResponse = resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_PARSE_THE_REFRESH_RESPONSE, &[("e", &format!("{}", e))]))?;
-    let error_text = parsed
-        .error_description
-        .clone()
-        .or_else(|| parsed.error.clone())
-        .unwrap_or_else(|| khaslana::ui_i18n::text(domain_ui_resources::THE_BROKER_DID_NOT_RETURN_A_NEW_TOKEN).to_string());
-    parsed.into_grant().ok_or(error_text)
+    let body = serde_json::json!({ "refresh_token": refresh_token });
+    let mut resp = oauth_request(settings, GITEE_BROKER_URL, Method::POST, None, |agent, url| {
+        agent.post(url).header("Accept", "application/json").send_json(&body)
+    }).map_err(|e| request_error(domain_ui_resources::REFRESH_REQUEST_FAILED_BROKER, e))?;
+    let parsed: BrokerTokenResponse = resp.body_mut().read_json()
+        .map_err(|e| response_error(domain_ui_resources::FAILED_TO_PARSE_THE_REFRESH_RESPONSE, &e))?;
+    parsed.grant_or_error(refresh_token, domain_ui_resources::THE_BROKER_DID_NOT_RETURN_A_NEW_TOKEN)
 }
 
 /// 读取回调 HTTP 请求，解析出 `(code, state, error)`。
@@ -473,30 +449,20 @@ fn callback_success_html(language: khaslana::language::Language) -> String {
 
 /// 通过 broker 用授权码换 token（broker 持有 client_secret 向 Gitee 交换）。
 fn exchange_via_broker(
-    proxy_url: Option<String>,
+    settings: &NetworkProxySettings,
     code: &str,
+    cancel: &AtomicBool,
 ) -> Result<GiteeRefreshedGrant, String> {
-    let agent = build_agent(proxy_url)?;
     let body = serde_json::json!({
         "code": code,
         "redirect_uri": GITEE_REDIRECT_URI,
     });
-    let mut resp = agent
-        .post(GITEE_BROKER_URL)
-        .header("Accept", "application/json")
-        .send_json(&body)
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::TOKEN_EXCHANGE_FAILED_BROKER, &[("e", &format!("{}", e))]))?;
-    let parsed: BrokerTokenResponse = resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_PARSE_THE_TOKEN_RESPONSE, &[("e", &format!("{}", e))]))?;
-    // 优先用 Gitee 返回的中文 error_description，便于用户理解。
-    let error_text = parsed
-        .error_description
-        .clone()
-        .or_else(|| parsed.error.clone())
-        .unwrap_or_else(|| khaslana::ui_i18n::text(domain_ui_resources::THE_BROKER_DID_NOT_RETURN_A_TOKEN).to_string());
-    parsed.into_grant().ok_or(error_text)
+    let mut resp = oauth_request(settings, GITEE_BROKER_URL, Method::POST, Some(cancel), |agent, url| {
+        agent.post(url).header("Accept", "application/json").send_json(&body)
+    }).map_err(|e| request_error(domain_ui_resources::TOKEN_EXCHANGE_FAILED_BROKER, e))?;
+    let parsed: BrokerTokenResponse = resp.body_mut().read_json()
+        .map_err(|e| response_error(domain_ui_resources::FAILED_TO_PARSE_THE_TOKEN_RESPONSE, &e))?;
+    parsed.grant_or_error(code, domain_ui_resources::THE_BROKER_DID_NOT_RETURN_A_TOKEN)
 }
 
 /// broker 响应体：换码与刷新共用（Gitee 原样字段 + broker 透传）。
@@ -510,6 +476,14 @@ struct BrokerTokenResponse {
 }
 
 impl BrokerTokenResponse {
+    fn grant_or_error(mut self, submitted: &str, fallback: UiMessage) -> Result<GiteeRefreshedGrant, String> {
+        // broker 可能在错误描述中回显授权码或续期令牌，不让回显进入通知。
+        let detail = self.error_description.take().or_else(|| self.error.take())
+            .filter(|text| !text.contains(submitted) && !text.contains(&url_encode(submitted))
+                && !self.refresh_token.as_ref().is_some_and(|token| text.contains(token)));
+        self.into_grant().ok_or_else(|| detail.unwrap_or_else(|| khaslana::ui_i18n::text(fallback).into()))
+    }
+
     fn into_grant(self) -> Option<GiteeRefreshedGrant> {
         let expires_at = self.expires_in.map(|secs| now_unix_secs() + secs.max(0));
         self.access_token.map(|access_token| GiteeRefreshedGrant {
@@ -532,17 +506,12 @@ fn now_unix_secs() -> i64 {
 ///
 /// token 走 `Authorization: token` 头而不是 URL query，避免令牌进入
 /// 服务端/中间层访问日志。
-fn fetch_gitee_login(proxy_url: Option<String>, token: &str) -> Result<String, String> {
-    let agent = build_agent(proxy_url)?;
-    let mut resp = agent
-        .get(GITEE_USER_API)
-        .header("Authorization", format!("token {token}"))
-        .call()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_FETCH_GITEE_USER_INFORMATION, &[("e", &format!("{}", e))]))?;
-    let user: GiteeUser = resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| khaslana::ui_i18n::format(domain_ui_resources::FAILED_TO_PARSE_GITEE_USER_INFORMATION, &[("e", &format!("{}", e))]))?;
+fn fetch_gitee_login(settings: &NetworkProxySettings, token: &str, cancel: &AtomicBool) -> Result<String, String> {
+    let mut resp = oauth_request(settings, GITEE_USER_API, Method::GET, Some(cancel), |agent, url| {
+        agent.get(url).header("Authorization", format!("token {token}")).call()
+    }).map_err(|e| request_error(domain_ui_resources::FAILED_TO_FETCH_GITEE_USER_INFORMATION, e))?;
+    let user: GiteeUser = resp.body_mut().read_json()
+        .map_err(|e| response_error(domain_ui_resources::FAILED_TO_PARSE_GITEE_USER_INFORMATION, &e))?;
     user.login.ok_or_else(|| khaslana::ui_i18n::text(domain_ui_resources::GITEE_DID_NOT_RETURN_A_LOGIN_NAME).into())
 }
 
@@ -626,6 +595,10 @@ fn url_encode(input: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "tests/oauth_http.rs"]
+mod http_tests;
 
 #[cfg(test)]
 mod tests {
@@ -766,8 +739,8 @@ mod tests {
     #[test]
     fn poll_returns_cancelled_when_flag_set() {
         let cancel = AtomicBool::new(true);
-        let err = poll_for_token(None, "dc".into(), 5, 900, &cancel).unwrap_err();
-        assert_eq!(err, "已取消");
+        let err = poll_for_token(&NetworkProxySettings::default(), "dc".into(), 5, 900, &cancel).unwrap_err();
+        assert_eq!(err, khaslana::ui_i18n::text(domain_ui_resources::CANCELLED));
     }
 
     #[test]

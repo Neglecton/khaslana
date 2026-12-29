@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn remote_writes_require_a_clean_merge_and_rebase_state() {
+    let mut snapshot = RepositorySnapshot::default();
+    // 远程快照的 path 本来就为空，不能据此禁用操作。
+    assert_eq!(remote_write_blocker(&snapshot), None);
+    snapshot.conflicts.push("src/conflict.rs".into());
+    assert_eq!(remote_write_blocker(&snapshot), Some(remote_messages::CONFLICT_HELP));
+    snapshot.conflicts.clear();
+    snapshot.merge_in_progress = true;
+    assert_eq!(remote_write_blocker(&snapshot), Some(remote_messages::CONFLICT_HELP));
+    snapshot.merge_in_progress = false;
+    snapshot.rebase_in_progress = true;
+    assert_eq!(remote_write_blocker(&snapshot), Some(remote_messages::CONFLICT_HELP));
+}
+
+#[test]
 fn change_sections_keep_staged_header_only_when_both_sides_are_empty() {
     assert_eq!(
         change_sections_layout(0, false, 0, false),
@@ -265,6 +280,52 @@ fn commit_summary_length_indicator_tracks_first_line_thresholds() {
         commit_summary_length_indicator(&"a".repeat(73)),
         Some((73, CommitSummaryLengthTone::OverLimit))
     );
+}
+
+#[gpui::test]
+fn remote_shift_selection_uses_visible_files_and_resets_hidden_anchor(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    use khaslana::{ChangeState, WorktreeChange, remote_workspace::RemoteLocation};
+
+    cx.update(|cx| {
+        let entity = cx.new(RepositoryView::in_memory_for_test);
+        entity.update(cx, |view, _| {
+            view.ensure_remote_tab(RemoteLocation { device_id: "nas".into(), root: "/work".into() });
+            let mut snapshot = RepositorySnapshot::default();
+            snapshot.changes = ["a.rs", "b.txt", "c.rs", "src/d.rs", "vendor/e.rs"]
+                .into_iter()
+                .map(|path| WorktreeChange {
+                    path: path.into(),
+                    staged: Some(ChangeState::Modified),
+                    unstaged: Some(ChangeState::Modified),
+                })
+                .collect();
+            view.change_indexes = crate::ChangeListIndexes::rebuild(&snapshot.changes);
+            view.snapshot = Some(snapshot);
+            let mut shift = MouseDownEvent::default();
+            shift.modifiers.shift = true;
+
+            let scope = DiffScope::Unstaged;
+            view.worktree_tree_view = false;
+            view.worktree_change_filter.set_value(" .RS ");
+            view.select_only_change("a.rs".into(), scope.clone(), false);
+            view.select_change_from_mouse("c.rs".into(), scope.clone(), &shift);
+            assert_eq!(view.selected_change_paths(scope.clone()), ["a.rs", "c.rs"]);
+            assert_eq!(view.change_paths(scope).len(), 5);
+
+            // 树形顺序为 src/d.rs、a.rs、c.rs。反向选择须跨过目录，保留完整路径。
+            let scope = DiffScope::Staged;
+            view.worktree_tree_view = true;
+            view.worktree_collapsed_dirs.insert("staged:vendor".into());
+            view.select_only_change("a.rs".into(), scope.clone(), false);
+            view.select_change_from_mouse("src/d.rs".into(), scope.clone(), &shift);
+            assert_eq!(view.selected_change_paths(scope.clone()), ["a.rs", "src/d.rs"]);
+            view.select_only_change("vendor/e.rs".into(), scope.clone(), false);
+            view.select_change_from_mouse("c.rs".into(), scope.clone(), &shift);
+            assert_eq!(view.selected_change_paths(scope.clone()), ["c.rs"]);
+            assert_eq!(view.change_selection.anchor(&scope).unwrap(), "c.rs");
+        });
+    });
 }
 
 #[test]

@@ -17,10 +17,11 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, CursorStyle, Div, IntoElement, MouseButton, Pixels,
     Render, SharedString, Stateful, Window, div, prelude::*, px,
 };
-use gpui_kit::base::{Button as BaseButton, Checkbox, CheckboxState};
+use gpui_kit::base::{Button as BaseButton, Checkbox, CheckboxState, ElementExt as _};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button as KitButton, ButtonCustomVariant, ButtonVariants as _},
+    menu::PopupMenu,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +266,20 @@ pub(crate) fn settings_content_button(
         .border_1().border_color(rgb(palette.border))
         .when(borderless, |this| this.border_0())
         .bg(rgb(palette.bg)).text_color(rgb(palette.fg))
+}
+
+/// 展开菜单会触发重绘，每个字段都需要独立保留上一帧的实际宽度。
+pub(crate) type MenuWidth = Rc<std::cell::Cell<Option<Pixels>>>;
+
+pub(crate) fn measure_menu_field(field: Div, width: MenuWidth) -> Div {
+    field.on_prepaint(move |bounds, _, _| width.set(Some(bounds.size.width)))
+}
+
+pub(crate) fn fit_menu(menu: PopupMenu, width: &MenuWidth, window: &Window) -> PopupMenu {
+    // Kit 的 min_w / max_w 都作用于菜单内容盒；同时设置才能覆盖默认最大宽度。
+    let available = (window.viewport_size().width - px(16.0)).max(px(1.0));
+    let width = width.get().unwrap_or(px(200.0)).min(available).max(px(1.0));
+    menu.min_w(width).max_w(width)
 }
 
 /// 工作台命令沿用应用按钮色板与 Kit 焦点行为，统一尺寸，避免默认小按钮混入。

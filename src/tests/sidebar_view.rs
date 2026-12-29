@@ -12,6 +12,15 @@ fn branch(name: &str, kind: BranchKind, upstream: Option<&str>) -> BranchInfo {
 }
 
 #[test]
+fn remote_checkout_only_targets_an_existing_non_head_local_branch() {
+    let mut local = branch("feature/a", BranchKind::Local, Some("origin/feature/a"));
+    assert!(remote_checkout_target(&local));
+    local.is_head = true;
+    assert!(!remote_checkout_target(&local));
+    assert!(!remote_checkout_target(&branch("origin/other", BranchKind::Remote, None)));
+}
+
+#[test]
 fn sidebar_branch_search_is_case_insensitive() {
     let branches = vec![
         branch("Feature/Login", BranchKind::Local, None),

@@ -18,7 +18,10 @@ use crate::proxy::{CustomProxySettings, NetworkProxyMode, NetworkProxySettings};
 use crate::types::{DiffEncodingChoice, GitError, Result};
 
 const DB_FILE_NAME: &str = "klado.sqlite3";
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 12;
+
+#[path = "storage/remote.rs"]
+mod remote;
 
 #[path = "storage/brand_migration.rs"]
 mod brand_migration;
@@ -252,10 +255,13 @@ impl AppStorage {
     }
 
     pub fn save_session_state(&self, state: &SessionState) -> Result<()> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(storage_error)?;
-        save_session_state_tx(&tx, state)?;
-        tx.commit().map_err(storage_error)
+        use crate::remote_workspace::{WorkspaceLocation, WorkspaceSession};
+
+        // 旧接口提交的仍是完整会话，不能让上一次的远程标签在重启后重新出现。
+        self.save_workspace_session(&WorkspaceSession {
+            tabs: state.repo_paths.iter().cloned().map(WorkspaceLocation::Local).collect(),
+            active: state.active_repo_path.clone().map(WorkspaceLocation::Local),
+        })
     }
 
     /// 记录一个最近打开/激活的仓库，更新其最后打开时间（用于仓库切换下拉的“最近的项目”区）。
@@ -478,7 +484,8 @@ impl AppStorage {
 
     pub(crate) fn delete_managed_ssh_key(&self, id: &str, remove_files: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(storage_error)?;
+        // 在检查引用和删除文件之前取得写锁，防止其他连接在两者之间保存设备。
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage_error)?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_ssh_keys WHERE id=?1)", [id], |row| row.get(0)).map_err(storage_error)?;
         if !exists { return Err(crate::ssh_keys::error(crate::ssh_keys::MISSING)); }
         // 旧路径引用也守卫，防止旧版记录或未保存的迁移快照绕过 id 守卫。
@@ -487,6 +494,7 @@ impl AppStorage {
             || record.key_path.as_deref().is_some_and(|path| legacy_managed_id(path).as_deref() == Some(id))) {
             return Err(crate::ssh_keys::error(crate::ssh_keys::REFERENCED));
         }
+        remote::ensure_key_not_in_use(&tx, id)?;
         remove_files()?;
         tx.execute("DELETE FROM managed_ssh_keys WHERE id=?1", [id]).map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
@@ -1089,10 +1097,16 @@ fn perform_exe_relocation_files(
 }
 
 fn initialize_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
+    conn.pragma_update(None, "foreign_keys", true).map_err(storage_error)?;
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    // 旧库也可能从未保存过代理，必须在建表之前区分它和空库。
+    let fresh: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+        [], |row| row.get(0),
+    ).map_err(storage_error)?;
+    tx.execute_batch(
         r#"
-        PRAGMA foreign_keys = ON;
-
         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -1127,6 +1141,7 @@ fn initialize_schema(conn: &Connection) -> Result<()> {
             http_proxy TEXT NOT NULL,
             https_proxy TEXT NOT NULL,
             socks5_proxy TEXT NOT NULL,
+            exclusions TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
         );
 
@@ -1166,6 +1181,41 @@ fn initialize_schema(conn: &Connection) -> Result<()> {
             id TEXT PRIMARY KEY,
             payload TEXT NOT NULL,
             created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_devices (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+            username TEXT NOT NULL,
+            key_path TEXT,
+            managed_key_id TEXT REFERENCES managed_ssh_keys(id) ON DELETE RESTRICT,
+            remember INTEGER NOT NULL CHECK (remember IN (0, 1)),
+            use_proxy INTEGER NOT NULL DEFAULT 1 CHECK (use_proxy IN (0, 1)),
+            CHECK (managed_key_id IS NULL OR key_path IS NOT NULL)
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_diff_encoding_preferences (
+            device_id TEXT NOT NULL REFERENCES remote_devices(id) ON DELETE CASCADE,
+            root TEXT NOT NULL,
+            choice TEXT NOT NULL,
+            PRIMARY KEY (device_id, root)
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_recent_repositories (
+            device_id TEXT NOT NULL REFERENCES remote_devices(id) ON DELETE CASCADE,
+            root TEXT NOT NULL,
+            last_opened_at INTEGER NOT NULL,
+            PRIMARY KEY (device_id, root)
+        );
+
+        CREATE TABLE IF NOT EXISTS remote_session_repositories (
+            position INTEGER PRIMARY KEY,
+            device_id TEXT NOT NULL REFERENCES remote_devices(id) ON DELETE CASCADE,
+            root TEXT NOT NULL,
+            is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+            UNIQUE (device_id, root)
         );
 
         CREATE TABLE IF NOT EXISTS ai_provider_settings (
@@ -1230,20 +1280,38 @@ fn initialize_schema(conn: &Connection) -> Result<()> {
     .map_err(storage_error)?;
     // 幂等迁移：旧版数据库的 theme_preferences 没有 accent 列，补上。
     // CREATE TABLE IF NOT EXISTS 对已存在的表不会加列，需显式 ALTER。
-    ensure_theme_accent_column(&conn)?;
-    ensure_update_include_beta_column(&conn)?;
-    let has_managed_id = conn.prepare("PRAGMA table_info(credential_records)").map_err(storage_error)?
+    ensure_theme_accent_column(&tx)?;
+    ensure_update_include_beta_column(&tx)?;
+    let has_managed_id = tx.prepare("PRAGMA table_info(credential_records)").map_err(storage_error)?
         .query_map([], |row| row.get::<_, String>(1)).map_err(storage_error)?
         .collect::<std::result::Result<Vec<_>, _>>().map_err(storage_error)?.iter().any(|name| name == "managed_key_id");
     if !has_managed_id {
-        conn.execute("ALTER TABLE credential_records ADD COLUMN managed_key_id TEXT", []).map_err(storage_error)?;
+        tx.execute("ALTER TABLE credential_records ADD COLUMN managed_key_id TEXT", []).map_err(storage_error)?;
     }
-    conn.execute(
+    for (table, column, alter) in [
+        ("network_proxy_settings", "exclusions",
+         "ALTER TABLE network_proxy_settings ADD COLUMN exclusions TEXT NOT NULL DEFAULT ''"),
+        ("remote_devices", "use_proxy",
+         "ALTER TABLE remote_devices ADD COLUMN use_proxy INTEGER NOT NULL DEFAULT 1 CHECK (use_proxy IN (0, 1))"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column], |row| row.get(0),
+        ).map_err(storage_error)?;
+        if !exists { tx.execute(alter, []).map_err(storage_error)?; }
+    }
+    if fresh {
+        save_proxy_settings_tx(&tx, &NetworkProxySettings {
+            exclusions: crate::proxy::RECOMMENDED_EXCLUSIONS.into(),
+            ..Default::default()
+        })?;
+    }
+    tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         params![SCHEMA_VERSION.to_string()],
     )
     .map_err(storage_error)?;
-    Ok(())
+    tx.commit().map_err(storage_error)
 }
 
 /// 检查 theme_preferences 是否有 accent 列，没有则补加（幂等）。
@@ -1285,8 +1353,8 @@ fn ensure_update_include_beta_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn load_session_state_from_conn(conn: &Connection) -> Result<Option<SessionState>> {
-    let active_repo_path = conn
+fn load_active_repo_path(conn: &Connection) -> Result<Option<PathBuf>> {
+    Ok(conn
         .query_row(
             "SELECT active_repo_path FROM session_state WHERE id = 1",
             [],
@@ -1294,7 +1362,12 @@ fn load_session_state_from_conn(conn: &Connection) -> Result<Option<SessionState
         )
         .optional()
         .map_err(storage_error)?
-        .flatten();
+        .flatten()
+        .map(PathBuf::from))
+}
+
+fn load_session_state_from_conn(conn: &Connection) -> Result<Option<SessionState>> {
+    let active_repo_path = load_active_repo_path(conn)?;
     let mut stmt = conn
         .prepare("SELECT path FROM session_repositories ORDER BY position ASC")
         .map_err(storage_error)?;
@@ -1311,32 +1384,8 @@ fn load_session_state_from_conn(conn: &Connection) -> Result<Option<SessionState
     }
     Ok(Some(SessionState {
         repo_paths,
-        active_repo_path: active_repo_path.map(PathBuf::from),
+        active_repo_path,
     }))
-}
-
-fn save_session_state_tx(tx: &Transaction<'_>, state: &SessionState) -> Result<()> {
-    tx.execute("DELETE FROM session_repositories", [])
-        .map_err(storage_error)?;
-    for (position, path) in state.repo_paths.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO session_repositories (position, path) VALUES (?1, ?2)",
-            params![position as i64, path.to_string_lossy()],
-        )
-        .map_err(storage_error)?;
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO session_state (id, active_repo_path, updated_at) VALUES (1, ?1, ?2)",
-        params![
-            state
-                .active_repo_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().to_string()),
-            now_seconds()
-        ],
-    )
-    .map_err(storage_error)?;
-    Ok(())
 }
 
 fn upsert_recent_repo_tx(tx: &Transaction<'_>, path: &Path) -> Result<()> {
@@ -1347,7 +1396,7 @@ fn upsert_recent_repo_tx(tx: &Transaction<'_>, path: &Path) -> Result<()> {
     tx.execute(
         "INSERT INTO recent_repositories (path, last_opened_at) VALUES (?1, ?2)
          ON CONFLICT(path) DO UPDATE SET last_opened_at = excluded.last_opened_at",
-        params![path.to_string_lossy().to_string(), now_seconds()],
+        params![remote::local_path_text(path.as_ref())?, now_seconds()],
     )
     .map_err(storage_error)?;
     Ok(())
@@ -1465,7 +1514,7 @@ fn save_remote_credential_bindings_tx(
 
 fn load_proxy_settings_from_conn(conn: &Connection) -> Result<NetworkProxySettings> {
     conn.query_row(
-        "SELECT mode, http_proxy, https_proxy, socks5_proxy FROM network_proxy_settings WHERE id = 1",
+        "SELECT mode, http_proxy, https_proxy, socks5_proxy, exclusions FROM network_proxy_settings WHERE id = 1",
         [],
         |row| {
             Ok(NetworkProxySettings {
@@ -1481,6 +1530,7 @@ fn load_proxy_settings_from_conn(conn: &Connection) -> Result<NetworkProxySettin
                     https_proxy: row.get(2)?,
                     socks5_proxy: row.get(3)?,
                 },
+                exclusions: row.get(4)?,
             })
         },
     )
@@ -1490,15 +1540,17 @@ fn load_proxy_settings_from_conn(conn: &Connection) -> Result<NetworkProxySettin
 }
 
 fn save_proxy_settings_tx(tx: &Transaction<'_>, settings: &NetworkProxySettings) -> Result<()> {
+    settings.validate()?;
     tx.execute(
         "INSERT OR REPLACE INTO network_proxy_settings
-         (id, mode, http_proxy, https_proxy, socks5_proxy, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+         (id, mode, http_proxy, https_proxy, socks5_proxy, exclusions, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             network_proxy_mode_to_db(settings.mode),
             settings.custom.http_proxy,
             settings.custom.https_proxy,
             settings.custom.socks5_proxy,
+            settings.exclusions,
             now_seconds()
         ],
     )
@@ -1898,6 +1950,7 @@ fn network_proxy_mode_to_db(mode: NetworkProxyMode) -> &'static str {
         NetworkProxyMode::Disabled => "disabled",
         NetworkProxyMode::System => "system",
         NetworkProxyMode::Custom => "custom",
+        NetworkProxyMode::Unavailable => unreachable!("未加载的代理配置不能通过校验"),
     }
 }
 

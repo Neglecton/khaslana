@@ -97,6 +97,47 @@ impl RepositoryView {
             );
         }
 
+        let view = cx.entity();
+        groups.push(
+            SettingGroup::new()
+                .item(crate::settings_center::settings_group_heading(
+                    khaslana::ui_i18n::text(messages::EXCLUSIONS),
+                    Some(khaslana::ui_i18n::text(messages::EXCLUSIONS_HELP).into()),
+                ))
+                .item(SettingItem::render(move |_options, window, cx| {
+                    view.update(cx, |this, cx| {
+                        div().flex().flex_col().w_full().min_w_0().gap_2()
+                            .child(this.input(FieldId::ProxyExclusions, false, window, cx))
+                            .child(div().flex().flex_wrap().gap_2()
+                                .child(this.button(
+                                    khaslana::ui_i18n::text(messages::RECOMMENDED),
+                                    !this.busy,
+                                    |this, _, cx| {
+                                        let rules = khaslana::NetworkProxySettings::with_recommended_exclusions(
+                                            &this.proxy_exclusions.value,
+                                        );
+                                        this.proxy_exclusions.set_value(rules);
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(this.button(
+                                    khaslana::ui_i18n::text(messages::CLEAR),
+                                    !this.busy,
+                                    |this, _, cx| {
+                                        this.proxy_exclusions.set_value(String::new());
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )))
+                    })
+                }).keywords([
+                    khaslana::ui_i18n::text(messages::EXCLUSIONS),
+                    khaslana::ui_i18n::text(messages::RECOMMENDED),
+                    "CIDR", "localhost",
+                ])),
+        );
+
         groups.push(
             SettingGroup::new()
                 .item(crate::settings_center::settings_group_heading(
@@ -127,7 +168,12 @@ impl RepositoryView {
                                 .child(this.button(
                                     khaslana::ui_i18n::text(messages::TEST_PROXY),
                                     !this.busy,
-                                    |this, _, _| this.test_network_proxy_settings(),
+                                    |this, _, cx| {
+                                        this.test_network_proxy_settings();
+                                        if let Some(error) = this.last_error.clone() {
+                                            this.notify_error(error, cx);
+                                        }
+                                    },
                                     cx,
                                 ))
                                 .child(this.primary_button(
@@ -135,7 +181,7 @@ impl RepositoryView {
                                     !this.busy,
                                     |this, _, cx| {
                                         this.save_network_proxy_settings();
-                                        this.notify_settings_save(khaslana::ui_i18n::text(messages::PROXY_SETTINGS_SAVED), cx);
+                                        this.notify_settings_save(khaslana::ui_i18n::encode(messages::PROXY_SETTINGS_SAVED, &[]), cx);
                                     },
                                     cx,
                                 ))
@@ -156,7 +202,8 @@ impl RepositoryView {
         let selected = self.proxy_mode == mode;
         let enabled = !self.busy;
         let disabled_reason = proxy_mode_disabled_reason(enabled);
-        segmented_button(format!("proxy-mode-{label}"), selected, enabled)
+        segmented_button(format!("proxy-mode-{mode:?}"), selected, enabled)
+            .accessibility_label(label)
             .when_some(disabled_reason, |this, reason| {
                 this.tooltip(move |_window, cx| tooltip_text(reason, cx))
             })
@@ -176,6 +223,7 @@ fn proxy_mode_disabled_reason(enabled: bool) -> Option<&'static str> {
 
 fn proxy_mode_help(mode: NetworkProxyMode) -> &'static str {
     match mode {
+        NetworkProxyMode::Unavailable => khaslana::ui_i18n::text(khaslana::types::domain_ui_resources::PROXY_UNAVAILABLE),
         NetworkProxyMode::Disabled => khaslana::ui_i18n::text(messages::GIT_NETWORK_OPERATIONS_CONNECT_DIRECTLY_IGNORING_GIT_CONFIGURATION_AND_ENVIRONMENT),
         NetworkProxyMode::System => {
             khaslana::ui_i18n::text(messages::USE_LIBGIT2_AUTOMATIC_PROXY_SELECTION_GIT_PROXY_CONFIGURATION_FIRST_THEN)

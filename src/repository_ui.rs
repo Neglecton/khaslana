@@ -144,6 +144,7 @@ impl RepositoryView {
             FieldId::CommitMessage
                 | FieldId::TagMessage
                 | FieldId::AiMcpArgs
+                | FieldId::ProxyExclusions
                 // 工作流模板 AI 功能需求描述（编辑器弹窗内多行输入）。
                 | FieldId::WorkflowEditor(workflow_editor::WorkflowEditorFieldId::AiDescription)
                 | FieldId::WorkflowEditor(workflow_editor::WorkflowEditorFieldId::StepParam {
@@ -167,6 +168,7 @@ impl RepositoryView {
             .repo_path
             .as_ref()
             .map(|path| path.display().to_string())
+            .or_else(|| self.remote_workspace_label())
             .unwrap_or_else(|| name.clone());
         let enabled = !self.busy;
         let text_color = if enabled {
@@ -272,18 +274,21 @@ impl RepositoryView {
             .tabs
             .iter()
             .filter_map(|tab| {
-                let path = tab.repo_path.as_ref()?;
+                let full_path = match tab.location()? {
+                    WorkspaceLocation::Local(path) => path.to_string_lossy().into_owned(),
+                    WorkspaceLocation::Remote(location) => self.remote_location_label(&location),
+                };
                 Some(RepoSwitcherTabInput {
-                    key: normalize_repo_path(path),
+                    key: tab.path_key()?,
                     name: tab.display_name(),
-                    full_path: path.to_string_lossy().to_string(),
+                    full_path,
                     last_active: tab.last_active_at,
                     tab_id: tab.id,
                 })
             })
             .collect();
 
-        let recent: Vec<RepoSwitcherRecentInput> = self
+        let mut recent: Vec<RepoSwitcherRecentInput> = self
             .repo_switcher_recent
             .iter()
             .map(|(path, ts)| {
@@ -300,6 +305,13 @@ impl RepositoryView {
             })
             .collect();
 
+        recent.extend(self.remote_workspaces.recent.iter().map(|(location, ts)| RepoSwitcherRecentInput {
+            key: location.key(),
+            name: location.name().to_owned(),
+            full_path: self.remote_location_label(location),
+            last_opened: *ts,
+        }));
+        recent.sort_by_key(|item| std::cmp::Reverse(item.last_opened));
         let sections = build_repo_switcher_sections(active_key.as_deref(), tabs, recent);
         filter_repo_switcher_sections(sections, self.repo_switcher_search.value.as_str())
     }
@@ -318,6 +330,8 @@ impl RepositoryView {
         let sections = self.repo_switcher_filtered_sections();
 
         // 下拉内容区的滚动句柄，内容超出最大高度时滚动并绘制滚动条。
+        let viewport: f32 = window.viewport_size().height.into();
+        let max_height = (viewport - menu.y - 8.0).clamp(180.0, REPO_SWITCHER_MENU_HEIGHT);
         let switcher_handle = self.scroll_handle("repo-switcher-scroll");
         let switcher_content = div()
             .id("repo-switcher-scroll")
@@ -365,7 +379,7 @@ impl RepositoryView {
             .left(px(menu.x))
             .top(px(menu.y))
             .w(px(REPO_SWITCHER_MENU_WIDTH))
-            .max_h(px(REPO_SWITCHER_MENU_HEIGHT))
+            .max_h(px(max_height))
             .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                 cx.stop_propagation();
             })
@@ -396,6 +410,17 @@ impl RepositoryView {
                 |this, _, _| {
                     this.close_repo_switcher();
                     this.browse_open();
+                },
+                cx,
+            ))
+            .child(self.repo_switcher_action_item(
+                "repo-switcher-device",
+                ToolbarIcon::Globe,
+                ui_text(remote_workspace_resources::CONNECT_DEVICE),
+                |this, _, _| {
+                    this.close_repo_switcher();
+                    let device = this.remote_workspace.as_ref().map(|remote| remote.location.device_id.clone());
+                    this.open_device_dialog(device, None);
                 },
                 cx,
             ))
@@ -435,7 +460,7 @@ impl RepositoryView {
                     .flex()
                     .flex_col()
                     .min_h(px(0.0))
-                    .max_h(px(REPO_SWITCHER_MENU_HEIGHT - 128.0))
+                    .max_h(px((max_height - 188.0).max(48.0)))
                     .child(scrollable_frame_when(
                         "repo-switcher-scroll",
                         ScrollbarMode::Vertical,
@@ -448,7 +473,7 @@ impl RepositoryView {
             .into_any_element()
     }
 
-    /// 下拉功能区的一项（新建/克隆/打开）。
+    /// 下拉功能区的一项（新建/克隆/打开/连接设备）。
     fn repo_switcher_action_item(
         &self,
         id: &'static str,
@@ -497,6 +522,9 @@ impl RepositoryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let path_for_click = repo.full_path.clone();
+        let remote = self.remote_workspaces.recent.iter()
+            .find(|(location, _)| location.key() == repo.path_key)
+            .map(|(location, _)| location.clone());
         let tab_id = repo.tab_id;
         let is_active = repo.active;
         let can_close = repo.tab_id.is_some();
@@ -518,6 +546,8 @@ impl RepositoryView {
                 this.close_repo_switcher();
                 if let Some(id) = tab_id {
                     this.activate_tab(id);
+                } else if let Some(location) = &remote {
+                    this.open_remote_location(location.clone());
                 } else {
                     this.open_repo(PathBuf::from(&path_for_click), cx);
                 }
@@ -974,7 +1004,8 @@ impl RepositoryView {
         let selected_paths = self.selected_change_paths(menu.scope.clone());
         let all_paths = self.change_paths(menu.scope.clone());
         let all_count = all_paths.len();
-        let can_discard = !self.busy && !self.merge_in_progress();
+        let can_stage = !self.busy && self.workspace_ready() && self.remote_workspace_write_blocker().is_none();
+        let can_discard = !self.is_remote_workspace() && !self.busy && !self.merge_in_progress();
 
         let mut menu_el = glass_menu()
             .id("change-menu")
@@ -1016,7 +1047,7 @@ impl RepositoryView {
                     "change-menu",
                     "open-parent-directory",
                     khaslana::ui_i18n::text(messages::OPEN_CONTAINING_FOLDER),
-                    true,
+                    !self.is_remote_workspace(),
                     {
                         let path = menu.path.clone();
                         move |this, cx| this.open_file_parent_directory(path.clone(), cx)
@@ -1040,7 +1071,7 @@ impl RepositoryView {
                     "change-menu",
                     "blame-file",
                     khaslana::ui_i18n::text(messages::VIEW_FILE_ATTRIBUTION),
-                    true,
+                    !self.is_remote_workspace(),
                     {
                         let path = menu.path.clone();
                         move |this| this.open_blame_file(path.clone())
@@ -1053,7 +1084,7 @@ impl RepositoryView {
                     "change-menu",
                     "unstage-selected",
                     khaslana::ui_i18n::text(messages::UNSTAGE_SELECTED_FILES),
-                    selected_count > 0 && !self.busy,
+                    selected_count > 0 && can_stage,
                     |this| this.unstage_selected(),
                     cx,
                 ))
@@ -1062,7 +1093,7 @@ impl RepositoryView {
                     "change-menu",
                     "unstage-all",
                     khaslana::ui_i18n::text(messages::UNSTAGE_ALL_FILES),
-                    all_count > 0 && !self.busy,
+                    all_count > 0 && can_stage,
                     |this| this.unstage_all(),
                     cx,
                 ))
@@ -1142,7 +1173,7 @@ impl RepositoryView {
                     "change-menu",
                     "open-parent-directory",
                     khaslana::ui_i18n::text(messages::OPEN_CONTAINING_FOLDER),
-                    true,
+                    !self.is_remote_workspace(),
                     {
                         let path = menu.path.clone();
                         move |this, cx| this.open_file_parent_directory(path.clone(), cx)
@@ -1166,7 +1197,7 @@ impl RepositoryView {
                     "change-menu",
                     "blame-file",
                     khaslana::ui_i18n::text(messages::VIEW_FILE_ATTRIBUTION),
-                    true,
+                    !self.is_remote_workspace(),
                     {
                         let path = menu.path.clone();
                         move |this| this.open_blame_file(path.clone())
@@ -1179,7 +1210,7 @@ impl RepositoryView {
                     "change-menu",
                     "stage-selected",
                     khaslana::ui_i18n::text(messages::STAGE_SELECTED_FILES),
-                    selected_count > 0 && !self.busy,
+                    selected_count > 0 && can_stage,
                     |this| this.stage_selected(),
                     cx,
                 ))
@@ -1188,7 +1219,7 @@ impl RepositoryView {
                     "change-menu",
                     "stage-all",
                     khaslana::ui_i18n::text(messages::STAGE_ALL_FILES),
-                    all_count > 0 && !self.busy,
+                    all_count > 0 && can_stage,
                     |this| this.stage_all(),
                     cx,
                 ))
@@ -1290,7 +1321,7 @@ impl RepositoryView {
                 "file-path-menu",
                 "open-parent-directory",
                 khaslana::ui_i18n::text(messages::OPEN_CONTAINING_FOLDER),
-                true,
+                !self.is_remote_workspace(),
                 {
                     let path = menu.path.clone();
                     move |this, cx| this.open_file_parent_directory(path.clone(), cx)
@@ -1315,7 +1346,7 @@ impl RepositoryView {
                 "file-path-menu",
                 "blame-file",
                 khaslana::ui_i18n::text(messages::VIEW_FILE_ATTRIBUTION),
-                true,
+                !self.is_remote_workspace(),
                 {
                     let path = menu.path.clone();
                     move |this| this.open_blame_file(path.clone())
@@ -1327,7 +1358,7 @@ impl RepositoryView {
                 "file-path-menu",
                 "explain-in-wiki",
                 khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI),
-                true,
+                !self.is_remote_workspace(),
                 {
                     let path = menu.path.clone();
                     move |this| this.open_wiki_from_file(path.clone(), None)
@@ -1347,7 +1378,7 @@ impl RepositoryView {
         } else {
             khaslana::ui_i18n::text(messages::REVERT_COMMIT)
         };
-        let can_change_repository = !self.busy && !self.merge_in_progress();
+        let can_change_repository = !self.is_remote_workspace() && !self.busy && !self.merge_in_progress();
 
         glass_menu()
             .id("commit-menu")
@@ -1860,7 +1891,15 @@ impl RepositoryView {
     }
 
     pub(crate) fn render_status(&self) -> impl IntoElement {
-        let status_label = if self.busy { khaslana::ui_i18n::text(messages::RUNNING) } else { khaslana::ui_i18n::text(messages::READY) };
+        let status_label = if self.busy {
+            ui_text(messages::RUNNING)
+        } else if self.remote_workspace_offline() {
+            ui_text(remote_workspace_resources::OFFLINE)
+        } else if self.is_remote_workspace() {
+            ui_text(remote_workspace_resources::REMOTE)
+        } else {
+            ui_text(messages::READY)
+        };
         let branch = self
             .snapshot
             .as_ref()
@@ -1919,8 +1958,18 @@ impl RepositoryView {
                     } else {
                         rgb(ui_theme::CONTENT_SECONDARY)
                     })
+                    .id("status-message")
+                    .when_some(self.remote_workspace_label(), |status, target| {
+                        status.tooltip(move |_, cx| tooltip_text(target.clone(), cx))
+                    })
                     .child(if self.busy {
                         format!("{}...", khaslana::ui_i18n::resolve(&self.status))
+                    } else if let Some(label) = self.remote_workspace_label() {
+                        khaslana::ui_i18n::resolve(&khaslana::ui_i18n::encode_with_messages(
+                            crate::remote_workspace_resources::STATUS,
+                            &[("target", &label)],
+                            &[("status", &self.status)],
+                        ))
                     } else {
                         khaslana::ui_i18n::resolve(&self.status)
                     }),

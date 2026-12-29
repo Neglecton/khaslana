@@ -491,7 +491,11 @@ impl RepositoryView {
         let localized = truth.has_localized_placeholder();
         let needs_rebind = localized_field_needs_rebind(&host.identity, truth.uid, &placeholder, localized);
         let placeholder_changed = host.identity.placeholder != placeholder;
-        if host.input.has_ime_composition(window, cx) {
+        // 切换设备时旧输入框连同口令、撤销历史和未上屏文本一起作废。
+        // 同一表单切换语言仍保留组合态，等提交后再更新占位文案。
+        if !(id.is_device_field() && host.identity.uid != truth.uid)
+            && host.input.has_ime_composition(window, cx)
+        {
             return;
         }
         if needs_rebind {
@@ -570,10 +574,18 @@ where
         entity,
         window,
         move |this, _entity, event: &InputEvent, _window, cx| {
+            if matches!(event, InputEvent::Focus) && id.is_device_field()
+                && this.device_field_accepts_input(id) && this.field(id).uid == uid
+            {
+                this.device_dialog.reveal_field(id);
+                cx.notify();
+            }
             if !matches!(event, InputEvent::Change) {
                 return;
             }
-            if !this.recovery_field_accepts_input(id) {
+            if !this.recovery_field_accepts_input(id)
+                || (id.is_device_field() && !this.device_field_accepts_input(id))
+            {
                 return;
             }
             let value = reader.value(cx).to_string();
@@ -585,7 +597,13 @@ where
             if field.value == value {
                 return;
             }
+            if id == FieldId::DeviceSecret {
+                zeroize::Zeroize::zeroize(&mut field.value);
+            }
             field.set_value(value);
+            if id.is_device_field() {
+                this.device_dialog.field_changed(id);
+            }
             if matches!(id, FieldId::AiBaseUrl | FieldId::AiApiKey | FieldId::AiModel
                 | FieldId::AiTemperature | FieldId::AiMaxTokens
                 | FieldId::AiRequestTimeout | FieldId::AiReasoningEffort) {
@@ -608,6 +626,12 @@ where
                 return;
             };
             if !kit_press_enter_submits(multiline) {
+                return;
+            }
+            if id.is_device_field()
+                && (!this.device_field_accepts_input(id)
+                    || this.kit_field_has_ime_composition(id, window, cx))
+            {
                 return;
             }
             // 生成密钥与页内搜索不可由 IME 候选确认误触发提交/跳转。

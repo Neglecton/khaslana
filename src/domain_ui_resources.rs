@@ -453,6 +453,25 @@ pub const THIS_REMOTE_ONLY: UiMessage = UiMessage::new("domain.this_remote_only"
 pub const SAME_HOST: UiMessage = UiMessage::new("domain.same_host", "同站点", "Same host");
 pub const HTTPS_USERNAME_PAT: UiMessage = UiMessage::new("domain.https_username_pat", "HTTPS 用户名/PAT", "HTTPS username/PAT");
 pub const SSH_PRIVATE_KEY: UiMessage = UiMessage::new("domain.ssh_private_key", "SSH 私钥", "SSH private key");
+pub const PROXY_UNAVAILABLE: UiMessage = UiMessage::new("domain.proxy.unavailable", "无法加载代理设置。请在网络代理页检查并重新保存，当前已阻止连接。", "Proxy settings could not be loaded. Check and save them in Network Proxy to allow connections.");
+pub const INVALID_PROXY_EXCLUSION: UiMessage = UiMessage::new("domain.proxy.invalid_exclusion", "第 {line} 行的排除规则无效。请填写 IP、CIDR 网段、域名或 *.example.com，不要包含协议或端口。", "Invalid exclusion on line {line}. Enter an IP address, CIDR range, domain or *.example.com without a scheme or port.");
+pub const INVALID_PROXY_ADDRESS: UiMessage = UiMessage::new("domain.proxy.invalid_address", "代理地址无效。请检查主机和端口，并移除路径、查询参数或片段。", "Invalid proxy URL. Check the host and port and remove any path, query or fragment.");
+pub const INVALID_SOCKS_CREDENTIALS: UiMessage = UiMessage::new("domain.proxy.invalid_socks_credentials", "SOCKS5 认证需要同时填写用户名和密码，解码后各为 1 至 255 个 UTF-8 字节。", "SOCKS5 authentication requires both a username and a password, each 1 to 255 UTF-8 bytes after decoding.");
+pub const INVALID_PROXY_TARGET: UiMessage = UiMessage::new("domain.proxy.invalid_target", "无法确定目标主机，已阻止连接。", "Could not determine the destination host. The connection was blocked.");
+pub const PROXY_EXCLUDED: UiMessage = UiMessage::new("domain.proxy.excluded", "匹配排除规则 {rule}，已直连", "Connected directly under exclusion rule {rule}");
+pub const SYSTEM_PROXY_ROUTE: UiMessage = UiMessage::new("domain.proxy.system_route", "使用系统代理 {url}", "Using system proxy {url}");
+pub const INVALID_HTTP_PROXY_CREDENTIALS: UiMessage = UiMessage::new("domain.proxy.invalid_http_credentials", "HTTP 代理认证信息无效。请检查用户名和密码的 URL 编码，用户名不能包含冒号。", "Invalid HTTP proxy credentials. Check the URL encoding of both fields. Usernames cannot contain a colon.");
+pub const PROXY_CONNECT: UiMessage = UiMessage::new("domain.proxy.connect", "无法连接代理，请检查代理地址、端口和网络。", "Could not connect to the proxy. Check its address, port and network.");
+pub const PROXY_AUTH: UiMessage = UiMessage::new("domain.proxy.auth", "代理认证失败，请检查代理用户名、密码和认证方式。", "Proxy authentication failed. Check the proxy username, password and authentication method.");
+pub const PROXY_TUNNEL: UiMessage = UiMessage::new("domain.proxy.tunnel", "代理未能建立到目标的连接，请检查代理协议、目标地址和访问权限。", "The proxy could not establish a tunnel. Check the proxy protocol, destination and access permissions.");
+pub const PROXY_TLS: UiMessage = UiMessage::new("domain.proxy.tls", "无法建立到 HTTPS 代理的安全连接，请检查代理证书和主机名。", "Could not establish a secure connection to the HTTPS proxy. Check its certificate and hostname.");
+pub const PROXY_REJECTED: UiMessage = UiMessage::new("domain.proxy.rejected", "代理拒绝建立隧道（HTTP {status}），请检查代理是否允许访问目标地址和端口。", "The proxy rejected CONNECT (HTTP {status}). Check whether the destination and port are allowed.");
+pub const PROXY_TIMEOUT: UiMessage = UiMessage::new("domain.proxy.timeout", "代理连接超时。", "The proxy connection timed out.");
+pub const PROXY_DNS: UiMessage = UiMessage::new("domain.proxy.dns", "本机无法解析目标域名。需要由代理解析时，请使用 SOCKS5H。", "Local DNS lookup failed for the destination. Use SOCKS5H for proxy-side DNS.");
+pub const GIT_HTTP_FAILED: UiMessage = UiMessage::new("domain.proxy.git_http_failed", "访问 Git 服务器失败（{reason}）。", "The Git request failed ({reason}).");
+pub const GIT_PROXY_REDIRECT: UiMessage = UiMessage::new("domain.proxy.git_redirect", "跳转后的仓库地址使用不同的代理配置。请将远端设为最终地址后重试。", "The redirected repository uses a different proxy configuration. Set the remote to its final URL and try again.");
+pub const CREDENTIAL_NOT_CHALLENGED: UiMessage = UiMessage::new("domain.credential.not_challenged", "仓库允许匿名访问，未能验证所选凭据。请使用需要登录的仓库地址。", "This repository allows anonymous access. To verify the selected credential, use a repository that requires sign-in.");
+pub const GIT_WINHTTP_DIRECT_UNAVAILABLE: UiMessage = UiMessage::new("domain.proxy.winhttp_direct_unavailable", "无法确认 Windows 的 WinHTTP 默认代理已关闭，已阻止本机 Git 直连。请检查 WinHTTP 代理设置。", "Local Git cannot guarantee a direct connection. Check the default Windows WinHTTP proxy settings.");
 pub const USING_CUSTOM_PROXY: UiMessage = UiMessage::new("domain.using_custom_proxy", "使用自定义代理 {url}", "Using custom proxy {url}");
 pub const NO_PROXY: UiMessage = UiMessage::new("domain.no_proxy", "不使用代理", "No proxy");
 pub const USING_A_PROXY_FROM_GIT_CONFIGURATION_OR_ENVIRONMENT_VARIABLES: UiMessage = UiMessage::new("domain.using_a_proxy_from_git_configuration_or_environment_variables", "使用 Git 配置或环境变量代理", "Using a proxy from Git configuration or environment variables");
@@ -468,6 +487,22 @@ pub const FAILED_TO_PARSE_THE_UPDATE_MANIFEST: UiMessage = UiMessage::new("domai
 pub const FAILED_TO_DOWNLOAD_THE_UPDATE_MANIFEST: UiMessage = UiMessage::new("domain.failed_to_download_the_update_manifest", "更新清单下载失败（{source}）：{err}", "Failed to download the update manifest ({source}): {err}");
 pub const INVALID_PROXY_CONFIGURATION_UPDATE_REQUEST_CANCELLED: UiMessage = UiMessage::new("domain.invalid_proxy_configuration_update_request_cancelled", "代理配置无效，已取消更新请求：{err}", "Invalid proxy configuration; update request cancelled: {err}");
 pub const FAILED_TO_DOWNLOAD_THE_UPDATE_PACKAGE: UiMessage = UiMessage::new("domain.failed_to_download_the_update_package", "下载更新包失败（{url}）：{err}", "Failed to download the update package ({url}): {err}");
+pub const HTTP_INVALID_TARGET: UiMessage = UiMessage::new("domain.http.invalid_target", "请求地址无效，请使用不含登录信息的 HTTP 或 HTTPS 地址", "Invalid request URL. Use an HTTP or HTTPS URL without credentials.");
+pub const HTTP_INVALID_PROXY: UiMessage = UiMessage::new("domain.http.invalid_proxy", "无法解析代理地址，已取消请求", "Could not parse the proxy URL. The request was cancelled.");
+pub const HTTP_PROXY_FAILED: UiMessage = UiMessage::new("domain.http.proxy_failed", "通过代理下载失败，已停止下载（{reason}）", "Download through the proxy failed and was stopped ({reason}).");
+pub const HTTP_INVALID_REDIRECT: UiMessage = UiMessage::new("domain.http.invalid_redirect", "重定向无效或不安全，已停止请求", "The redirect was invalid or unsafe. The request was stopped.");
+pub const HTTP_BLOCKED_REDIRECT: UiMessage = UiMessage::new("domain.http.blocked_redirect", "为保护登录信息，已阻止跨源或会改变请求方法的重定向", "To protect credentials, a redirect to another origin or a different request method was blocked.");
+pub const HTTP_REDIRECT_LIMIT: UiMessage = UiMessage::new("domain.http.redirect_limit", "重定向次数过多，已停止请求", "Too many redirects. The request was stopped.");
+pub const NODE_DOWNLOAD_FAILED: UiMessage = UiMessage::new("domain.node.download_failed", "下载 Node 失败：{err}", "Failed to download Node: {err}");
+pub const NODE_DOWNLOAD_PROGRESS: UiMessage = UiMessage::new("domain.node.download_progress", "正在下载 Node：{size} MiB", "Downloading Node: {size} MiB");
+pub const NODE_DOWNLOAD_TOO_LARGE: UiMessage = UiMessage::new("domain.node.download_too_large", "Node 下载文件超过大小限制", "The Node download exceeds the size limit.");
+pub const NODE_DOWNLOAD_MISMATCH: UiMessage = UiMessage::new("domain.node.download_mismatch", "Node 下载校验失败，请重试", "Node download verification failed. Try again.");
+pub const MCP_PACKAGE_DOWNLOAD_FAILED: UiMessage = UiMessage::new("domain.mcp.package_download_failed", "下载 MCP 依赖 {name} 失败：{err}", "Failed to download MCP dependency {name}: {err}");
+pub const MCP_PACKAGE_MISSING_URL: UiMessage = UiMessage::new("domain.mcp.package_missing_url", "内置 MCP 依赖 {name} 缺少下载地址", "Built-in MCP dependency {name} has no download URL.");
+pub const MCP_PACKAGE_MISSING_INTEGRITY: UiMessage = UiMessage::new("domain.mcp.package_missing_integrity", "内置 MCP 依赖 {name} 缺少校验值", "Built-in MCP dependency {name} has no integrity hash.");
+pub const MCP_PACKAGE_INVALID_SOURCE: UiMessage = UiMessage::new("domain.mcp.package_invalid_source", "内置 MCP 依赖 {name} 来源或校验值格式无效", "Built-in MCP dependency {name} has an invalid source or integrity format.");
+pub const MCP_PACKAGE_TOO_LARGE: UiMessage = UiMessage::new("domain.mcp.package_too_large", "MCP 依赖 {name} 下载体积超过限制", "The download for MCP dependency {name} exceeds the size limit.");
+pub const MCP_PACKAGE_MISMATCH: UiMessage = UiMessage::new("domain.mcp.package_mismatch", "MCP 依赖 {name} 校验失败", "Verification of MCP dependency {name} failed.");
 pub const INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED: UiMessage = UiMessage::new("domain.invalid_update_package_size_bytes_limit_download_cancelled", "更新包体积异常（{content_length} 字节，上限 {MAX_DOWNLOAD_BYTES}），已取消下载", "Invalid update package size ({content_length} bytes; limit {MAX_DOWNLOAD_BYTES}); download cancelled");
 pub const UPDATE_PACKAGE_DOWNLOAD_EXCEEDED_THE_SIZE_LIMIT_BYTES_CANCELLED: UiMessage = UiMessage::new("domain.update_package_download_exceeded_the_size_limit_bytes_cancelled", "更新包下载超出体积上限（{MAX_DOWNLOAD_BYTES} 字节），已取消", "Update package download exceeded the size limit ({MAX_DOWNLOAD_BYTES} bytes); cancelled");
 pub const STABLE: UiMessage = UiMessage::new("domain.stable", "正式版", "Stable");
@@ -1176,6 +1211,25 @@ pub const ALL: &[UiMessage] = &[
     SAME_HOST,
     HTTPS_USERNAME_PAT,
     SSH_PRIVATE_KEY,
+    PROXY_UNAVAILABLE,
+    INVALID_PROXY_EXCLUSION,
+    INVALID_PROXY_ADDRESS,
+    INVALID_SOCKS_CREDENTIALS,
+    INVALID_PROXY_TARGET,
+    PROXY_EXCLUDED,
+    SYSTEM_PROXY_ROUTE,
+    INVALID_HTTP_PROXY_CREDENTIALS,
+    PROXY_CONNECT,
+    PROXY_AUTH,
+    PROXY_TUNNEL,
+    PROXY_TLS,
+    PROXY_REJECTED,
+    PROXY_TIMEOUT,
+    PROXY_DNS,
+    GIT_HTTP_FAILED,
+    GIT_PROXY_REDIRECT,
+    CREDENTIAL_NOT_CHALLENGED,
+    GIT_WINHTTP_DIRECT_UNAVAILABLE,
     USING_CUSTOM_PROXY,
     NO_PROXY,
     USING_A_PROXY_FROM_GIT_CONFIGURATION_OR_ENVIRONMENT_VARIABLES,
@@ -1191,6 +1245,22 @@ pub const ALL: &[UiMessage] = &[
     FAILED_TO_DOWNLOAD_THE_UPDATE_MANIFEST,
     INVALID_PROXY_CONFIGURATION_UPDATE_REQUEST_CANCELLED,
     FAILED_TO_DOWNLOAD_THE_UPDATE_PACKAGE,
+    HTTP_INVALID_TARGET,
+    HTTP_INVALID_PROXY,
+    HTTP_PROXY_FAILED,
+    HTTP_INVALID_REDIRECT,
+    HTTP_BLOCKED_REDIRECT,
+    HTTP_REDIRECT_LIMIT,
+    NODE_DOWNLOAD_FAILED,
+    NODE_DOWNLOAD_PROGRESS,
+    NODE_DOWNLOAD_TOO_LARGE,
+    NODE_DOWNLOAD_MISMATCH,
+    MCP_PACKAGE_DOWNLOAD_FAILED,
+    MCP_PACKAGE_MISSING_URL,
+    MCP_PACKAGE_MISSING_INTEGRITY,
+    MCP_PACKAGE_INVALID_SOURCE,
+    MCP_PACKAGE_TOO_LARGE,
+    MCP_PACKAGE_MISMATCH,
     INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED,
     UPDATE_PACKAGE_DOWNLOAD_EXCEEDED_THE_SIZE_LIMIT_BYTES_CANCELLED,
     STABLE,

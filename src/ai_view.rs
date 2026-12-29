@@ -33,8 +33,8 @@ impl RepositoryView {
     /// 公共 AI 思考弹窗执行器：一次性生成类请求的统一入口。
     ///
     /// 打开思维链流式弹窗后，在 Long 任务池执行 `task`；闭包收到
-    /// `(client, proxy_url, tx, on_delta)`——预建好的 ChatClient、当前
-    /// 代理 URL（业务需按段重建客户端时用）、UI 事件发送端（自定义进度
+    /// `(client, proxy_settings, tx, on_delta)`——预建好的 ChatClient、当前
+    /// 代理设置快照（按段重建客户端时用）、UI 事件发送端（自定义进度
     /// 事件）、以及 StreamDelta 转发回调（思维链/正文增量实时进弹窗）。
     /// 成功结果经调用方提供的 `emit_result` 组装事件回传（携带任务
     /// 身份），失败统一发共用 `AiRequestFailed`。任务完成或失败后事件
@@ -53,7 +53,7 @@ impl RepositoryView {
         R: Send + 'static,
         F: FnOnce(
                 ChatClient,
-                Option<String>,
+                khaslana::NetworkProxySettings,
                 &Sender<UiEvent>,
                 &mut dyn FnMut(StreamDelta),
             ) -> khaslana::Result<R>
@@ -98,9 +98,7 @@ impl RepositoryView {
         self.status = title.to_string();
 
         let settings = self.ai_settings.clone();
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target(&settings.normalized_base_url());
+        let proxy_settings = self.proxy_settings.clone();
         let tx = self.tx.clone();
         let task_tx = tx.clone();
         let output_language = self.ui_language;
@@ -110,7 +108,7 @@ impl RepositoryView {
             // loading 标志与弹窗）；这里补发共用失败事件精确复位（与 AI
             // 评审任务同一模式）。失败事件携带任务 id，只影响所属任务。
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let client = ChatClient::new(settings, proxy_url.clone());
+                let client = ChatClient::new(settings, proxy_settings.clone());
                 let mut forward = |delta: StreamDelta| {
                     let (content_delta, reasoning_delta) = match delta {
                         StreamDelta::Content(text) => (Some(text), String::new()),
@@ -125,7 +123,7 @@ impl RepositoryView {
                         },
                     );
                 };
-                task(client, proxy_url, &task_tx, &mut forward)
+                task(client, proxy_settings, &task_tx, &mut forward)
             }));
             let outcome = match outcome {
                 Ok(outcome) => outcome,
@@ -404,7 +402,7 @@ impl RepositoryView {
             &khaslana::ui_i18n::encode(messages::GENERATING_COMMIT_MESSAGE, &[]),
             crate::AiThinkingTaskKind::CommitMessage,
             move |task_id, message| crate::UiEvent::AiCommitMessageGenerated { task_id, tab_id, field_uid, message },
-            move |client, _proxy_url, _tx, on_delta| {
+            move |client, _proxy_settings, _tx, on_delta| {
                 let repo = khaslana::GitService::open_repository(&repo_path)?;
                 // 收集所有 staged 文件的 diff 文本。体积预算对齐评审 agent
                 // 的初始 diff 模式：大暂存（lockfile/vendored 目录）直接打满
@@ -544,7 +542,7 @@ impl RepositoryView {
                 path,
                 draft,
             },
-            move |_client, proxy_url, tx, on_delta| {
+            move |_client, proxy_settings, tx, on_delta| {
                 let path = task_path;
                 let repo = khaslana::GitService::open_repository(&repo_path)?;
                 let diff3_text =
@@ -592,7 +590,7 @@ impl RepositoryView {
                             khaslana::MERGE_CONTEXT_BUDGET_CHARS,
                         )
                     };
-                    let segment_client = ChatClient::new(base_settings.clone(), proxy_url.clone());
+                    let segment_client = ChatClient::new(base_settings.clone(), proxy_settings.clone());
                     let result =
                         segment_client.request_stream(&messages, &mut |delta| on_delta(delta))?;
                     let content = khaslana::validate_generated_content(
@@ -659,12 +657,12 @@ impl RepositoryView {
             return;
         }
         self.begin_global_test_busy(&khaslana::ui_i18n::encode(messages::TESTING_AI_CONNECTION, &[]));
-        let proxy_url = self.proxy_settings.proxy_url_for_target(&settings.normalized_base_url());
+        let proxy_settings = self.proxy_settings.clone();
         let tx = self.tx.clone();
         self.tasks.spawn(crate::TaskKind::Long, move || {
             // 外层调度器会捕获 panic，但 UI 仍需要一个带身份的事件来收尾。
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let client = ChatClient::new(settings, proxy_url);
+                let client = ChatClient::new(settings, proxy_settings);
                 let test_message = ChatMessage { role: ChatRole::User, content: khaslana::ai::prompt::text(languages.system, "请回复 OK", "Reply OK").into() };
                 client.request(&[test_message]).map_err(|err| err.display_in(languages.output)).and_then(|result| {
                     if result.content.trim().is_empty() {
@@ -752,9 +750,7 @@ impl RepositoryView {
 
         let settings = self.ai_settings.clone();
         let model = settings.model.clone();
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target(&settings.normalized_base_url());
+        let proxy_settings = self.proxy_settings.clone();
         let repo_path_string = repo_path.display().to_string();
         let file_count = self.browse.compare_files.len();
         let data_dir = khaslana::storage::active_data_dir();
@@ -777,7 +773,7 @@ impl RepositoryView {
             // 该代际的 AiReviewFailed 走常规失败通道精确复位。
             let panic_tx = tx.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let client = ChatClient::new(settings, proxy_url);
+                let client = ChatClient::new(settings, proxy_settings);
                 let tx = tx.clone();
                 // 完成事件由返回值统一发送（Generated/Failed/Cancelled）；
                 // lib 侧的 Done 事件忽略，避免双发。

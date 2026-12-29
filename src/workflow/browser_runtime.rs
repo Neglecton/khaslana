@@ -129,12 +129,84 @@ pub fn launch_command(data_dir: &Path) -> Result<(PathBuf, Vec<String>)> {
     ]))
 }
 
+/// 这里生成 Chromium 的参数，交给 MCP 的 browser.launchOptions.args 原样传入。
+/// Playwright 的 proxy 还会改写回环规则，并为 SOCKS5 禁止本地解析，导致排除的域名无法直连。
+pub(super) fn proxy_launch_args(server: &str, rules: Vec<String>) -> Result<Vec<String>> {
+    use crate::ai::messages::ai_error;
+    if server.contains('@') {
+        return Err(ai_error!("ai.extensions.a4fe93bc52ca", "浏览器 MCP 暂不支持需要账号密码的代理", "Browser MCP does not support proxies requiring credentials"));
+    }
+    ureq::Proxy::new(server).map_err(|err|
+        ai_error!("ai.extensions.501558bb33fb", "浏览器代理配置无效：{err}", "Invalid browser proxy configuration: {err}", "err" => err))?;
+    let invalid = || ai_error!("workflow.browser_proxy.invalid_endpoint",
+        "Edge 代理必须是单个有效的 HTTP、HTTPS 或 SOCKS5 代理地址",
+        "Edge requires a single valid HTTP, HTTPS, or SOCKS5 proxy address");
+    let url = url::Url::parse(server).map_err(|_| invalid())?;
+    let scheme = match url.scheme() {
+        // Chromium 的 SOCKS5 默认由代理解析目标域名，不识别 socks5h 这一拼写。
+        "socks5h" => "socks5",
+        scheme @ ("http" | "https" | "socks5") => scheme,
+        _ => return Err(invalid()),
+    };
+    // Chromium 把逗号、分号和等号当作代理列表语法，不能让地址夹带其它代理或直连回退。
+    let authority = &url[url::Position::BeforeHost..url::Position::BeforePath];
+    if !url.has_host() || url.port() == Some(0) || !matches!(url.path(), "" | "/")
+        || url.query().is_some() || url.fragment().is_some()
+        || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)) {
+        return Err(invalid());
+    }
+    // Chromium 从后往前匹配。先取消内置回环和链路本地例外，再允许用户精确加回。
+    let mut bypass = String::from("<-loopback>");
+    for rule in rules {
+        bypass.push(';');
+        if rule.parse::<std::net::Ipv6Addr>().is_ok() {
+            // IPv6 主机需要方括号，CIDR 中的 IPv6 网络地址则不加括号。
+            bypass.push_str(&format!("[{rule}]"));
+        } else {
+            bypass.push_str(&rule);
+        }
+    }
+    Ok(vec![format!("--proxy-server={scheme}://{authority}"), format!("--proxy-bypass-list={bypass}")])
+}
+
+pub(super) fn session_command(data_dir: &Path, output_dir: &Path, proxy_args: &[String])
+    -> Result<(tokio::process::Command, Option<tempfile::TempPath>)> {
+    let (node, mut args) = launch_command(data_dir)?;
+    let (config, proxy_file) = if proxy_args.is_empty() {
+        (direct_proxy_config(data_dir)?, None)
+    } else {
+        // 每次连接独占临时配置，不写入下载、快照或共享的直连配置。
+        let mut file = tempfile::Builder::new().prefix(".edge-proxy-").suffix(".json")
+            .tempfile_in(runtime_dir(data_dir))?;
+        let config = serde_json::json!({"browser": {"launchOptions": {"args": proxy_args}}});
+        file.write_all(config.to_string().as_bytes())?;
+        (file.path().to_path_buf(), Some(file.into_temp_path()))
+    };
+    args.extend(["--config".into(), config.to_string_lossy().into_owned(),
+        "--output-dir".into(), output_dir.to_string_lossy().into_owned()]);
+    let mut command = super::mcp_process::command(&node.to_string_lossy(), &args)?;
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "WS_PROXY", "WSS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "NPM_CONFIG_PROXY", "NPM_CONFIG_HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "NPM_CONFIG_ALL_PROXY",
+        "NPM_CONFIG_NOPROXY", "NPM_CONFIG_NO_PROXY"] {
+        command.env_remove(name).env_remove(name.to_ascii_lowercase());
+    }
+    for name in ["NODE_USE_ENV_PROXY", "PLAYWRIGHT_MCP_CONFIG", "PLAYWRIGHT_MCP_BROWSER",
+        "PLAYWRIGHT_MCP_PROXY_SERVER", "PLAYWRIGHT_MCP_PROXY_BYPASS",
+        "PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK", "PLAYWRIGHT_MCP_CDP_ENDPOINT",
+        "PLAYWRIGHT_MCP_ENDPOINT", "PLAYWRIGHT_MCP_EXTENSION", "PLAYWRIGHT_MCP_EXECUTABLE_PATH"] {
+        command.env_remove(name);
+    }
+    Ok((command, proxy_file))
+}
+
 pub fn direct_proxy_config(data_dir: &Path) -> Result<PathBuf> {
     const CONTENT: &str = r#"{"browser":{"launchOptions":{"args":["--no-proxy-server"]}}}"#;
     let path = runtime_dir(data_dir).join("direct-browser.json");
     match fs::read_to_string(&path) {
         Ok(content) if content == CONTENT => return Ok(path),
-        Ok(_) => return Err(GitError::Message("浏览器 MCP 直连配置已被修改，请检查数据目录".into())),
+        Ok(_) => return Err(crate::ai::messages::ai_error!("workflow.browser_proxy.modified_direct_config",
+            "浏览器 MCP 直连配置已被修改，请检查数据目录",
+            "The browser MCP direct connection configuration has been modified. Check the data directory.")),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
         Err(err) => return Err(err.into()),
     }
@@ -290,16 +362,16 @@ fn download_managed_node(data_dir: &Path, proxy_settings: &NetworkProxySettings,
 
 fn download_node_archive(path: &Path, proxy_settings: &NetworkProxySettings,
     progress: &impl Fn(String)) -> Result<()> {
-    let proxy_url = proxy_settings.proxy_url_for_target(NODE_ARCHIVE_URL);
-    let proxy = proxy_url.as_deref().map(ureq::Proxy::new).transpose()
-        .map_err(|err| GitError::Message(format!("代理配置无效，已取消 Node 下载：{err}")))?;
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(120)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
-        .proxy(proxy).build().new_agent();
-    let response = agent.get(NODE_ARCHIVE_URL).call()
-        .map_err(|err| GitError::Message(format!("下载 Node 失败：{err}")))?;
+    use crate::proxy::http::{self, RequestError};
+    use crate::types::domain_ui_resources as messages;
+    use crate::ui_i18n::{LocalizedMessage, encode};
+    let response = http::download(proxy_settings, NODE_ARCHIVE_URL, Duration::from_secs(120))
+        .map_err(|error| match error {
+            RequestError::Policy(error) => error,
+            RequestError::Transport(error) => GitError::Localized(LocalizedMessage::new(
+                messages::NODE_DOWNLOAD_FAILED, &[("err", &http::safe_error(&error))],
+            )),
+        })?;
     let mut reader = response.into_body().into_reader();
     let mut file = File::create(path)?;
     let mut hash = Sha256::new();
@@ -311,18 +383,18 @@ fn download_node_archive(path: &Path, proxy_settings: &NetworkProxySettings,
         if read == 0 { break; }
         count += read as u64;
         if count > MAX_NODE_ARCHIVE_BYTES {
-            return Err(GitError::Message("Node 下载文件超过大小限制".into()));
+            return Err(GitError::Localized(LocalizedMessage::new(messages::NODE_DOWNLOAD_TOO_LARGE, &[])));
         }
         file.write_all(&buffer[..read])?;
         hash.update(&buffer[..read]);
         if count - last_report >= 2 * 1024 * 1024 {
-            progress(format!("正在下载 Node：{} MiB", count / 1024 / 1024));
+            progress(encode(messages::NODE_DOWNLOAD_PROGRESS, &[("size", &(count / 1024 / 1024).to_string())]));
             last_report = count;
         }
     }
     let digest = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     if digest != NODE_ARCHIVE_SHA256 {
-        return Err(GitError::Message("Node 下载校验失败，请重试".into()));
+        return Err(GitError::Localized(LocalizedMessage::new(messages::NODE_DOWNLOAD_MISMATCH, &[])));
     }
     Ok(())
 }
@@ -368,23 +440,22 @@ fn install_mcp(data_dir: &Path, proxy_settings: &NetworkProxySettings,
 
 fn install_locked_package(stage: &Path, name: &str, package: &LockedPackage,
     proxy_settings: &NetworkProxySettings) -> Result<()> {
-    let url = package.resolved.as_deref().ok_or_else(||
-        GitError::Message(format!("内置 MCP 依赖 {name} 缺少下载地址")))?;
-    let integrity = package.integrity.as_deref().ok_or_else(||
-        GitError::Message(format!("内置 MCP 依赖 {name} 缺少校验值")))?;
+    use crate::proxy::http::{self, RequestError};
+    use crate::types::domain_ui_resources as messages;
+    use crate::ui_i18n::LocalizedMessage;
+    let package_error = |message| GitError::Localized(LocalizedMessage::new(message, &[("name", name)]));
+    let url = package.resolved.as_deref().ok_or_else(|| package_error(messages::MCP_PACKAGE_MISSING_URL))?;
+    let integrity = package.integrity.as_deref().ok_or_else(|| package_error(messages::MCP_PACKAGE_MISSING_INTEGRITY))?;
     if !url.starts_with("https://registry.npmjs.org/") || !integrity.starts_with("sha512-") {
-        return Err(GitError::Message(format!("内置 MCP 依赖 {name} 来源无效")));
+        return Err(package_error(messages::MCP_PACKAGE_INVALID_SOURCE));
     }
-    let proxy_url = proxy_settings.proxy_url_for_target(url);
-    let proxy = proxy_url.as_deref().map(ureq::Proxy::new).transpose()
-        .map_err(|err| GitError::Message(format!("代理配置无效，已取消 MCP 下载：{err}")))?;
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(120)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
-        .proxy(proxy).build().new_agent();
-    let response = agent.get(url).call()
-        .map_err(|err| GitError::Message(format!("下载 MCP 依赖 {name} 失败：{err}")))?;
+    let response = http::download(proxy_settings, url, Duration::from_secs(120))
+        .map_err(|error| match error {
+            RequestError::Policy(error) => error,
+            RequestError::Transport(error) => GitError::Localized(LocalizedMessage::new(
+                messages::MCP_PACKAGE_DOWNLOAD_FAILED, &[("name", name), ("err", &http::safe_error(&error))],
+            )),
+        })?;
     let archive_path = stage.join(format!("{}.tgz", name.replace('/', "-")));
     let mut reader = response.into_body().into_reader();
     let mut file = File::create(&archive_path)?;
@@ -396,14 +467,14 @@ fn install_locked_package(stage: &Path, name: &str, package: &LockedPackage,
         if read == 0 { break; }
         count += read as u64;
         if count > MAX_PACKAGE_BYTES {
-            return Err(GitError::Message(format!("MCP 依赖 {name} 下载体积超过限制")));
+            return Err(package_error(messages::MCP_PACKAGE_TOO_LARGE));
         }
         file.write_all(&buffer[..read])?;
         hash.update(&buffer[..read]);
     }
     drop(file);
     if STANDARD.encode(hash.finalize()) != integrity.trim_start_matches("sha512-") {
-        return Err(GitError::Message(format!("MCP 依赖 {name} 校验失败")));
+        return Err(package_error(messages::MCP_PACKAGE_MISMATCH));
     }
     let output_root = stage.join("node_modules").join(name);
     let mut archive = tar::Archive::new(GzDecoder::new(File::open(&archive_path)?));

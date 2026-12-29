@@ -86,6 +86,11 @@ impl Drop for RepositorySearchCatalog {
     }
 }
 
+/// 仅接收本机 tab 路径和本机最近仓库。远程标识带 NUL，空快照路径也不能解析为当前目录。
+pub(super) fn is_local_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && !path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
 /// 与仓库切换器采用同一身份规则；已打开和重复记录均不重复扫描。
 pub(super) fn unopened_repository_paths(
     open: impl IntoIterator<Item = PathBuf>,
@@ -93,11 +98,12 @@ pub(super) fn unopened_repository_paths(
 ) -> Vec<PathBuf> {
     let mut seen: HashSet<_> = open
         .into_iter()
+        .filter(|path| is_local_path(path))
         .map(|path| normalize_repo_path(&path))
         .collect();
     recent
         .into_iter()
-        .filter(|path| seen.insert(normalize_repo_path(path)))
+        .filter(|path| is_local_path(path) && seen.insert(normalize_repo_path(path)))
         .collect()
 }
 
@@ -127,8 +133,8 @@ pub(super) fn saved_repository_entries(repo: &SavedRepositorySearch) -> Vec<Sear
     let repository = &mut entries[0];
     let name = repository.title.clone();
     if let Some(Err(error)) = &repo.branches {
-        repository.disabled_reason = Some(khaslana::ui_i18n::text(messages::REPOSITORY_DIRECTORY_UNAVAILABLE_CANNOT_READ_BRANCHES));
-        repository.subtitle = format!("{} · {error}", repo.path.display());
+        repository.disabled_reason = Some(messages::REPOSITORY_DIRECTORY_UNAVAILABLE_CANNOT_READ_BRANCHES);
+        repository.subtitle = format!("{} · {}", repo.path.display(), khaslana::ui_i18n::resolve(error));
     }
     if let Some(Ok(branches)) = &repo.branches {
         for branch in branches {
@@ -157,6 +163,12 @@ pub(super) fn read_repository_branches(
     service: &GitService,
     path: &Path,
 ) -> Result<Vec<BranchInfo>, String> {
+    if !is_local_path(path) {
+        return Err(khaslana::ui_i18n::encode(
+            messages::REPOSITORY_DIRECTORY_UNAVAILABLE_CANNOT_READ_BRANCHES,
+            &[],
+        ));
+    }
     let repo = GitService::open_repository(path).map_err(|error| error.to_string())?;
     service.branches(&repo).map_err(|error| error.to_string())
 }
@@ -214,11 +226,15 @@ impl RepositoryView {
         let catalog = RepositorySearchCatalog::new(self.code_search_request_seq, paths.clone());
         let request_id = catalog.request_id;
         let cancelled = catalog.cancelled.clone();
-        let service = self.service_for_tab(self.active_tab_id().unwrap_or(crate::RepoTabId(0)));
         let tx = self.tx.clone();
         if !paths.is_empty() {
             // 至多一个扫描任务串行读取，避免所有最近仓库占满短任务池。
             self.tasks.spawn(TaskKind::Long, move || {
+                // 只枚举本机引用，不借用当前（可能为远程）tab 的凭据与进度回调。
+                let service = GitService::new(
+                    Arc::new(khaslana::PromptCredentialProvider::memory_only(|_| Ok(None))),
+                    Arc::new(khaslana::NoopProgress),
+                );
                 for path in paths {
                     if cancelled.load(Ordering::Relaxed) {
                         break;
@@ -294,6 +310,8 @@ impl RepositoryView {
         cx: &mut Context<Self>,
     ) {
         let is_active = self.active_tab_id() == Some(tab_id)
+            && !self.is_remote_workspace()
+            && self.repo_path.as_deref().is_some_and(is_local_path)
             && self.top_overlay_kind() == crate::TopOverlayKind::None;
         let Some(tab) = self.tab_mut(tab_id) else {
             return;

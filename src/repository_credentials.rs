@@ -31,6 +31,7 @@ impl RepositoryView {
                 .map(|remote| remote.url.clone())
         });
         self.reset_credential_form();
+        self.scroll_handle("credential-form-fields").set_offset(gpui::Point::default());
         if let Some(url) = suggested_remote_url {
             self.credential_remote_url.set_value(url.clone());
             let mode = credential_form_mode_for_request(&CredentialRequest {
@@ -57,8 +58,7 @@ impl RepositoryView {
 
     fn reset_credential_form(&mut self) {
         // 托管密钥路径的异步选择不能回填后来打开的另一个凭据表单。
-        self.ssh_ui.generated_passphrase = None;
-        self.ssh_ui.generation = self.ssh_ui.generation.wrapping_add(1);
+        self.ssh_ui.reset_credential_key();
         if self.ssh_credential_discovery.loading {
             // 关闭表单后忽略尚未完成的扫描结果，避免异步结果覆盖其他界面状态。
             self.ssh_credential_discovery.request_id = self
@@ -94,13 +94,18 @@ impl RepositoryView {
 
     pub(crate) fn close_credential_form(&mut self) {
         self.reset_credential_form();
-        self.open_credential_manager();
+        // 弹窗没有切换底层设置页，取消时直接恢复来源页和 Kit 搜索、滚动状态。
+        self.active_dialog = None;
+        self.request_overlay_focus_restore();
         self.last_error = None;
         self.feedbacks
             .retain(|feedback| feedback.kind != AppToastKind::Error);
     }
 
     pub(crate) fn set_credential_form_mode(&mut self, mode: CredentialFormMode) {
+        if mode != self.credential_form_mode {
+            self.ssh_ui.cancel_key_request();
+        }
         self.credential_form_mode = mode;
         self.last_error = None;
         if mode == CredentialFormMode::Ssh {
@@ -124,6 +129,10 @@ impl RepositoryView {
     }
 
     fn discover_ssh_credentials_if_needed(&mut self) {
+        // 从 SSH 管理页进入时复用已有列表，其他入口进入 SSH 模式时再加载。
+        if self.settings_center != Some(SettingsCategory::Ssh) {
+            self.reload_ssh_key_list();
+        }
         if self.ssh_credential_discovery.result.is_none() && !self.ssh_credential_discovery.loading
         {
             self.discover_ssh_credentials();
@@ -160,8 +169,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn use_discovered_ssh_agent(&mut self) {
-        self.ssh_ui.generated_passphrase = None;
-        self.ssh_ui.generation = self.ssh_ui.generation.wrapping_add(1);
+        self.ssh_ui.reset_credential_key();
         self.credential_use_ssh_agent = true;
         self.credential_key_path.clear();
         self.credential_passphrase.clear();
@@ -175,19 +183,24 @@ impl RepositoryView {
     }
 
     pub(crate) fn use_discovered_ssh_key(&mut self, path: PathBuf) {
-        self.ssh_ui.generation = self.ssh_ui.generation.wrapping_add(1);
-        if self.credential_key_path.value.trim() != path.to_string_lossy() {
+        self.apply_credential_key_path(path, None);
+    }
+
+    pub(crate) fn apply_credential_key_path(&mut self, path: PathBuf, managed_name: Option<String>) {
+        self.ssh_ui.reset_credential_key();
+        if Path::new(self.credential_key_path.value.trim()) != path {
             self.credential_passphrase.clear();
         }
         self.credential_use_ssh_agent = false;
-        self.credential_key_path
-            .set_value(path.display().to_string());
-        if (self.credential_display_name.value.trim().is_empty()
-            || self.credential_display_name.value == "本机 SSH Agent")
-            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        self.credential_key_path.set_value(path.display().to_string());
+        if self.credential_display_name.value.trim().is_empty()
+            || (managed_name.is_none() && self.credential_display_name.value == "本机 SSH Agent")
         {
-            self.credential_display_name
-                .set_value(format!("SSH · {name}"));
+            if let Some(name) = managed_name {
+                self.credential_display_name.set_value(name);
+            } else if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                self.credential_display_name.set_value(format!("SSH · {name}"));
+            }
         }
         self.status = khaslana::ui_i18n::encode(messages::SSH_PRIVATE_KEY_SELECTED, &[("arg0", &(path.display()).to_string())]);
         self.last_error = None;
@@ -231,14 +244,12 @@ impl RepositoryView {
         }
         let (request_id, cancel) = self.begin_oauth_login(OAuthProvider::Github);
         self.status = khaslana::ui_i18n::encode(messages::REQUESTING_A_GITHUB_DEVICE_CODE, &[]);
-        // 复用全局代理设置，与 AI/更新等网络请求保持一致。
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target("https://github.com/");
+        // 设备授权和用户 API 的主机不同，后台按每次请求的目标选路。
+        let proxy_settings = self.proxy_settings.clone();
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
             // 1. 请求设备码。
-            let device = match oauth::request_device_code(proxy_url.clone()) {
+            let device = match oauth::request_device_code(&proxy_settings, &cancel) {
                 Ok(d) => d,
                 Err(error) => {
                     send_ui_event(&tx, UiEvent::OAuthLoginFailed { request_id, error });
@@ -261,7 +272,7 @@ impl RepositoryView {
             );
             // 2. 轮询令牌（取消由 UI 通过 cancel 标记触发）。
             match oauth::poll_for_token(
-                proxy_url.clone(),
+                &proxy_settings,
                 device_code,
                 interval,
                 expires_in,
@@ -269,7 +280,7 @@ impl RepositoryView {
             ) {
                 Ok(token) => {
                     // 3. 用令牌换取登录名，作为 git 认证用户名。令牌不写日志。
-                    match oauth::fetch_login(proxy_url, &token) {
+                    match oauth::fetch_login(&proxy_settings, &token, &cancel) {
                         Ok(username) => send_ui_event(
                             &tx,
                             UiEvent::OAuthLoginSucceeded {
@@ -301,12 +312,10 @@ impl RepositoryView {
         }
         let (request_id, cancel) = self.begin_oauth_login(OAuthProvider::Gitee);
         self.status = khaslana::ui_i18n::encode(messages::WAITING_FOR_GITEE_AUTHORIZATION_IN_THE_BROWSER, &[]);
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target("https://gitee.com/");
+        let proxy_settings = self.proxy_settings.clone();
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
-            let result = oauth::gitee_run_code_flow(proxy_url, cancel.as_ref(), |url| {
+            let result = oauth::gitee_run_code_flow(&proxy_settings, cancel.as_ref(), |url| {
                 // 本地回调监听已就绪，通知 UI 打开浏览器（验证码仅 GitHub 有，Gitee 为 None）。
                 send_ui_event(
                     &tx,
@@ -347,6 +356,8 @@ impl RepositoryView {
     }
 
     pub(crate) fn save_credential_form(&mut self) {
+        // Enter 和按钮共用此入口，路径确认前不能误提交上一次的密钥。
+        if self.ssh_ui.credential_key_pending() { return; }
         let url = self.credential_remote_url.value.trim().to_string();
         if url.is_empty() {
             self.last_error = Some(khaslana::ui_i18n::encode(messages::ENTER_A_REMOTE_URL, &[]));
@@ -430,17 +441,19 @@ impl RepositoryView {
             operation_id: None,
         };
         match self.credential_store.save_record(&request, &credential) {
-            Ok(record) => {
-                self.reset_credential_form();
-                self.open_credential_manager();
-                self.last_error = None;
-                self.reload_credential_records(khaslana::ui_i18n::encode(messages::CREDENTIAL_ADDED, &[]));
-                self.pending_gitee_refresh_record = Some(record.id);
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
+            Ok(record) => self.credential_form_saved(record.id),
+            Err(err) => self.last_error = Some(err.to_string()),
         }
+    }
+
+    pub(crate) fn credential_form_saved(&mut self, record_id: String) {
+        self.close_credential_form();
+        // 仅保存成功后定位到凭据页，沿用选页时的列表刷新，避免重复加载。
+        self.select_settings_category(SettingsCategory::Credentials);
+        if self.last_error.is_none() {
+            self.status = khaslana::ui_i18n::encode(messages::CREDENTIAL_ADDED, &[]);
+        }
+        self.pending_gitee_refresh_record = Some(record_id);
     }
 
     pub(crate) fn open_remote_manager(&mut self) {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use encoding_rs::{BIG5, Encoding, GB18030, UTF_8};
 use git2::build::CheckoutBuilder;
 use git2::{
     BranchType, CherrypickOptions, Cred, CredentialType, Delta, DiffFormat, DiffOptions, ErrorCode,
-    FetchOptions, FetchPrune, IndexAddOption, ProxyOptions, PushOptions, Reference,
+    IndexAddOption, Reference,
     RemoteCallbacks, Repository, ResetType, RevertOptions, Signature, Sort, Status, StatusOptions,
 };
 
@@ -46,6 +46,7 @@ mod partial_stage;
 mod rebase;
 mod recovery;
 mod reflog;
+pub mod remote_workspace;
 mod search;
 mod stash;
 mod submodule;
@@ -280,9 +281,10 @@ pub struct GitService {
     credential_provider: Arc<dyn CredentialProvider>,
     host_trust_provider: Arc<dyn crate::ssh_host_trust::HostTrustProvider>,
     progress: Arc<dyn ProgressEmitter>,
-    remote_context: Arc<Mutex<Option<RemoteOperationContext>>>,
+    remote_context: Option<RemoteOperationContext>,
     next_remote_operation_id: Arc<AtomicU64>,
-    proxy_settings: Arc<Mutex<NetworkProxySettings>>,
+    // 每个任务持有不可变配置快照，测试草稿不会修改其他克隆或在锁出错时回退直连。
+    proxy_settings: Arc<NetworkProxySettings>,
     /// 协作式取消标记：传输进度回调检查它决定是否中止 libgit2 操作。
     /// 默认恒 false；仅克隆等需要用户取消的操作经 `with_cancel_flag` 注入。
     cancelled: Arc<AtomicBool>,
@@ -315,18 +317,6 @@ struct RemoteOperationContext {
     operation_id: u64,
 }
 
-pub(crate) struct RemoteContextGuard {
-    context: Arc<Mutex<Option<RemoteOperationContext>>>,
-}
-
-impl Drop for RemoteContextGuard {
-    fn drop(&mut self) {
-        if let Ok(mut context) = self.context.lock() {
-            *context = None;
-        }
-    }
-}
-
 impl GitService {
     pub fn new(
         credential_provider: Arc<dyn CredentialProvider>,
@@ -336,9 +326,9 @@ impl GitService {
             credential_provider,
             host_trust_provider: Arc::new(crate::ssh_host_trust::RejectHostTrust),
             progress,
-            remote_context: Arc::new(Mutex::new(None)),
+            remote_context: None,
             next_remote_operation_id: Arc::new(AtomicU64::new(1)),
-            proxy_settings: Arc::new(Mutex::new(NetworkProxySettings::default())),
+            proxy_settings: Arc::new(NetworkProxySettings::default()),
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -357,10 +347,8 @@ impl GitService {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    pub fn with_proxy_settings(self, proxy_settings: NetworkProxySettings) -> Self {
-        if let Ok(mut current) = self.proxy_settings.lock() {
-            *current = proxy_settings;
-        }
+    pub fn with_proxy_settings(mut self, proxy_settings: NetworkProxySettings) -> Self {
+        self.proxy_settings = Arc::new(proxy_settings);
         self
     }
 
@@ -828,19 +816,13 @@ impl GitService {
         self.snapshot_after_operation(repo)
     }
 
-    pub fn test_proxy(&self, repo: &Repository, remote: &RemoteName) -> Result<()> {
-        let _remote_context = self.set_remote_context(repo, remote);
-        let mut remote_handle = repo.find_remote(&remote.0)?;
+    pub fn test_proxy(&self, repo: &Repository, remote: &RemoteName) -> Result<String> {
+        let remote_handle = repo.find_remote(&remote.0)?;
         transport::check_source(repo, remote_handle.url()?)?;
-        let remote_url = remote_fetch_url(&remote_handle);
-        let proxy_options = self.proxy_options_for_remote(remote_url.as_deref())?;
-        let connection = remote_handle.connect_auth(
-            git2::Direction::Fetch,
-            Some(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref())),
-            proxy_options,
-        )?;
-        connection.list()?;
-        Ok(())
+        self.for_remote(repo, &remote.0).probe_fetch(remote_handle, Some(repo), |remote, route| {
+            remote.list()?;
+            route.describe(&self.proxy_settings, remote.url()?)
+        })
     }
 
     fn fetch_remote_refs(&self, repo: &mut Repository, remote: &RemoteName) -> Result<()> {
@@ -868,21 +850,11 @@ impl GitService {
         remote: &RemoteName,
         refspecs: &[&str],
     ) -> Result<()> {
-        let _remote_context = self.set_remote_context(repo, remote);
-        let mut remote_handle = repo.find_remote(&remote.0)?;
-        let mut options = FetchOptions::new();
+        let remote_handle = repo.find_remote(&remote.0)?;
         transport::check_source(repo, remote_handle.url()?)?;
-        let remote_url = remote_fetch_url(&remote_handle);
-        options.remote_callbacks(self.remote_callbacks_for_url(Some(repo), remote_url.as_deref()));
-        self.apply_fetch_proxy(&mut options, remote_url.as_deref())?;
-        // 同步清理当前 refspec 范围内已删除的远端跟踪分支，避免继续显示过期的拉取/推送状态；
-        // 传入单分支 refspec 时，libgit2 只会检查该分支的本地跟踪引用，不会误删其他分支。
-        options.prune(FetchPrune::On);
-        let result = remote_handle.fetch(refspecs, Some(&mut options), Some("khaslana fetch"));
-        drop(remote_handle);
-        drop(options);
-        result.map_err(transport::transfer_error)?;
-        Ok(())
+        // 只清理当前 refspec 范围内已删除的跟踪分支，单分支获取不影响其他分支。
+        self.for_remote(repo, &remote.0)
+            .fetch_on_route(Some(repo), remote_handle, refspecs, Some("khaslana fetch"), true)
     }
 
     /// 解析 `pull(repo, remote)` 实际要从该 `remote` 拉取的远端分支名：
@@ -2729,93 +2701,32 @@ impl GitService {
             .transpose()
     }
 
-    fn set_remote_context(&self, repo: &Repository, remote: &RemoteName) -> RemoteContextGuard {
-        let repo_path = repo.path().parent().map(Path::to_path_buf);
-        if let (Some(repo_path), Ok(mut context)) = (repo_path, self.remote_context.lock()) {
-            let operation_id = self
-                .next_remote_operation_id
-                .fetch_add(1, Ordering::Relaxed);
-            *context = Some(RemoteOperationContext {
-                repo_path,
-                remote_name: remote.0.clone(),
-                operation_id,
-            });
-        }
-        RemoteContextGuard {
-            context: self.remote_context.clone(),
+    // 同一操作的探测、传输和认证重试共用这份身份。并发操作只共享编号分配器，
+    // 不能在另一个仓库的凭据回调执行前覆盖或清空它的绑定。
+    fn for_remote(&self, repo: &Repository, name: &str) -> Self {
+        Self {
+            remote_context: Some(RemoteOperationContext {
+                repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_owned(),
+                remote_name: name.to_owned(),
+                operation_id: self.next_remote_operation_id.fetch_add(1, Ordering::Relaxed),
+            }),
+            ..self.clone()
         }
     }
 
-    pub(crate) fn set_submodule_context(
-        &self,
-        repo: &Repository,
-        name: &str,
-    ) -> RemoteContextGuard {
-        let repo_path = repo.path().parent().map(Path::to_path_buf);
-        if let (Some(repo_path), Ok(mut context)) = (repo_path, self.remote_context.lock()) {
-            let operation_id = self
-                .next_remote_operation_id
-                .fetch_add(1, Ordering::Relaxed);
-            *context = Some(RemoteOperationContext {
-                repo_path,
-                remote_name: name.to_string(),
-                operation_id,
-            });
-        }
-        RemoteContextGuard {
-            context: self.remote_context.clone(),
-        }
-    }
-
-    fn proxy_settings(&self) -> NetworkProxySettings {
-        self.proxy_settings
-            .lock()
-            .map(|settings| settings.clone())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn apply_fetch_proxy<'a>(
-        &self,
-        options: &mut FetchOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        let settings = self.proxy_settings();
-        crate::ssh_host_trust::ensure_supported_proxy(&settings, remote_url)?;
-        settings.apply_to_fetch_options(options, remote_url)
-    }
-
-    pub(crate) fn proxy_options_for_remote<'a>(
-        &self,
-        remote_url: Option<&str>,
-    ) -> Result<Option<ProxyOptions<'a>>> {
-        let settings = self.proxy_settings();
-        crate::ssh_host_trust::ensure_supported_proxy(&settings, remote_url)?;
-        settings.proxy_options_for_remote(remote_url)
-    }
-
-    fn apply_push_proxy<'a>(
-        &self,
-        options: &mut PushOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        let settings = self.proxy_settings();
-        crate::ssh_host_trust::ensure_supported_proxy(&settings, remote_url)?;
-        settings.apply_to_push_options(options, remote_url)
-    }
-
-    pub(crate) fn remote_callbacks_for_url<'a>(
+    fn remote_callbacks_for_url<'a>(
         &'a self,
         repo: Option<&'a Repository>,
-        remote_url: Option<&str>,
+        remote_url: &str,
     ) -> RemoteCallbacks<'a> {
         let provider = self.credential_provider.clone();
         let progress = self.progress.clone();
         let config = repo.and_then(|repo| repo.config().ok());
-        let remote_context = self.remote_context.clone();
+        let remote_context = self.remote_context.as_ref();
         let cancelled = self.cancelled.clone();
 
         let mut callbacks = RemoteCallbacks::new();
-        crate::ssh_host_trust::install_certificate_check(&mut callbacks, remote_url, self.host_trust_provider.clone());
+        crate::ssh_host_trust::install_certificate_check(&mut callbacks, Some(remote_url), self.host_trust_provider.clone());
         let mut transfer_tracker = TransferProgressTracker::new(TRANSFER_PROGRESS_MIN_INTERVAL);
         callbacks.transfer_progress(move |stats| {
             if let Some(message) = transfer_tracker.update(
@@ -2834,24 +2745,18 @@ impl GitService {
                     });
                 }
             }
-            // 返回 false 让 libgit2 中止传输；取消只在进度回调检查点生效，
-            // 卡在建立连接阶段时需等连接超时或开始传输后才能中止。
+            // 代理握手与等待首包另有取消检查。这里也要中止 libgit2 的包处理。
             !cancelled.load(Ordering::Relaxed)
         });
 
-        let provider_for_credentials = provider;
         callbacks.credentials(move |url, username_from_url, allowed_types| {
-            let context = remote_context
-                .lock()
-                .ok()
-                .and_then(|context| context.clone());
             credential_for_remote(
                 config.as_ref(),
-                provider_for_credentials.as_ref(),
+                provider.as_ref(),
                 url,
                 username_from_url,
                 allowed_types,
-                context,
+                remote_context,
             )
         });
 
@@ -3058,10 +2963,6 @@ fn validate_remote_url(url: &str) -> Result<()> {
         return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::REMOTE_URL_CANNOT_BE_EMPTY, &[])));
     }
     Ok(())
-}
-
-fn remote_fetch_url(remote: &git2::Remote<'_>) -> Option<String> {
-    remote.url().ok().map(str::to_string)
 }
 
 fn remote_branch_name_parts(name: &str) -> Result<(&str, &str)> {
@@ -3290,19 +3191,22 @@ fn credential_for_remote(
     url: &str,
     username_from_url: Option<&str>,
     allowed_types: CredentialType,
-    context: Option<RemoteOperationContext>,
+    context: Option<&RemoteOperationContext>,
 ) -> std::result::Result<Cred, git2::Error> {
     let request = CredentialRequest {
-        url: url.to_string(),
+        url: crate::credentials::credential_request_url(url),
         username_from_url: username_from_url.map(str::to_string),
         allowed_types,
-        repo_path: context.as_ref().map(|context| context.repo_path.clone()),
-        remote_name: context.as_ref().map(|context| context.remote_name.clone()),
+        repo_path: context.map(|context| context.repo_path.clone()),
+        remote_name: context.map(|context| context.remote_name.clone()),
         operation_id: context.map(|context| context.operation_id),
     };
     match provider.credential_for(request.clone()) {
         Ok(Some(credential)) => to_git_credential(&request, credential),
-        Ok(None) => Err(git2::Error::from_str(&crate::ui_i18n::format(domain_ui_resources::AUTHENTICATION_IS_REQUIRED_TO_ACCESS, &[("url", &format!("{}", url))]))),
+        Ok(None) => Err(git2::Error::from_str(&crate::ui_i18n::format(
+            domain_ui_resources::AUTHENTICATION_IS_REQUIRED_TO_ACCESS,
+            &[("url", &crate::credentials::display_remote_url(url))],
+        ))),
         Err(err) => Err(git2::Error::from_str(&err.to_string())),
     }
 }

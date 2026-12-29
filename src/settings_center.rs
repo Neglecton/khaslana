@@ -42,8 +42,9 @@ use crate::{RepositoryView, SettingsCategory, ui::theme::{self as ui_theme, rgb}
 
 /// 设置中心分类的固定顺序：侧栏与 `Settings` 页码共用这一份，
 /// 增删分类必须同步 `page_index` 的映射语义（按位置查找）。
-pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 10 + cfg!(windows) as usize] = [
+pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 11 + cfg!(windows) as usize] = [
     SettingsCategory::Credentials,
+    SettingsCategory::Ssh,
     SettingsCategory::GitConfig,
     SettingsCategory::Proxy,
     SettingsCategory::Ai,
@@ -61,6 +62,7 @@ pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 10 + cfg!(windows) 
 pub(crate) fn category_icon(category: SettingsCategory) -> IconName {
     match category {
         SettingsCategory::Credentials => IconName::KeyRound,
+        SettingsCategory::Ssh => IconName::ShieldCheck,
         SettingsCategory::GitConfig => IconName::GitBranch,
         SettingsCategory::Proxy => IconName::Network,
         SettingsCategory::Ai => IconName::Sparkles,
@@ -283,6 +285,10 @@ pub(crate) fn settings_pane_meta(category: SettingsCategory) -> SettingsPaneMeta
             title: khaslana::ui_i18n::text(crate::main_ui_resources::CREDENTIALS),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::CREDENTIALS_DESCRIPTION),
         },
+        SettingsCategory::Ssh => SettingsPaneMeta {
+            title: khaslana::ui_i18n::text(crate::main_ui_resources::SSH),
+            description: khaslana::ui_i18n::text(crate::main_ui_resources::SSH_DESCRIPTION),
+        },
         SettingsCategory::GitConfig => SettingsPaneMeta {
             title: khaslana::ui_i18n::text(crate::main_ui_resources::GIT_CONFIG),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::GIT_CONFIG_DESCRIPTION),
@@ -423,6 +429,7 @@ impl RepositoryView {
     ) -> Vec<SettingGroup> {
         match category {
             SettingsCategory::Credentials => self.settings_credentials_groups(cx),
+            SettingsCategory::Ssh => self.settings_ssh_groups(cx),
             SettingsCategory::GitConfig => self.settings_git_config_groups(window, cx),
             SettingsCategory::Proxy => self.settings_proxy_groups(window, cx),
             SettingsCategory::Ai => {

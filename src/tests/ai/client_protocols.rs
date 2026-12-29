@@ -249,8 +249,40 @@ fn http_status_and_proxy_errors_keep_existing_retry_policy() {
             assert_eq!(client.request_agent(&user(), &[], 100).unwrap_err().retryable(), retryable);
         });
     }
-    let client = ChatClient::new(settings(AiApiType::Responses), Some("not a proxy URL".into()));
-    assert!(!client.request_agent(&user(), &[], 100).unwrap_err().retryable());
+    let provider = AiProviderSettings { base_url: "https://ai.test/v1".into(), ..settings(AiApiType::Responses) };
+    let client = ChatClient::new(provider.clone(), Some("not a proxy URL".into()));
+    let error = client.request_agent(&user(), &[], 100).unwrap_err();
+    assert!(!error.retryable());
+    assert!(error.into_git_error().is_message("domain.http.invalid_proxy"));
+    let client = ChatClient::new(provider, NetworkProxySettings {
+        mode: crate::NetworkProxyMode::Unavailable, ..Default::default()
+    });
+    for stream in [false, true] {
+        let error = client.request_protocol(&user(), &[], 100, stream, &mut |_| {}, &|| false).unwrap_err();
+        assert!(!error.retryable());
+        assert!(error.into_git_error().is_message("domain.proxy.unavailable"));
+    }
+}
+
+#[test]
+fn ai_agents_use_endpoint_routes_and_keep_stream_and_nonstream_timeouts() {
+    use std::time::{Duration, Instant};
+    let mut proxy = NetworkProxySettings { mode: crate::NetworkProxyMode::Custom, ..Default::default() };
+    proxy.custom.https_proxy = "http://proxy.test:3128".into();
+    proxy.exclusions = "model.test".into();
+    let client = ChatClient::new(settings(AiApiType::AnthropicMessages), proxy);
+    let started = Instant::now();
+    let stream = client.build_agent("https://model.test/v1/messages", true, started).unwrap();
+    assert!(stream.config().proxy().is_none());
+    assert_eq!(stream.config().max_redirects(), 0);
+    assert_eq!(stream.config().timeouts().recv_body, Some(Duration::from_secs(60)));
+    assert!(stream.config().timeouts().global.is_none());
+    let plain = client.build_agent("https://alternate.test/v1/messages", false, started).unwrap();
+    assert_eq!(plain.config().proxy().unwrap().host(), "proxy.test");
+    assert_eq!(plain.config().max_redirects(), 0);
+    assert!(plain.config().timeouts().global.unwrap() <= Duration::from_secs(60));
+    let expired = client.build_agent("https://model.test/", false, started - Duration::from_secs(61));
+    assert!(matches!(expired, Err(http::RequestError::Transport(ureq::Error::Timeout(ureq::Timeout::Global)))));
 }
 
 #[test]

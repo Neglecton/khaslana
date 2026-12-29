@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use semver::Version;
 use sha2::{Digest as _, Sha256};
 
-use crate::proxy::NetworkProxySettings;
+use crate::proxy::{NetworkProxySettings, http::{self, RequestError}};
 use crate::types::{GitError, Result};
+use crate::ui_i18n::LocalizedMessage;
+use std::time::Duration;
 
 // ── 数据结构 ──────────────────────────────────────────────────────────────
 
@@ -224,18 +226,16 @@ pub fn download_update(
     proxy_settings: &NetworkProxySettings,
     on_progress: Option<&dyn Fn(u64, u64)>,
 ) -> Result<(PathBuf, String)> {
+    check_download_size(asset.size)?;
     let downloads_dir = config_dir.join("updates").join("downloads");
     fs::create_dir_all(&downloads_dir)?;
 
-    // 直接使用 URL 末段作为文件名（即发布产物名，如 khaslana-v0.2.0-windows-x86_64.zip）。
-    let zip_filename = asset
-        .archive_url
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("khaslana-update.zip")
-        .to_string();
-    let zip_path = downloads_dir.join(&zip_filename);
+    // 仅保留发布产物文件名，签名参数、片段及重定向地址不进入本地路径。
+    let primary = http::target_url(&asset.archive_url)?;
+    let zip_filename = primary.path_segments().and_then(|mut parts| parts.next_back())
+        .filter(|name| name.ends_with(".zip") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b)))
+        .unwrap_or("khaslana-update.zip");
+    let zip_path = downloads_dir.join(zip_filename);
     let part_path = zip_path.with_extension("zip.part");
 
     // 尝试主 URL，失败后兜底
@@ -243,7 +243,15 @@ pub fn download_update(
     let mut last_err = None;
 
     for url in urls {
-        match download_file(url, &part_path, proxy_settings, asset.size, on_progress) {
+        let result = match http::download(proxy_settings, url, Duration::from_secs(120)) {
+            Ok(response) => write_download(response, &part_path, asset.size, on_progress),
+            Err(RequestError::Policy(error)) => return Err(error),
+            Err(RequestError::Transport(error)) => Err(GitError::Localized(LocalizedMessage::new(
+                domain_ui_resources::FAILED_TO_DOWNLOAD_THE_UPDATE_PACKAGE,
+                &[("url", &source_origin(url)), ("err", &http::safe_error(&error))],
+            ))),
+        };
+        match result {
             Ok(digest_hex) => {
                 // 成功，rename .part → 正式文件
                 if zip_path.exists() {
@@ -358,54 +366,35 @@ fn fetch_manifest(
     let mut last_err = None;
 
     for source in sources {
-        let proxy_url = proxy_settings.proxy_url_for_target(source);
-        let agent = build_agent(proxy_url, 15)?;
-
-        match agent.get(source).call() {
+        let (message, error) = match http::download(proxy_settings, source, Duration::from_secs(15)) {
             Ok(mut response) => match response.body_mut().read_json::<UpdateManifest>() {
                 Ok(manifest) => return Ok(manifest),
-                Err(err) => {
-                    last_err = Some(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PARSE_THE_UPDATE_MANIFEST, &[("source", &format!("{}", source)), ("err", &format!("{}", err))])));
-                    continue;
-                }
+                Err(error) => (domain_ui_resources::FAILED_TO_PARSE_THE_UPDATE_MANIFEST, error),
             },
-            Err(err) => {
-                last_err = Some(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DOWNLOAD_THE_UPDATE_MANIFEST, &[("source", &format!("{}", source)), ("err", &format!("{}", err))])));
-                continue;
-            }
-        }
+            Err(RequestError::Policy(error)) => return Err(error),
+            Err(RequestError::Transport(error)) => (domain_ui_resources::FAILED_TO_DOWNLOAD_THE_UPDATE_MANIFEST, error),
+        };
+        last_err = Some(GitError::Localized(LocalizedMessage::new(message, &[
+            ("source", &source_origin(source)), ("err", &http::safe_error(&error)),
+        ])));
     }
 
     Err(last_err.unwrap_or_else(|| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::CANNOT_FETCH_THE_UPDATE_MANIFEST, &[]))))
 }
 
-/// 构建带代理和超时的 ureq Agent。
-///
-/// 代理 URL 无效时返回错误而不是静默直连：用户显式配置的代理被绕过会暴露
-/// 真实网络路径，必须让请求失败并提示。未配置时显式传 `None`，关闭 ureq 3
-/// 默认的环境变量代理自动检测，保证应用内代理设置优先。
-fn build_agent(proxy_url: Option<String>, timeout_secs: u64) -> Result<ureq::Agent> {
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-    let proxy = match proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    {
-        Some(url) => Some(
-            ureq::Proxy::new(url)
-                .map_err(|err| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::INVALID_PROXY_CONFIGURATION_UPDATE_REQUEST_CANCELLED, &[("err", &format!("{}", err))])))?,
-        ),
-        None => None,
-    };
-    // 按阶段设置超时（而非 timeout_global）：慢速下载大文件时只要数据持续
-    // 到达就不应中断，与 ureq 2 的 timeout_read/timeout_write 每阶段语义一致。
-    let builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(std::time::Duration::from_secs(30)))
-        .timeout_recv_response(Some(timeout))
-        .timeout_recv_body(Some(timeout))
-        .timeout_send_body(Some(timeout))
-        .proxy(proxy);
-    Ok(builder.build().new_agent())
+/// 下载诊断只显示源站，避免透出查询签名、路径参数或用户信息。
+fn source_origin(source: &str) -> String {
+    url::Url::parse(source).map(|url| url.origin().ascii_serialization()).unwrap_or_default()
+}
+
+fn check_download_size(content_length: u64) -> Result<()> {
+    if content_length > MAX_DOWNLOAD_BYTES {
+        return Err(GitError::Localized(LocalizedMessage::new(
+            domain_ui_resources::INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED,
+            &[("content_length", &content_length.to_string()), ("MAX_DOWNLOAD_BYTES", &MAX_DOWNLOAD_BYTES.to_string())],
+        )));
+    }
+    Ok(())
 }
 
 /// 流式下载文件并同时计算 SHA-256。
@@ -413,22 +402,12 @@ fn build_agent(proxy_url: Option<String>, timeout_secs: u64) -> Result<ureq::Age
 /// 返回 SHA-256 小写十六进制摘要。
 /// `total_size` 用于进度回调；如果未知则传 0。
 /// `on_progress` 每写入约 64KB 时回调 `(已下载字节, 总字节)`。
-fn download_file(
-    url: &str,
+fn write_download(
+    response: http::HttpResponse,
     dest: &Path,
-    proxy_settings: &NetworkProxySettings,
     total_size: u64,
     on_progress: Option<&dyn Fn(u64, u64)>,
 ) -> Result<String> {
-    let proxy_url = proxy_settings.proxy_url_for_target(url);
-    // 下载可能较慢，使用更长超时（120s 读）
-    let agent = build_agent(proxy_url, 120);
-
-    let response = agent?
-        .get(url)
-        .call()
-        .map_err(|err| GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DOWNLOAD_THE_UPDATE_PACKAGE, &[("url", &format!("{}", url)), ("err", &format!("{}", err))])))?;
-
     // 尝试从 Content-Length 获取总大小，并施加体积上限。
     let content_length = response
         .headers()
@@ -436,9 +415,7 @@ fn download_file(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(total_size);
-    if content_length > MAX_DOWNLOAD_BYTES {
-        return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED, &[("content_length", &format!("{}", content_length)), ("MAX_DOWNLOAD_BYTES", &format!("{}", MAX_DOWNLOAD_BYTES))])));
-    }
+    check_download_size(content_length)?;
 
     let mut file = fs::File::create(dest)?;
     let mut hasher = Sha256::new();

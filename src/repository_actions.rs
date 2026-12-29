@@ -156,7 +156,11 @@ impl RepositoryView {
 
     fn select_change_range(&mut self, path: String, scope: DiffScope) {
         self.clear_opposite_change_selection(&scope);
-        let paths = self.change_paths(scope.clone());
+        let paths = if self.is_remote_workspace() {
+            self.visible_change_paths(&scope)
+        } else {
+            self.change_paths(scope.clone())
+        };
         let Some(current_index) = paths.iter().position(|candidate| candidate == &path) else {
             return;
         };
@@ -314,6 +318,7 @@ impl RepositoryView {
         event: &MouseDownEvent,
         window: &Window,
     ) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         self.select_history_commit(oid.clone());
         self.branch_context_menu = None;
         self.change_context_menu = None;
@@ -611,6 +616,10 @@ impl RepositoryView {
     }
 
     pub(crate) fn set_main_mode(&mut self, mode: MainMode) {
+        if self.is_remote_workspace() && !matches!(mode, MainMode::Worktree | MainMode::History) {
+            self.remote_unsupported();
+            return;
+        }
         self.pending_search_branch = None;
         // 手动切离分支浏览模式时自动清除方案 A 的 Wiki 返回栈，
         // 避免之后从普通入口重新进入浏览页时误显示「返回 Wiki」。
@@ -677,6 +686,7 @@ impl RepositoryView {
     /// 从主历史页「图谱」按钮进入图谱页。不重置任何图谱状态：
     /// 高亮分支、开关、搜索词与滚动位置跨跳转无损保留。
     pub(crate) fn open_commit_graph(&mut self) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         self.set_main_mode(MainMode::CommitGraph);
     }
 
@@ -1762,16 +1772,19 @@ impl RepositoryView {
 
     pub(crate) fn ensure_history_loaded(&mut self) {
         if matches!(self.main_mode, MainMode::History | MainMode::CommitGraph)
-            && self.repo_path.is_some()
+            && self.workspace_ready()
             // 列表为空时首载；被标记陈旧（操作后未在后台刷新）时重新拉取
             && (self.history_commits.is_empty() || self.history_refreshing)
             && !self.history_loading.commits
         {
             self.load_history_page(false);
+        } else {
+            self.resume_remote_history_diff();
         }
     }
 
     fn load_history_page(&mut self, append: bool) {
+        if self.is_remote_workspace() { self.load_remote_history(append); return; }
         let Some(tab_id) = self.active_tab_id() else {
             self.last_error = Some(khaslana::ui_i18n::encode(messages::OPEN_A_REPOSITORY_FIRST, &[]));
             return;
@@ -1863,7 +1876,7 @@ impl RepositoryView {
                 Ok(UiEvent::HistoryCommitsLoaded {
                     tab_id,
                     commits,
-                    refs_cache,
+                    refs_cache: Some(refs_cache),
                     append,
                     has_more,
                     scope,
@@ -1902,6 +1915,8 @@ impl RepositoryView {
         if self.history_selected_commit.as_deref() == Some(oid.as_str())
             && !self.history_files.is_empty()
         {
+            // 切换标签继承历史模式时，快照刷新会保留同一提交和文件，跳过文件列表重载。
+            self.resume_remote_history_diff();
             return;
         }
 
@@ -1913,6 +1928,7 @@ impl RepositoryView {
         self.reset_uniform_scroll("history-diff-scroll");
         self.history_loading.diff = false;
 
+        if self.is_remote_workspace() { self.load_remote_commit_files(oid); return; }
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
@@ -1971,11 +1987,14 @@ impl RepositoryView {
         let Some(commit_oid) = self.history_selected_commit.clone() else {
             return;
         };
-        if !force_reload
-            && self.history_selected_file.as_deref() == Some(path.as_str())
-            && self.history_diff.is_some()
-        {
-            return;
+        if self.history_selected_file.as_deref() == Some(path.as_str()) {
+            if !force_reload && self.history_diff.is_some() {
+                return;
+            }
+            // 全文超限的后台补载可能紧随选项重载，复用刚换代的同文件请求。
+            if self.is_remote_workspace() && self.main_mode != MainMode::History && self.history_loading.diff {
+                return;
+            }
         }
 
         self.history_selected_file = Some(path.clone());
@@ -1985,6 +2004,7 @@ impl RepositoryView {
         self.history_loading.diff = true;
         self.status = khaslana::ui_i18n::encode(messages::LOADING_COMMIT_DIFF, &[]);
 
+        if self.is_remote_workspace() { self.load_remote_commit_diff(commit_oid, path); return; }
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
@@ -2078,6 +2098,10 @@ impl RepositoryView {
     }
 
     pub(crate) fn stage_paths(&mut self, paths: Vec<String>, label: khaslana::ui_i18n::UiMessage) {
+        if self.is_remote_workspace() {
+            self.remote_write(khaslana::git::remote_workspace::WriteAction::Stage(paths), None, label);
+            return;
+        }
         self.with_repo(label, move |service, repo| {
             let path_bufs = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
             service.stage_paths(repo, path_bufs.iter().map(|path| path.as_path()))
@@ -2103,6 +2127,10 @@ impl RepositoryView {
     }
 
     pub(crate) fn unstage_paths(&mut self, paths: Vec<String>, label: khaslana::ui_i18n::UiMessage) {
+        if self.is_remote_workspace() {
+            self.remote_write(khaslana::git::remote_workspace::WriteAction::Unstage(paths), None, label);
+            return;
+        }
         self.with_repo(label, move |service, repo| {
             let path_bufs = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
             service.unstage_paths(repo, path_bufs.iter().map(|path| path.as_path()))
@@ -2110,6 +2138,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn commit(&mut self) {
+        if self.is_remote_workspace() { self.remote_commit(false); return; }
         if self.merge_in_progress() {
             self.finish_merge();
             return;
@@ -2302,6 +2331,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn commit_and_push(&mut self) {
+        if self.is_remote_workspace() { self.remote_commit(true); return; }
         if !self.ensure_no_merge_in_progress(khaslana::ui_i18n::text(messages::COMMIT_PUSH_ACTION)) {
             return;
         }
@@ -2365,6 +2395,7 @@ impl RepositoryView {
         // 差异内容变化后行索引失效：清空按行选择。
         self.diff_line_selection.clear();
         self.diff_line_selection_anchor = None;
+        if self.is_remote_workspace() { self.load_remote_diff(path, scope); return; }
         let Some(tab_id) = self.active_tab_id() else {
             return;
         };
@@ -2461,6 +2492,7 @@ impl RepositoryView {
     /// 切换差异行的选中态。与变更列表同一套语义：普通点击单选（再点取消）、
     /// Ctrl/Cmd 多选、Shift 从锚点范围选择（替换现有选择）。
     pub(crate) fn toggle_diff_line_selection(&mut self, index: usize, multi: bool, shift: bool) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         // 两个字段经 Deref 落在 RepoTabState 上，需先取出同一可变引用。
         let state = self.active_tab_state_mut();
         toggle_index_selection(
@@ -2529,6 +2561,7 @@ impl RepositoryView {
     /// 执行部分暂存/取消暂存：按当前差异的 scope 决定方向
     ///（未暂存 → 暂存选中改动；已暂存 → 取消暂存选中改动）。
     fn apply_partial_stage(&mut self, selection: LineSelection) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if self.ignore_whitespace {
             self.last_error = Some(khaslana::ui_i18n::encode(
                 messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
@@ -2582,6 +2615,7 @@ impl RepositoryView {
 
     /// hunk 头危险按钮：弹出确认弹窗以丢弃整块未暂存改动。
     pub(crate) fn open_discard_hunk_confirm_dialog(&mut self, hunk_index: usize) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if self.ignore_whitespace {
             self.last_error = Some(khaslana::ui_i18n::encode(
                 messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
@@ -2616,6 +2650,7 @@ impl RepositoryView {
 
     /// 差异标题栏危险按钮：弹出确认弹窗以丢弃当前选中的未暂存改动行。
     pub(crate) fn open_discard_selected_lines_confirm_dialog(&mut self) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if self.ignore_whitespace {
             self.last_error = Some(khaslana::ui_i18n::encode(
                 messages::DISABLE_IGNORE_WHITESPACE_BEFORE_PARTIAL_OPERATIONS,
@@ -2650,6 +2685,7 @@ impl RepositoryView {
 
     /// 确认丢弃未暂存 Diff 中的指定块/行。
     pub(crate) fn confirm_discard_diff_lines(&mut self, path: String, selection: LineSelection) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         self.active_dialog = None;
         self.diff_line_selection.clear();
         self.diff_line_selection_anchor = None;

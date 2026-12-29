@@ -1,6 +1,5 @@
 use crate::types::domain_ui_resources;
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +13,12 @@ use crate::types::{GitError, Result};
 const KEYRING_SERVICE_PREFIX: &str = "klado.git.credential";
 const PREVIOUS_KEYRING_SERVICE_PREFIX: &str = "khaslana.git.credential";
 const OLD_KEYRING_SERVICE_PREFIX: &str = "khaslana";
+
+#[path = "credentials/device.rs"]
+mod device;
+pub use device::{delete_device_secret, load_device_secret, save_device_secret};
+#[cfg(test)]
+pub(crate) use device::{DEVICE_MESSAGES, device_service};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRequest {
@@ -324,11 +329,12 @@ impl CredentialStore for MemoryCredentialStore {
         let record = if let Some(existing) = index.iter_mut().find(|record| {
             record.scope == credential.scope()
                 && record.kind == credential.kind()
-                && record.host == metadata.host_key
                 && normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
+                && metadata.matches_record_host(record)
                 && record.username == credential.username()
                 && record.key_path.as_deref() == credential.key_path()
         }) {
+            existing.host = metadata.host_key;
             existing.updated_at = now;
             existing.last_used = Some(now);
             if display_name.is_some() {
@@ -483,6 +489,18 @@ pub struct KeyringCredentialStore {
     storage: Arc<AppStorage>,
 }
 
+// keyring 4.1 在首次查询时将平台原生凭据库注册为 keyring-core 默认库。
+// 设备凭据可先于 Git 凭据使用，两个入口都必须完成初始化，不可回退到明文。
+fn ensure_system_keyring() -> Result<()> {
+    if let Err(err) = keyring::Entry::store_status() {
+        return Err(GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(
+            domain_ui_resources::THE_SYSTEM_CREDENTIAL_MANAGER_IS_UNAVAILABLE,
+            &[("err", &format!("{err:?}"))],
+        )));
+    }
+    Ok(())
+}
+
 impl KeyringCredentialStore {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -522,12 +540,7 @@ impl KeyringCredentialStore {
             .lock()
             .map_err(|_| GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_SYSTEM_CREDENTIAL_MANAGER_INITIALIZATION_STATE_IS_INVALID, &[])))?;
         if !*initialized {
-            // keyring 4.1：平台原生凭据库由 v1 API 一次性初始化并注册为
-            // keyring-core 默认库；store_status() 触发初始化并返回可用性。
-            // 不可用时报错，禁止任何明文回退。
-            if let Err(err) = keyring::Entry::store_status() {
-                return Err(GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_SYSTEM_CREDENTIAL_MANAGER_IS_UNAVAILABLE, &[("err", &format!("{:?}", err))])));
-            }
+            ensure_system_keyring()?;
             *initialized = true;
         }
         Ok(())
@@ -676,11 +689,12 @@ impl CredentialStore for KeyringCredentialStore {
         let record = if let Some(existing) = index.records.iter_mut().find(|record| {
             record.scope == credential.scope()
                 && record.kind == credential.kind()
-                && record.host == metadata.host_key
                 && normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
+                && metadata.matches_record_host(record)
                 && record.username == credential.username()
                 && record.key_path.as_deref() == credential.key_path()
         }) {
+            existing.host = metadata.host_key;
             existing.updated_at = now;
             existing.last_used = Some(now);
             if display_name.is_some() {
@@ -913,60 +927,90 @@ pub fn test_credential_connection(
     test_credential_connection_with_policy(store, record, &crate::proxy::NetworkProxySettings::default(), Arc::new(crate::ssh_host_trust::RejectHostTrust))
 }
 
+const CREDENTIAL_TARGET_CHANGED: crate::ui_i18n::UiMessage = crate::ui_i18n::UiMessage::new(
+    "credentials.test_target_changed",
+    "凭据测试的实际主机、端口或协议与确认的地址不符，已阻止发送凭据。请检查 Git 地址重写和重定向。",
+    "The host, port, or protocol differs from the confirmed test address. Credentials were withheld. Check Git URL rewrites and redirects.",
+);
+
+fn same_credential_target(kind: StoredCredentialKind, expected: &str, actual: &str) -> bool {
+    match kind {
+        StoredCredentialKind::HttpsUserPass => {
+            let origin = |url: &str| {
+                let parsed = url::Url::parse(url).ok()?;
+                matches!(parsed.scheme(), "https" | "http").then(|| parsed.origin())
+            };
+            origin(expected).is_some_and(|expected| Some(expected) == origin(actual))
+        }
+        StoredCredentialKind::SshKey => {
+            let endpoint = |url: &str| crate::ssh_host_trust::SshEndpoint::from_url(url).ok().flatten();
+            endpoint(expected).is_some_and(|expected| Some(expected) == endpoint(actual))
+        }
+    }
+}
+
 pub fn test_credential_connection_with_policy(
     store: &dyn CredentialStore,
     record: &CredentialRecord,
     proxy: &crate::proxy::NetworkProxySettings,
     trust: Arc<dyn crate::ssh_host_trust::HostTrustProvider>,
 ) -> Result<()> {
-    crate::ssh_host_trust::ensure_supported_proxy(proxy, Some(&record.remote_url))?;
-    let proxy_options = proxy.proxy_options_for_remote(Some(&record.remote_url))?;
+    // 独立测试没有所属仓库。让 libgit2 展开全局 insteadOf，使用同一句柄连接，
+    // 避免把已经展开的地址再次交给 remote_anonymous 造成二次改写。
+    let remote = git2::Remote::create_detached(record.remote_url.as_str())?;
+    let actual = remote.url()?.to_owned();
+    let target_error = || GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(
+        CREDENTIAL_TARGET_CHANGED, &[],
+    ));
+    // SSH 测试允许用户明确指定另一台主机，但改写和回调不能替换用户确认的目标。
+    if !same_credential_target(record.kind, &record.remote_url, &actual)
+        || (record.kind == StoredCredentialKind::HttpsUserPass
+            && remote_host_key(&record.remote_url).as_deref() != Some(record.host.as_str()))
+    {
+        return Err(target_error());
+    }
+    let route = crate::git::transport::GitRoute::check(proxy, &remote, &actual)?.for_credential_test(&actual);
     let credential = store
         .credential_for_record(&record.id)?
         .ok_or_else(|| GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::THE_ENCRYPTED_CREDENTIAL_WAS_NOT_FOUND_IN_THE_SYSTEM_CREDENTIAL_MANAGER, &[])))?;
-    let request = CredentialRequest {
-        url: record.remote_url.clone(),
-        username_from_url: ssh_username_from_remote_url(&record.remote_url)
-            .or_else(|| Some(record.username.clone())),
-        allowed_types: match record.kind {
-            StoredCredentialKind::HttpsUserPass => CredentialType::USER_PASS_PLAINTEXT,
-            StoredCredentialKind::SshKey => CredentialType::SSH_KEY,
-        },
-        repo_path: None,
-        remote_name: None,
-        operation_id: None,
-    };
-    let temp = tempfile_dir_for_credential_test()?;
-    let repo = git2::Repository::init_bare(&temp)?;
-    let mut remote = repo.remote_anonymous(&record.remote_url)?;
-    let mut callbacks = git2::RemoteCallbacks::new();
-    crate::ssh_host_trust::install_certificate_check(&mut callbacks, Some(&record.remote_url), trust);
-    let callback_credential = credential.clone();
     let mut credential_attempted = false;
-    callbacks.credentials(move |_url, username_from_url, allowed_types| {
-        let mut callback_request = request.clone();
-        callback_request.allowed_types = allowed_types;
-        callback_request.username_from_url = username_from_url.map(str::to_string);
-        credential_for_connection_test(
-            &callback_request,
-            callback_credential.clone(),
-            &mut credential_attempted,
-        )
+    let mut target_changed = false;
+    let mut callbacks = git2::RemoteCallbacks::new();
+    crate::ssh_host_trust::install_certificate_check(&mut callbacks, Some(&actual), trust);
+    callbacks.credentials(|url, username_from_url, allowed_types| {
+        if !same_credential_target(record.kind, &actual, url) {
+            target_changed = true;
+            return Err(git2::Error::from_str(&target_error().to_string()));
+        }
+        let request = CredentialRequest {
+            url: url.to_owned(),
+            username_from_url: username_from_url.map(str::to_owned)
+                .or_else(|| ssh_username_from_remote_url(&actual)),
+            allowed_types,
+            repo_path: None,
+            remote_name: None,
+            operation_id: None,
+        };
+        credential_for_connection_test(&request, credential.clone(), &mut credential_attempted)
     });
-    let result = remote
-        .connect_auth(git2::Direction::Fetch, Some(callbacks), proxy_options)
-        .map(|_| ())
-        .map_err(GitError::from);
-    drop(remote);
-    drop(repo);
-    let _ = fs::remove_dir_all(temp);
-    // 不能自动切换系统 Git：它的代理和主机信任来源与应用策略不同。
-    result
+    // 固定凭据必须在传输层校验实际来源。仅收到匿名引用公告无法证明所选凭据有效。
+    let result = route.probe_same_host(remote, callbacks, None, |_| Ok(()));
+    if target_changed { return Err(target_error()); }
+    result?;
+    if !credential_attempted {
+        return Err(GitError::LocalizedCredential(crate::ui_i18n::LocalizedMessage::new(
+            domain_ui_resources::CREDENTIAL_NOT_CHALLENGED, &[],
+        )));
+    }
+    Ok(())
 }
 
 fn ssh_username_from_remote_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !crate::ssh_host_trust::is_ssh_scheme(scheme) {
+            return None;
+        }
         return rest
             .split(['/', '?', '#'])
             .next()
@@ -1085,6 +1129,19 @@ enum ProtocolFamily {
     Ssh,
 }
 
+impl RemoteMetadata {
+    fn matches_record_host(&self, record: &CredentialRecord) -> bool {
+        match self.protocol_family {
+            ProtocolFamily::Https => record.host == self.host_key,
+            // 旧 SSH 键可能只存了协议别名或 IPv6 的首段，甚至与真实主机名重合。
+            // 必须从原始远端还原身份，解析失败时不能回退到旧键。
+            ProtocolFamily::Ssh => {
+                ssh_host_key(&record.remote_url).is_some_and(|key| key == self.host_key)
+            }
+        }
+    }
+}
+
 fn select_matching_record(
     records: &[CredentialRecord],
     request: &CredentialRequest,
@@ -1096,7 +1153,7 @@ fn select_matching_record(
         .iter()
         .filter(|record| !rejected_record_ids.contains(&record.id))
         .filter(|record| record.kind == kind)
-        .filter(|record| record.host == metadata.host_key)
+        .filter(|record| metadata.matches_record_host(record))
         .filter(|record| match record.scope {
             CredentialScope::RemoteUrl => {
                 normalize_remote_url(&record.remote_url) == normalize_remote_url(&request.url)
@@ -1219,7 +1276,7 @@ pub fn credential_record_matches_remote_url(record: &CredentialRecord, url: &str
     let Some(metadata) = remote_metadata(url) else {
         return false;
     };
-    if record.host != metadata.host_key {
+    if !metadata.matches_record_host(record) {
         return false;
     }
     match record.scope {
@@ -1264,32 +1321,48 @@ fn remote_metadata(url: &str) -> Option<RemoteMetadata> {
         });
     }
 
-    if lower.starts_with("ssh://") {
-        let rest = &trimmed[6..];
-        let authority = rest.split(['/', '?', '#']).next()?.trim();
-        let authority = authority.rsplit('@').next().unwrap_or(authority);
-        if authority.is_empty() {
-            return None;
-        }
-        return Some(RemoteMetadata {
-            host_key: format!("ssh://{}", authority.to_ascii_lowercase()),
-            protocol_family: ProtocolFamily::Ssh,
-        });
-    }
+    Some(RemoteMetadata {
+        host_key: ssh_host_key(trimmed)?,
+        protocol_family: ProtocolFamily::Ssh,
+    })
+}
 
-    if let Some((left, _path)) = trimmed.split_once(':')
-        && !left.contains('/')
-    {
-        let host = left.rsplit('@').next().unwrap_or(left);
-        if !host.is_empty() {
-            return Some(RemoteMetadata {
-                host_key: format!("ssh://{}", host.to_ascii_lowercase()),
-                protocol_family: ProtocolFamily::Ssh,
-            });
-        }
-    }
+fn ssh_host_key(url: &str) -> Option<String> {
+    let endpoint = crate::ssh_host_trust::SshEndpoint::from_url(url).ok().flatten()?;
+    let host = if endpoint.host.contains(':') {
+        format!("[{}]", endpoint.host)
+    } else {
+        endpoint.host
+    };
+    // 默认端口沿用普通 SSH 和 SCP 记录的键，IPv6 的括号区分地址与端口。
+    Some(if endpoint.port == 22 {
+        format!("ssh://{host}")
+    } else {
+        format!("ssh://{host}:{}", endpoint.port)
+    })
+}
 
-    None
+// 只用于显示。查询参数可能包含令牌，也可能区分不同仓库，不能用显示地址匹配凭据。
+pub(crate) fn display_remote_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
+// 回调 URL 还会进入凭据记录和远端绑定。保留原路径、端口和查询范围，内嵌密码只供传输层使用。
+pub(crate) fn credential_request_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let Some((user_info, host)) = authority.rsplit_once('@') else { return url.to_owned() };
+    if crate::ssh_host_trust::is_ssh_scheme(scheme) {
+        let user = user_info.split(':').next().unwrap_or_default();
+        return format!("{scheme}://{user}@{host}{path}");
+    }
+    format!("{scheme}://{host}{path}")
 }
 
 pub fn normalize_remote_url(url: &str) -> String {
@@ -1494,13 +1567,6 @@ fn set_credential_save_scope(
             *existing_scope = scope;
         }
     }
-}
-
-fn tempfile_dir_for_credential_test() -> Result<PathBuf> {
-    let mut path = std::env::temp_dir();
-    path.push(format!("khaslana-credential-test-{}", new_record_id()));
-    fs::create_dir_all(&path)?;
-    Ok(path)
 }
 
 #[cfg(test)]

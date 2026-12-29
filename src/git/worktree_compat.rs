@@ -7,6 +7,29 @@ use git2::{
     Signature, StashApplyOptions, StashFlags,
 };
 
+// 设备端使用系统 Git 自带的空目录兼容处理。绝不强制覆盖、自动贮藏或递归更新子模块，
+// 被忽略文件发生冲突时也要停下。上层已校验当前工作树、目标分支及索引版本。
+pub(super) fn remote_switch(
+    git: &super::remote_workspace::Git<'_>,
+    branch: &str,
+) -> crate::Result<()> {
+    git.run(&[
+        "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", branch,
+    ])?;
+    Ok(())
+}
+
+pub(super) fn remote_fast_forward(
+    git: &super::remote_workspace::Git<'_>,
+    oid: &str,
+) -> crate::Result<()> {
+    git.run(&[
+        "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-edit", "--no-autostash",
+        "--no-overwrite-ignore", "--no-squash", "--", oid,
+    ])?;
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(super) fn raw_git_result(code: i32) -> std::result::Result<(), git2::Error> {
     if code < 0 {

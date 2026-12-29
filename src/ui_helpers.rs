@@ -381,7 +381,7 @@ fn register_scrollbar_mouse_down(
             let start_position = event.position;
             let start_offset = handle.offset();
             entity.update(cx, |this, cx| {
-                this.close_popups();
+                this.close_popup_menus();
                 this.scrollbar_drag = Some(ScrollbarDragState {
                     scroll_id: scroll_id.clone(),
                     overlay_key: this.pointer_overlay_key(),
@@ -397,7 +397,7 @@ fn register_scrollbar_mouse_down(
         } else {
             page_scroll(&handle, axis, &geometry, event.position);
             entity.update(cx, |this, cx| {
-                this.close_popups();
+                this.close_popup_menus();
                 cx.notify();
             });
         }

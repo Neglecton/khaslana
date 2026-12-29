@@ -506,6 +506,10 @@ impl RepositoryView {
     /// 从工作区 Diff、历史文件右键、追溯（Blame）顶栏或分支浏览反查切入 Code Wiki。
     /// 若携带 1-based 行号则优先定位包围该行的最内层符号聚焦视图，否则定位所属模块文档或文件首符号。
     pub(crate) fn open_wiki_from_file(&mut self, file_path: String, focus_line: Option<u32>) {
+        if self.is_remote_workspace() {
+            self.remote_unsupported();
+            return;
+        }
         self.close_popups();
         self.browse.return_mode = None;
         self.main_mode = MainMode::Wiki;

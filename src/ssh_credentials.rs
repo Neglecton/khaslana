@@ -300,6 +300,8 @@ impl RepositoryView {
         };
         let mut panel = div()
             .flex()
+            .flex_none()
+            .min_w(px(0.0))
             .flex_col()
             .gap_2()
             .p_3()

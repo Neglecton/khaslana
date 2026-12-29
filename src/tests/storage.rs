@@ -164,10 +164,49 @@ fn layout_preferences_tolerates_partial_legacy_payload() {
 }
 
 #[test]
+fn new_database_seeds_proxy_exclusions_only_once() {
+    let (temp, storage) = temp_storage();
+    let mut settings = storage.load_proxy_settings().unwrap();
+    assert_eq!(settings.mode, NetworkProxyMode::Disabled);
+    assert_eq!(settings.exclusions, crate::proxy::RECOMMENDED_EXCLUSIONS);
+    settings.exclusions.clear();
+    storage.save_proxy_settings(&settings).unwrap();
+    drop(storage);
+    let reopened = AppStorage::open(temp.path().join("app.sqlite3")).unwrap();
+    assert_eq!(reopened.load_proxy_settings().unwrap(), settings);
+}
+
+#[test]
+fn upgrading_does_not_bypass_private_hosts_even_without_a_proxy_row() {
+    for mode in [None, Some("disabled"), Some("custom"), Some("system")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE network_proxy_settings (id INTEGER PRIMARY KEY, mode TEXT NOT NULL,
+             http_proxy TEXT NOT NULL, https_proxy TEXT NOT NULL, socks5_proxy TEXT NOT NULL,
+             updated_at INTEGER NOT NULL);",
+        ).unwrap();
+        if let Some(mode) = mode {
+            conn.execute("INSERT INTO network_proxy_settings VALUES (1, ?1, '', '', 'socks5://127.0.0.1:1080', 1)", [mode]).unwrap();
+        }
+        drop(conn);
+        for _ in 0..2 {
+            let storage = AppStorage::open(&path).unwrap();
+            let settings = storage.load_proxy_settings().unwrap();
+            assert!(settings.exclusions.is_empty());
+            assert_eq!(settings.mode, network_proxy_mode_from_db(mode.unwrap_or("disabled").into()).unwrap());
+            if mode.is_some() { assert_eq!(settings.custom.socks5_proxy, "socks5://127.0.0.1:1080"); }
+        }
+    }
+}
+
+#[test]
 fn proxy_settings_round_trip() {
     let (_temp, storage) = temp_storage();
     let settings = NetworkProxySettings {
         mode: NetworkProxyMode::Custom,
+        exclusions: "localhost\n*.intranet.example, 192.168.16.0/21".into(),
         custom: CustomProxySettings {
             http_proxy: "http://127.0.0.1:7890".into(),
             https_proxy: "https://127.0.0.1:7891".into(),

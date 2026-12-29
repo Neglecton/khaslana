@@ -315,10 +315,7 @@ impl RepositoryView {
         let data_dir = khaslana::storage::active_data_dir()?;
         let settings = self.ai_settings.clone();
         let model = settings.model.clone();
-        let proxy_url = self
-            .proxy_settings
-            .proxy_url_for_target(&settings.normalized_base_url());
-        let client = ChatClient::new(settings, proxy_url);
+        let client = ChatClient::new(settings, self.proxy_settings.clone());
         let output = locked_output.unwrap_or(self.ui_language);
         let languages = TaskLanguages {
             system: self.language_preferences.prompt.resolve(self.ui_language),

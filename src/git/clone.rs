@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use git2::{FetchOptions, build::{CheckoutBuilder, RepoBuilder}};
+use git2::build::CheckoutBuilder;
 use super::GitService;
 use crate::types::{CloneOptions, GitError, OperationEvent, RepoPath, RepositorySnapshot, Result, domain_ui_resources};
 use crate::ui_i18n::LocalizedMessage;
@@ -67,32 +67,7 @@ impl GitService {
         // 用同一份 libgit2 展开全局 insteadOf。保留原始地址交给 clone，避免二次展开或改写 origin。
         let source = git2::Remote::create_detached(url)?;
         let expected = source.url()?;
-        let mut fetch = FetchOptions::new();
-        fetch.remote_callbacks(self.remote_callbacks_for_url(parent, Some(expected)));
-        self.apply_fetch_proxy(&mut fetch, Some(expected))?;
-        let mut source_error = None;
-        let result = RepoBuilder::new()
-            .fetch_options(fetch)
-            .with_checkout(checkout)
-            .remote_create(|repo, name, url| {
-                let remote = repo.remote(name, url)?;
-                let actual = remote.url()?;
-                // 相对本地路径由 clone 转成绝对路径。若条件配置改变了网络地址，旧代理和主机校验不能沿用。
-                let check = super::submodule::local_source(actual).and_then(|local| {
-                    if local.is_none() && actual != expected {
-                        return Err(GitError::Localized(LocalizedMessage::new(domain_ui_resources::CLONE_SOURCE_CHANGED, &[])));
-                    }
-                    Ok(())
-                });
-                if let Err(error) = check {
-                    let native = git2::Error::from_str(&error.to_string());
-                    source_error = Some(error);
-                    return Err(native);
-                }
-                Ok(remote)
-            })
-            .clone(url, staging);
-        result.map_err(|error| source_error.unwrap_or_else(|| error.into()))
+        super::transport::clone_on_route(self, parent, url, expected, staging, checkout)
     }
 
     pub fn clone_repo(&self, url: &str, into: &RepoPath) -> Result<RepositorySnapshot> {

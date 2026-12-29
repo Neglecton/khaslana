@@ -5,10 +5,11 @@ use crate::ui::theme::rgb;
 use gpui::{
     Animation, AnimationExt, Context, IntoElement, MouseButton, Window, div, prelude::*, px,
 };
-use khaslana::{BranchInfo, BranchKind, RepositorySnapshot};
+use khaslana::{BranchInfo, BranchKind, RepositorySnapshot, ui_i18n::UiMessage};
 
 use crate::{
-    FieldId, RepositoryView, ScrollbarMode, scrollable_frame_intrinsic,
+    FieldId, RepositoryView, ScrollbarMode, remote_workspace_resources as remote_messages,
+    scrollable_frame_intrinsic,
     ui::{
         components::dialog_actions,
         icons::{ToolbarIcon, toolbar_icon_rotated},
@@ -46,8 +47,9 @@ impl RemoteBranchOperationKind {
         }
     }
 
-    fn help(self) -> &'static str {
+    fn help(self, remote_workspace: bool) -> &'static str {
         match self {
+            Self::Pull if remote_workspace => khaslana::ui_i18n::text(remote_messages::FF_ONLY),
             Self::Pull => {
                 khaslana::ui_i18n::text(messages::PULL_FETCHES_THE_SELECTED_REMOTE_THEN_MERGES_THE_REMOTE_BRANCH)
             }
@@ -277,17 +279,86 @@ fn operation_dropdown_panel(
         )
 }
 
+/// 设备上的拉取和切换分支都会改写工作树，要求连未跟踪文件也已处理。
+fn clean_worktree_blocker(snapshot: &RepositorySnapshot) -> Option<UiMessage> {
+    (!snapshot.changes.is_empty()).then_some(remote_messages::DIRTY)
+}
+
 impl RepositoryView {
+    pub(crate) fn remote_checkout_blocker(&self) -> Option<UiMessage> {
+        if !self.is_remote_workspace() {
+            return None;
+        }
+        self.remote_workspace_write_blocker()
+            .or_else(|| self.snapshot.as_ref().and_then(clean_worktree_blocker))
+    }
+
+    pub(crate) fn remote_sync_blocker(
+        &self,
+        kind: RemoteBranchOperationKind,
+    ) -> Option<UiMessage> {
+        if !self.is_remote_workspace() {
+            return None;
+        }
+        if self.remote_workspace_offline() {
+            return Some(remote_messages::OFFLINE);
+        }
+        if !self.workspace_ready() {
+            return Some(remote_messages::CONNECTING);
+        }
+        let blocker = match kind {
+            RemoteBranchOperationKind::Pull => self.remote_checkout_blocker(),
+            RemoteBranchOperationKind::Push => self.remote_workspace_write_blocker(),
+            RemoteBranchOperationKind::SetUpstream => Some(remote_messages::UNSUPPORTED),
+        };
+        blocker.or_else(|| {
+            self.snapshot.as_ref().and_then(current_local_branch).is_none()
+                .then_some(messages::NOT_ON_A_LOCAL_BRANCH_CANNOT_PULL_OR_PUSH)
+        })
+    }
+
+    pub(crate) fn remote_sync_dialog_blocker(&self, kind: RemoteBranchOperationKind) -> Option<UiMessage> {
+        self.remote_sync_blocker(kind).or_else(|| {
+            // 弹窗内的获取操作也会更新工作树快照。设备若已切换分支，不能把原先
+            // 选择的上游套到新的 HEAD 上，即便原来的本地分支仍然存在。
+            let current = self.snapshot.as_ref().and_then(current_local_branch)?;
+            (self.is_remote_workspace()
+                && self.remote_branch_operation.local_branch.as_deref() != Some(current.name.as_str()))
+                .then_some(remote_messages::BRANCH_CHANGED)
+        })
+    }
+
     pub(crate) fn render_remote_branch_operation_dialog(
         &self,
         kind: RemoteBranchOperationKind,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let remote_workspace = self.is_remote_workspace();
+        // 操作弹窗打开后也可能断线，旧快照不能继续提交操作或刷新远端。
+        if let Some(reason) = self.remote_sync_dialog_blocker(kind) {
+            return self.dialog_panel(kind.title(), cx)
+                .w(px(REMOTE_OPERATION_DIALOG_WIDTH))
+                .child(self.render_remote_workspace_label("remote-branch-location", Some(480.0)))
+                .child(khaslana::ui_i18n::text(reason))
+                .child(dialog_actions().child(self.button(
+                    khaslana::ui_i18n::text(messages::CANCEL),
+                    true,
+                    |this, _, _| this.close_dialog(),
+                    cx,
+                )));
+        }
         let snapshot = self.snapshot.as_ref();
-        let remotes = snapshot
+        let mut remotes = snapshot
             .map(|snapshot| snapshot.remotes.clone())
             .unwrap_or_default();
+        if remote_workspace && kind == RemoteBranchOperationKind::Push {
+            for remote in &mut remotes {
+                if let Some(url) = self.remote_push_url(&remote.name) {
+                    remote.url = url.to_owned();
+                }
+            }
+        }
         let local_branch = snapshot
             .and_then(|snapshot| {
                 self.remote_branch_operation
@@ -326,6 +397,9 @@ impl RepositoryView {
 
         self.dialog_panel(kind.title(), cx)
             .w(px(REMOTE_OPERATION_DIALOG_WIDTH))
+            .when(remote_workspace, |this| {
+                this.child(self.render_remote_workspace_label("remote-branch-location", Some(480.0)))
+            })
             .child(
                 div()
                     .flex()
@@ -364,7 +438,7 @@ impl RepositoryView {
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(kind.help()),
+                    .child(kind.help(remote_workspace)),
             )
             .child(self.remote_selector(remotes, selected_remote.clone(), cx))
             .child(
@@ -393,7 +467,7 @@ impl RepositoryView {
                     }),
             )
             // 拉取时显示"用变基代替合并"勾选框
-            .when(kind == RemoteBranchOperationKind::Pull, |this| {
+            .when(!remote_workspace && kind == RemoteBranchOperationKind::Pull, |this| {
                 let checked = self.remote_branch_operation.use_rebase;
                 this.child(
                     div()
@@ -574,13 +648,17 @@ impl RepositoryView {
                     }),
             )
             .when_some(selected_url, |this, url| {
-                this.child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                        .truncate()
-                        .child(url),
-                )
+                let label = div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .truncate();
+                if self.is_remote_workspace() {
+                    this.child(label.id("device-remote-url")
+                        .child(url.replace('\n', " · "))
+                        .tooltip(move |_, cx| crate::ui::components::tooltip_text(url.clone(), cx)))
+                } else {
+                    this.child(label.child(url))
+                }
             })
     }
 

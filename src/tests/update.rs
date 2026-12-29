@@ -231,6 +231,46 @@ fn current_channel_matches_version_shape() {
 // ── SHA-256 校验 ──────────────────────────────────────────────────────────
 
 #[test]
+fn update_policy_errors_stop_before_fallback_and_hide_signed_urls() {
+    let settings = NetworkProxySettings { mode: crate::NetworkProxyMode::Unavailable, ..Default::default() };
+    let source = "https://downloads.test/archive.zip?sig=private";
+    assert_eq!(source_origin(source), "https://downloads.test");
+    let invalid_fallback = "file:///should-never-be-used";
+    let error = fetch_manifest(&[source.into(), invalid_fallback.into()], &settings).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::PROXY_UNAVAILABLE.key));
+    let mut asset = UpdatePlatformAsset {
+        archive_url: source.into(), fallback_archive_url: invalid_fallback.into(),
+        sha256: String::new(), size: 0,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let error = download_update(&asset, dir.path(), &settings, None).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::PROXY_UNAVAILABLE.key));
+    assert!(!error.to_string().contains("private"));
+    assert_eq!(fs::read_dir(dir.path().join("updates/downloads")).unwrap().count(), 0);
+    asset.size = MAX_DOWNLOAD_BYTES + 1;
+    let error = download_update(&asset, dir.path(), &settings, None).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED.key));
+}
+
+#[test]
+fn final_download_response_keeps_size_limit_progress_and_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("update.zip.part");
+    let oversized = ureq::http::Response::builder().header("Content-Length", (MAX_DOWNLOAD_BYTES + 1).to_string())
+        .body(ureq::Body::builder().data(Vec::new())).unwrap();
+    let error = write_download(oversized, &path, 1, None).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::INVALID_UPDATE_PACKAGE_SIZE_BYTES_LIMIT_DOWNLOAD_CANCELLED.key));
+    assert!(!path.exists());
+    let response = ureq::http::Response::builder().header("Content-Length", "3")
+        .body(ureq::Body::builder().data(b"abc".to_vec())).unwrap();
+    let progress = std::cell::Cell::new((0, 0));
+    let digest = write_download(response, &path, 0, Some(&|done, total| progress.set((done, total)))).unwrap();
+    assert_eq!(progress.get(), (3, 3));
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+    assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+#[test]
 fn sha256_verification_matches_known_content() {
     let temp = tempfile::tempdir().unwrap();
     let file_path = temp.path().join("test.bin");

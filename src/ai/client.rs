@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use crate::ai::config::AiProviderSettings;
 use crate::ai::prompt::ChatMessage;
+use crate::proxy::{NetworkProxySettings, http};
 use crate::types::{GitError, Result as KhaslanaResult};
 
 /// 所有大模型请求附带的 User-Agent 标头。
@@ -293,19 +294,31 @@ struct ToolFunction<'a> {
     parameters: &'a serde_json::Value,
 }
 
+/// 应用传入设置快照，在真正发送请求时选路。保留原有显式代理 URL 的调用方式。
+#[derive(Clone)]
+pub enum AiProxy {
+    Settings(NetworkProxySettings),
+    Fixed(Option<String>),
+}
+
+impl From<NetworkProxySettings> for AiProxy {
+    fn from(settings: NetworkProxySettings) -> Self { Self::Settings(settings) }
+}
+
+impl From<Option<String>> for AiProxy {
+    fn from(url: Option<String>) -> Self { Self::Fixed(url) }
+}
+
 pub struct ChatClient {
     settings: AiProviderSettings,
-    proxy_url: Option<String>,
+    proxy: AiProxy,
 }
 
 impl ChatClient {
     pub fn max_output_tokens(&self) -> u32 { self.settings.max_tokens }
 
-    pub fn new(settings: AiProviderSettings, proxy_url: Option<String>) -> Self {
-        Self {
-            settings,
-            proxy_url,
-        }
+    pub fn new(settings: AiProviderSettings, proxy: impl Into<AiProxy>) -> Self {
+        Self { settings, proxy: proxy.into() }
     }
 
     /// agent 循环的一轮流式请求：请求可携带工具定义，SSE 增量同时推送
@@ -314,7 +327,7 @@ impl ChatClient {
     /// `AgentStreamError::retryable` 标记，由调用方（评审 agent 循环）
     /// 决定重试策略与 UI 提示。
     ///
-    /// 流式语义下超时是「读空闲」而非整体限时（`build_streaming_agent`），
+    /// 流式语义下超时是「读空闲」而非整体限时（`build_agent`），
     /// reasoning 模型的长思考只要持续出数据就不会被掐断；非流式的
     /// `timeout_global` 整体限时会让长思维链必然超时，这是 agent 循环
     /// 必须走流式的原因。
@@ -355,39 +368,23 @@ impl ChatClient {
         self.request_protocol_plain(messages, true, on_delta)
     }
 
-    fn build_streaming_agent(&self) -> KhaslanaResult<ureq::Agent> {
-        // 流式场景不设整体超时：把 request_timeout_secs 当作读空闲超时
-        // （ureq 3 的 timeout_recv_body 按每次读分别计算），长输出只要
-        // 持续有数据就不算超时。
-        let timeout = std::time::Duration::from_secs(self.settings.request_timeout_secs.max(1));
-        let builder = ureq::Agent::config_builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(30)))
-            .timeout_recv_body(Some(timeout))
-            .proxy(resolve_proxy(self.proxy_url.as_deref())?);
-        Ok(builder.build().new_agent())
-    }
-
-    fn build_agent(&self) -> KhaslanaResult<ureq::Agent> {
-        let timeout = std::time::Duration::from_secs(self.settings.request_timeout_secs.max(1));
-        let builder = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .proxy(resolve_proxy(self.proxy_url.as_deref())?);
-        Ok(builder.build().new_agent())
-    }
-}
-
-/// 把用户配置的代理 URL 解析为 ureq 代理。
-///
-/// - 未配置时返回 `None`，显式关闭 ureq 3 默认的环境变量代理自动检测，
-///   保证应用内“不使用代理”设置生效（系统代理模式由调用方读取环境变量后传入）。
-/// - URL 无效时返回错误而不是静默直连：用户显式配置的代理被绕过会暴露
-///   真实网络路径，必须让请求失败并提示（例如 SOCKS5 代理写错协议前缀）。
-fn resolve_proxy(proxy_url: Option<&str>) -> KhaslanaResult<Option<ureq::Proxy>> {
-    match proxy_url.map(str::trim).filter(|url| !url.is_empty()) {
-        Some(url) => ureq::Proxy::new(url)
-            .map(Some)
-            .map_err(|err| ai_error!("ai.client.3fbd02348b5f", "代理配置无效，已取消 AI 请求：{err}", "Invalid proxy configuration; AI request cancelled: {err}", "err" => err)),
-        None => Ok(None),
+    fn build_agent(&self, target: &str, stream: bool, started: std::time::Instant)
+        -> Result<ureq::Agent, http::RequestError> {
+        use std::time::Duration;
+        let builder = match &self.proxy {
+            AiProxy::Settings(settings) => http::builder_for_target(settings, target)?,
+            AiProxy::Fixed(url) => http::agent_builder(url.as_deref())?,
+        };
+        let timeout = Duration::from_secs(self.settings.request_timeout_secs.max(1));
+        Ok(if stream {
+            // 流式只限制读空闲时间，长输出只要持续有数据就不算超时。
+            builder.build(|config| config.timeout_connect(Some(Duration::from_secs(30))).timeout_recv_body(Some(timeout)))
+        } else {
+            // 同源跳转与原请求共用整体超时，不能每跳重新计时。
+            let remaining = timeout.checked_sub(started.elapsed()).filter(|d| !d.is_zero())
+                .ok_or(ureq::Error::Timeout(ureq::Timeout::Global))?;
+            builder.build(|config| config.timeout_global(Some(remaining)))
+        })
     }
 }
 
@@ -677,8 +674,8 @@ pub fn classify_agent_http_error(err: ureq::Error) -> AgentStreamError {
         ureq::Error::BadUri(_)
         | ureq::Error::InvalidProxyUrl
         | ureq::Error::RequireHttpsOnly(_)
-        | ureq::Error::TlsRequired => AgentStreamError::fatal_error(ai_error!("ai.client.9e2ff52ac0c7", "AI 请求配置无效：{err}", "Invalid AI request configuration: {err}", "err" => err)),
-        _ => AgentStreamError::transient_error(ai_error!("ai.client.7df033487ba6", "AI 请求失败（网络错误）：{err}", "AI request failed (network error): {err}", "err" => err)),
+        | ureq::Error::TlsRequired => AgentStreamError::fatal_error(ai_error!("ai.client.9e2ff52ac0c7", "AI 请求配置无效：{err}", "Invalid AI request configuration: {err}", "err" => http::safe_error(&err))),
+        _ => AgentStreamError::transient_error(ai_error!("ai.client.7df033487ba6", "AI 请求失败（网络错误）：{err}", "AI request failed (network error): {err}", "err" => http::safe_error(&err))),
     }
 }
 
@@ -763,7 +760,7 @@ pub fn agent_request_error(err: ureq::Error) -> GitError {
                 "AI endpoint returned HTTP {code}; it may not support tools. Select a provider/model supporting tool calls in AI settings. Original error: {err}", "code" => code, "err" => err),
         };
     }
-    ai_error!("ai.http.failed", "AI 请求失败：{err}", "AI request failed: {err}", "err" => err)
+    ai_error!("ai.http.failed", "AI 请求失败：{err}", "AI request failed: {err}", "err" => http::safe_error(&err))
 }
 
 #[cfg(test)]

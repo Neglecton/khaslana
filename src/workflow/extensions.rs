@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::ai::config::AiProviderSettings;
 use crate::language::{Language, TaskLanguages};
 use crate::ai::prompt::text as localized;
-use crate::ai::client::{AgentChatMessage, ChatClient, ToolSchema};
+use crate::ai::client::{AgentChatMessage, AiProxy, ChatClient, ToolSchema};
 use crate::proxy::NetworkProxySettings;
 use crate::{GitError, GitService, Result};
 use super::browser_runtime;
@@ -230,24 +230,22 @@ impl WorkflowMcpConfig {
     }
 
     pub fn configure_browser_proxy(&mut self, settings: &NetworkProxySettings) -> Result<()> {
+        let browsers = [browser_runtime::SERVER_ID, browser_runtime::LEGACY_SERVER_ID]
+            .into_iter().filter(|id| self.is_builtin_browser(id)).collect::<Vec<_>>();
+        if browsers.is_empty() { return Ok(()); }
         settings.validate()?;
-        let http = settings.proxy_url_for_target("http://example.com/");
-        let https = settings.proxy_url_for_target("https://example.com/");
+        // 一次会话可以导航到多个目标，排除规则只能在浏览器发起请求时匹配。
+        let http = settings.proxy_for_scheme(false)?;
+        let https = settings.proxy_for_scheme(true)?;
         if http.is_some() && https.is_some() && http != https {
             return Err(ai_error!("ai.extensions.761b54de480a", "浏览器 MCP 暂不支持分别设置 HTTP 与 HTTPS 代理", "Browser MCP does not support separate HTTP and HTTPS proxies"));
         }
-        let proxy = https.or(http);
-        if let Some(url) = &proxy {
-            ureq::Proxy::new(url).map_err(|err|
-                ai_error!("ai.extensions.501558bb33fb", "浏览器代理配置无效：{err}", "Invalid browser proxy configuration: {err}", "err" => err))?;
-            if url.split("://").nth(1).is_some_and(|authority| authority.split('/').next().unwrap_or("").contains('@')) {
-                return Err(ai_error!("ai.extensions.a4fe93bc52ca", "浏览器 MCP 暂不支持需要账号密码的代理", "Browser MCP does not support proxies requiring credentials"));
-            }
-        }
-        for server in self.servers.values_mut().filter(|server|
-            server.command == browser_runtime::COMMAND_MARKER) {
-            server.args = proxy.as_ref().map(|url|
-                vec!["--proxy-server".into(), url.clone()]).unwrap_or_default();
+        let args = match https.or(http) {
+            Some(url) => browser_runtime::proxy_launch_args(&url, settings.exclusion_rules()?)?,
+            None => Vec::new(),
+        };
+        for id in browsers {
+            if let Some(server) = self.servers.get_mut(id) { server.args.clone_from(&args); }
         }
         Ok(())
     }
@@ -509,7 +507,7 @@ pub fn register_external_actions_with_languages(
     config: WorkflowMcpConfig,
     grant: Option<WorkflowExternalGrant>,
     ai_settings: Option<AiProviderSettings>,
-    proxy_url: Option<String>,
+    ai_proxy: impl Into<AiProxy>,
     skill_data_dir: Option<&Path>,
     cleanup_warnings: BrowserCleanupWarnings,
     languages: TaskLanguages,
@@ -522,7 +520,7 @@ pub fn register_external_actions_with_languages(
     registry.register("mcp.call", Arc::new(McpCallAction(host.clone())))?;
     registry.register("js.run", Arc::new(JsRunAction(host.clone())))?;
     registry.register("skill.run", Arc::new(SkillRunAction {
-        host, ai_settings, proxy_url, data_dir: skill_data_dir.map(Path::to_path_buf), languages,
+        host, ai_settings, ai_proxy: ai_proxy.into(), data_dir: skill_data_dir.map(Path::to_path_buf), languages,
     }))?;
     Ok(())
 }
@@ -571,38 +569,19 @@ impl WorkflowExternalHost {
 
     fn connect_session(&self, server: &str, config: &WorkflowMcpServer,
         control: &WorkflowRunControl, deadline: Instant) -> Result<McpSession> {
-        let artifacts = if self.config.is_builtin_browser(server) {
-            Some(BrowserArtifacts::new(self.data_dir.as_deref().ok_or_else(||
-                ai_error!("ai.extensions.10ebf7fbf870", "无法定位 Edge 会话输出目录", "Cannot locate the Edge session output directory"))?, self.cleanup_warnings.clone())?)
-        } else { None };
-        let (command_path, command_args) = if config.command == browser_runtime::COMMAND_MARKER {
+        // MCP 在握手前读取配置。临时文件保留至连接完成，失败、取消与提前返回时也由作用域回收。
+        let (command, artifacts, _proxy_file) = if self.config.is_builtin_browser(server) {
             let data_dir = self.data_dir.as_deref().ok_or_else(||
-                ai_error!("ai.extensions.183d1a8789ec", "无法定位浏览器 MCP 运行组件目录", "Cannot locate the browser MCP runtime directory"))?;
-            let (path, mut args) = browser_runtime::launch_command(data_dir)?;
-            if config.args.is_empty() {
-                args.extend(["--config".into(),
-                    browser_runtime::direct_proxy_config(data_dir)?.to_string_lossy().into_owned()]);
-            }
-            args.extend(config.args.iter().cloned());
-            if let Some(artifacts) = &artifacts {
-                args.extend(["--output-dir".into(), artifacts.output_dir().to_string_lossy().into_owned()]);
-            }
-            (path, args)
+                ai_error!("ai.extensions.10ebf7fbf870", "无法定位 Edge 会话输出目录", "Cannot locate the Edge session output directory"))?;
+            let artifacts = BrowserArtifacts::new(data_dir, self.cleanup_warnings.clone())?;
+            let (command, proxy_file) = browser_runtime::session_command(data_dir, &artifacts.output_dir(), &config.args)?;
+            (command, Some(artifacts), proxy_file)
         } else {
-            (std::path::PathBuf::from(&config.command), config.args.clone())
+            (super::mcp_process::command(&config.command, &config.args)?, None, None)
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|err| ai_error!("ai.extensions.e10016c860dd", "MCP 运行时创建失败：{err}", "Failed to create MCP runtime: {err}", "err" => err))?;
         let (client, tools) = runtime.block_on(async {
-            let mut command = super::mcp_process::command(
-                &command_path.to_string_lossy(), &command_args)?;
-            if config.command == browser_runtime::COMMAND_MARKER {
-                for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy",
-                    "https_proxy", "all_proxy", "PLAYWRIGHT_MCP_CONFIG",
-                    "PLAYWRIGHT_MCP_PROXY_SERVER", "PLAYWRIGHT_MCP_BROWSER"] {
-                    command.env_remove(name);
-                }
-            }
             let transport = TokioChildProcess::new(command)
                 .map_err(|err| ai_error!("ai.extensions.a209e7c9bf65", "MCP 服务 {server} 启动失败：{err}", "Failed to start MCP server {server}: {err}", "server" => server, "err" => err))?;
             let mut client = wait_checked(().serve(transport), control, deadline, ExternalStage::Connect).await?;
@@ -1171,7 +1150,7 @@ struct SkillRunAction {
     languages: TaskLanguages,
     host: Arc<WorkflowExternalHost>,
     ai_settings: Option<AiProviderSettings>,
-    proxy_url: Option<String>,
+    ai_proxy: AiProxy,
     data_dir: Option<std::path::PathBuf>,
 }
 
@@ -1276,7 +1255,7 @@ impl SkillRunAction {
         let settings = self.ai_settings.as_ref()
             .filter(|settings| settings.is_usable())
             .ok_or_else(|| GitError::Message(localized(self.languages.output, "AI 供应商尚未启用或配置无效", "AI provider is disabled or invalid").into()))?;
-        let client = ChatClient::new(settings.clone(), self.proxy_url.clone());
+        let client = ChatClient::new(settings.clone(), self.ai_proxy.clone());
         let deadline = Instant::now() + SKILL_MAX_DURATION;
         let catalog = self.host.skill_tool_catalog(&tools, control,
             deadline.min(Instant::now() + STEP_TIMEOUT))?;

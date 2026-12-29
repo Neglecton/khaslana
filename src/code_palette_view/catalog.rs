@@ -3,10 +3,51 @@
 #[path = "../ui_resources/code_palette_view_catalog_messages.rs"]
 mod messages;
 
-use crate::{MainMode, RepoTabId, SettingsCategory, ai_extensions_view::AiSettingsTab};
+use crate::remote_workspace_resources as workspace;
+use crate::{
+    MainMode, RemoteBranchOperationKind, RepoTabId, RepositoryView, SettingsCategory,
+    ShortcutAction, ai_extensions_view::AiSettingsTab,
+};
+use khaslana::ui_i18n::{UiMessage, text};
 use khaslana::wiki::symbol_lens::FileSymbolGroup;
 use khaslana::{BranchKind, RepositorySnapshot};
 use std::path::PathBuf;
+
+const CONNECT_DESCRIPTION: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.connect_device_description",
+    "通过 SSH 打开远程设备上的 Git 仓库",
+    "Open a Git repository on a remote device over SSH",
+);
+const NO_CHECKOUT_TARGET: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.no_checkout_target",
+    "设备上的仓库没有其他可切换的本地分支",
+    "No other local branch is available on the device",
+);
+const REMOTE_WORKTREE_KEYWORDS: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.remote_worktree_keywords",
+    "修改 提交 暂存 取消暂存 刷新 commit stage unstage diff refresh",
+    "Changes commit stage unstage diff refresh",
+);
+const REMOTE_HISTORY_DESCRIPTION: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.remote_history_description",
+    "查看提交历史、文件和差异",
+    "View commit history, files, and diffs",
+);
+pub(super) const REMOTE_SEARCH_HINT: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.remote_search_hint",
+    "搜索功能、设置和本机仓库",
+    "Search commands, settings, and local repositories",
+);
+pub(super) const LOCAL_REPOSITORIES: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.local_repositories",
+    "搜索全部本机仓库",
+    "Search all local repositories",
+);
+pub(super) const LOCAL_SWITCH_ONLY: UiMessage = UiMessage::new(
+    "views.code_palette_view.catalog.local_switch_only",
+    "仅列出可切换的本机仓库",
+    "List local repositories for switching only",
+);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SearchScope {
@@ -85,6 +126,7 @@ pub(super) enum SearchTarget {
     WikiSymbol(RepoTabId, String),
     OpenRepository,
     CloneRepository,
+    ConnectDevice,
     CreateBranch(RepoTabId),
     CreateTag(RepoTabId),
     CreateStash(RepoTabId),
@@ -96,6 +138,119 @@ pub(super) enum SearchTarget {
     ReviewHistory(RepoTabId),
 }
 
+impl SearchTarget {
+    /// 这些条目从本机仓库和模板目录产生，执行前必须成功激活同一个本机 tab。
+    pub(super) fn local_tab(&self) -> Option<RepoTabId> {
+        match self {
+            Self::Repository(id)
+            | Self::Branch(id, ..)
+            | Self::Tag(id, ..)
+            | Self::Remote(id, ..)
+            | Self::Stash(id, ..)
+            | Self::Workflow(id, ..)
+            | Self::WikiPage(id, ..)
+            | Self::WikiSymbol(id, ..) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// 仅为当前远程工作区计算。面板渲染、确认和快捷键分发时都重新取值，
+/// 断线后即使保留了旧快照，也不能靠上次的可用状态继续执行。
+pub(super) struct RemoteCommands {
+    navigation: Option<UiMessage>,
+    refresh: Option<UiMessage>,
+    write: Option<UiMessage>,
+    fetch: Option<UiMessage>,
+    branches: BranchBlockers,
+}
+
+/// 获取不移动 HEAD，拉取与检出要求工作树干净，推送只要求当前 HEAD 是本地分支。
+#[derive(Default)]
+struct BranchBlockers {
+    checkout: Option<UiMessage>,
+    pull: Option<UiMessage>,
+    push: Option<UiMessage>,
+}
+
+impl RemoteCommands {
+    pub(super) fn current(view: &RepositoryView) -> Option<Self> {
+        view.is_remote_workspace().then(|| {
+            Self::new(
+                view.workspace_ready(),
+                view.remote_workspace_offline(),
+                view.busy,
+                view.remote_workspace_write_blocker(),
+                !view.loading.remote() && view.current_remote().is_some(),
+                BranchBlockers {
+                    checkout: view.remote_checkout_blocker().or_else(|| {
+                        let can_switch = view.snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.branches.iter().any(|b| b.kind == BranchKind::Local && !b.is_head)
+                        });
+                        (!can_switch).then_some(NO_CHECKOUT_TARGET)
+                    }),
+                    pull: view.remote_sync_blocker(RemoteBranchOperationKind::Pull),
+                    push: view.remote_sync_blocker(RemoteBranchOperationKind::Push),
+                },
+            )
+        })
+    }
+
+    fn new(
+        ready: bool,
+        offline: bool,
+        busy: bool,
+        write_blocker: Option<UiMessage>,
+        has_remote: bool,
+        branches: BranchBlockers,
+    ) -> Self {
+        let navigation = if offline {
+            Some(workspace::OFFLINE)
+        } else {
+            (!ready).then_some(workspace::CONNECTING)
+        };
+        let refresh = navigation.or(busy.then_some(workspace::BUSY));
+        let write = refresh.or(write_blocker);
+        let fetch = write.or((!has_remote).then_some(messages::THIS_REPOSITORY_HAS_NO_AVAILABLE_REMOTE));
+        Self { navigation, refresh, write, fetch, branches }
+    }
+
+    pub(super) fn shortcut_reason(&self, action: ShortcutAction) -> Option<UiMessage> {
+        use ShortcutAction::*;
+        match action {
+            OpenSettings | OpenCodeSearch => None,
+            SwitchToWorktree | SwitchToHistory => self.navigation,
+            Refresh => self.refresh,
+            Fetch => self.fetch,
+            Pull => self.fetch.or(self.branches.pull),
+            Push => self.fetch.or(self.branches.push),
+            OpenStash | OpenSubmodule | SwitchToWorkflow | OpenInExplorer | OpenRemoteInBrowser => {
+                Some(workspace::UNSUPPORTED)
+            }
+        }
+    }
+
+    /// 这里只判断功能目录。跨仓库导航由本机仓库目录独立提供，不在远程快照中检索。
+    fn function_reason(&self, target: &SearchTarget) -> Option<UiMessage> {
+        use SearchTarget::*;
+        match target {
+            OpenRepository | CloneRepository | ConnectDevice => None,
+            Settings(SettingsCategory::GitConfig | SettingsCategory::Ai | SettingsCategory::CodeIndex)
+            | AiSettings(_) => Some(workspace::UNSUPPORTED),
+            Settings(_) => None,
+            Mode(_, MainMode::Worktree | MainMode::History) => self.navigation,
+            Feature(_, key, _) if *key == messages::FILE_HISTORY.key => self.navigation,
+            Feature(_, key, _) if *key == messages::REFRESH_REPOSITORY.key => self.refresh,
+            Feature(_, key, _) if *key == messages::FETCH_REMOTE_UPDATES.key => self.fetch,
+            Feature(_, key, _) if *key == messages::COMMIT_CHANGES.key => self.write,
+            Feature(_, key, _) if *key == messages::SWITCH_BRANCH.key => self.write.or(self.branches.checkout),
+            Pull(_) => self.shortcut_reason(ShortcutAction::Pull),
+            Push(_) => self.shortcut_reason(ShortcutAction::Push),
+            _ => Some(workspace::UNSUPPORTED),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct SearchEntry {
     pub title: String,
@@ -103,7 +258,7 @@ pub(super) struct SearchEntry {
     pub group: &'static str,
     keywords: &'static str,
     pub target: SearchTarget,
-    pub disabled_reason: Option<&'static str>,
+    pub disabled_reason: Option<UiMessage>,
 }
 
 impl SearchEntry {
@@ -124,7 +279,7 @@ impl SearchEntry {
         }
     }
 
-    fn disabled(mut self, reason: Option<&'static str>) -> Self {
+    fn disabled(mut self, reason: Option<UiMessage>) -> Self {
         self.disabled_reason = reason;
         self
     }
@@ -135,25 +290,23 @@ pub(super) fn function_entries(
     busy: bool,
     snapshot: Option<&RepositorySnapshot>,
     ai_enabled: bool,
+    remote: Option<&RemoteCommands>,
 ) -> Vec<SearchEntry> {
     let id = tab_id.unwrap_or(RepoTabId(0));
-    let repo_reason = if tab_id.is_none() {
-        Some(khaslana::ui_i18n::text(messages::OPEN_A_REPOSITORY_FIRST))
-    } else {
-        None
-    };
-    let operation_reason = repo_reason.or(busy.then_some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT)));
+    let repo_reason = tab_id.is_none().then_some(messages::OPEN_A_REPOSITORY_FIRST);
+    let busy_reason = busy.then_some(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT);
+    let operation_reason = repo_reason.or(busy_reason);
     let remote_reason = operation_reason
         .or_else(|| {
             snapshot
                 .filter(|snapshot| !snapshot.remotes.is_empty())
                 .is_none()
-                .then_some(khaslana::ui_i18n::text(messages::THIS_REPOSITORY_HAS_NO_AVAILABLE_REMOTE))
+                .then_some(messages::THIS_REPOSITORY_HAS_NO_AVAILABLE_REMOTE)
         })
         .or_else(|| {
             snapshot
                 .is_some_and(|snapshot| snapshot.merge_in_progress)
-                .then_some(khaslana::ui_i18n::text(messages::COMPLETE_OR_ABORT_THE_MERGE_FIRST))
+                .then_some(messages::COMPLETE_OR_ABORT_THE_MERGE_FIRST)
         });
     let mut entries = vec![
         SearchEntry::new(
@@ -163,7 +316,7 @@ pub(super) fn function_entries(
             khaslana::ui_i18n::text(messages::OPEN_PROJECT_OPEN_REPOSITORY_REPO),
             SearchTarget::OpenRepository,
         )
-        .disabled(busy.then_some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT))),
+        .disabled(busy_reason),
         SearchEntry::new(
             khaslana::ui_i18n::text(messages::CLONE_REPOSITORY),
             khaslana::ui_i18n::text(messages::ENTER_A_REMOTE_ADDRESS_AND_LOCAL_DIRECTORY),
@@ -171,19 +324,39 @@ pub(super) fn function_entries(
             khaslana::ui_i18n::text(messages::DOWNLOAD_PROJECT_CLONE),
             SearchTarget::CloneRepository,
         )
-        .disabled(busy.then_some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT))),
+        .disabled(busy_reason),
+        SearchEntry::new(
+            text(workspace::CONNECT_DEVICE),
+            text(CONNECT_DESCRIPTION),
+            text(messages::COMMANDS),
+            "ssh",
+            SearchTarget::ConnectDevice,
+        )
+        .disabled(busy_reason),
     ];
     for (title, description, keywords, mode) in [
         (
             khaslana::ui_i18n::text(messages::WORKING_TREE),
             khaslana::ui_i18n::text(messages::VIEW_CHANGES_STAGE_FILES_AND_COMMIT),
-            khaslana::ui_i18n::text(messages::CHANGES_COMMIT_STAGE_UNSTAGE_AMEND_COMMIT_STAGE_UNSTAGE_DIFF_REFRESH),
+            text(if remote.is_some() {
+                REMOTE_WORKTREE_KEYWORDS
+            } else {
+                messages::CHANGES_COMMIT_STAGE_UNSTAGE_AMEND_COMMIT_STAGE_UNSTAGE_DIFF_REFRESH
+            }),
             MainMode::Worktree,
         ),
         (
             khaslana::ui_i18n::text(messages::HISTORY),
-            khaslana::ui_i18n::text(messages::VIEW_HISTORY_DIFFERENCES_AND_COMMIT_OPERATIONS),
-            khaslana::ui_i18n::text(messages::HISTORY_LOG_UNDO_RESET_REVERT_CHERRY_PICK_RESET_REVERT_LOG),
+            text(if remote.is_some() {
+                REMOTE_HISTORY_DESCRIPTION
+            } else {
+                messages::VIEW_HISTORY_DIFFERENCES_AND_COMMIT_OPERATIONS
+            }),
+            text(if remote.is_some() {
+                messages::HISTORY_HISTORY
+            } else {
+                messages::HISTORY_LOG_UNDO_RESET_REVERT_CHERRY_PICK_RESET_REVERT_LOG
+            }),
             MainMode::History,
         ),
         (
@@ -233,7 +406,7 @@ pub(super) fn function_entries(
             repo_reason.or_else(|| {
                 snapshot
                     .is_none_or(|snapshot| snapshot.conflicts.is_empty())
-                    .then_some(khaslana::ui_i18n::text(messages::THIS_REPOSITORY_HAS_NO_CONFLICTS))
+                    .then_some(messages::THIS_REPOSITORY_HAS_NO_CONFLICTS)
             })
         } else {
             repo_reason
@@ -252,103 +425,103 @@ pub(super) fn function_entries(
     // 需要先选择文件、分支或提交的操作，定位到它们所在页面，不代替用户选对象。
     for (title, description, keywords, mode) in [
         (
-            khaslana::ui_i18n::text(messages::COMMIT_CHANGES),
+            messages::COMMIT_CHANGES,
             khaslana::ui_i18n::text(messages::WORKING_TREE_STAGE_CHANGES_AND_ENTER_A_COMMIT_MESSAGE_BELOW),
             khaslana::ui_i18n::text(messages::COMMIT_COMMIT_STAGE_STAGE),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::AI_COMMIT_MESSAGE),
+            messages::AI_COMMIT_MESSAGE,
             khaslana::ui_i18n::text(messages::WORKING_TREE_AI_GENERATION_BUTTON_IN_THE_COMMIT_AREA),
             khaslana::ui_i18n::text(messages::COMMIT_MESSAGE_COMMIT_MESSAGE),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::AI_CODE_REVIEW),
+            messages::AI_CODE_REVIEW,
             khaslana::ui_i18n::text(messages::WORKING_TREE_SELECT_A_DIFF_AND_OPEN_AI_REVIEW),
             khaslana::ui_i18n::text(messages::REVIEW_REVIEW),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::REFRESH_REPOSITORY),
+            messages::REFRESH_REPOSITORY,
             khaslana::ui_i18n::text(messages::TITLE_BAR_REFRESH_BUTTON),
             khaslana::ui_i18n::text(messages::REFRESH_REFRESH),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::FETCH_REMOTE_UPDATES),
+            messages::FETCH_REMOTE_UPDATES,
             khaslana::ui_i18n::text(messages::TITLE_BAR_FETCH_BUTTON),
             khaslana::ui_i18n::text(messages::FETCH_FETCH),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::SWITCH_BRANCH),
+            messages::SWITCH_BRANCH,
             khaslana::ui_i18n::text(messages::WORKING_TREE_SELECT_A_CHECKOUT_TARGET_IN_THE_BRANCH_LIST),
             khaslana::ui_i18n::text(messages::CHECKOUT_CHECKOUT),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::MERGE_BRANCH),
+            messages::MERGE_BRANCH,
             khaslana::ui_i18n::text(messages::WORKING_TREE_MERGE_ACTION_IN_THE_BRANCH_CONTEXT_MENU),
             "merge",
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::REBASE),
+            messages::REBASE,
             khaslana::ui_i18n::text(messages::WORKING_TREE_REBASE_ACTION_IN_THE_BRANCH_CONTEXT_MENU),
             "rebase",
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::RENAME_BRANCH),
+            messages::RENAME_BRANCH,
             khaslana::ui_i18n::text(messages::WORKING_TREE_RENAME_ACTION_IN_THE_BRANCH_CONTEXT_MENU),
             "rename",
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::DELETE_BRANCH),
+            messages::DELETE_BRANCH,
             khaslana::ui_i18n::text(messages::WORKING_TREE_DELETE_CONFIRMATION_IN_THE_BRANCH_CONTEXT_MENU),
             "delete branch",
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::COMPARE_BRANCHES),
+            messages::COMPARE_BRANCHES,
             khaslana::ui_i18n::text(messages::WORKING_TREE_COMPARE_ACTION_IN_THE_BRANCH_CONTEXT_MENU),
             "compare",
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::SET_UPSTREAM_BRANCH),
+            messages::SET_UPSTREAM_BRANCH,
             khaslana::ui_i18n::text(messages::WORKING_TREE_UPSTREAM_SETTING_IN_THE_BRANCH_CONTEXT_MENU),
             khaslana::ui_i18n::text(messages::UPSTREAM_TRACKING),
             MainMode::Worktree,
         ),
         (
-            khaslana::ui_i18n::text(messages::CHERRY_PICK_COMMIT),
+            messages::CHERRY_PICK_COMMIT,
             khaslana::ui_i18n::text(messages::HISTORY_SELECT_A_COMMIT_AND_CHERRY_PICK_FROM_ITS_CONTEXT),
             "cherry-pick",
             MainMode::History,
         ),
         (
-            khaslana::ui_i18n::text(messages::RESET_TO_COMMIT),
+            messages::RESET_TO_COMMIT,
             khaslana::ui_i18n::text(messages::HISTORY_SELECT_A_COMMIT_AND_RESET_FROM_ITS_CONTEXT_MENU),
             "reset",
             MainMode::History,
         ),
         (
-            khaslana::ui_i18n::text(messages::REVERT_COMMIT),
+            messages::REVERT_COMMIT,
             khaslana::ui_i18n::text(messages::HISTORY_SELECT_A_COMMIT_AND_REVERT_FROM_ITS_CONTEXT_MENU),
             khaslana::ui_i18n::text(messages::REVERT_REVERT),
             MainMode::History,
         ),
         (
-            khaslana::ui_i18n::text(messages::UNDO_COMMIT),
+            messages::UNDO_COMMIT,
             khaslana::ui_i18n::text(messages::HISTORY_SELECT_A_COMMIT_AND_UNDO_FROM_ITS_CONTEXT_MENU),
             "uncommit",
             MainMode::History,
         ),
         (
-            khaslana::ui_i18n::text(messages::FILE_HISTORY),
+            messages::FILE_HISTORY,
             khaslana::ui_i18n::text(messages::WORKING_TREE_HISTORY_ACTION_IN_THE_FILE_CONTEXT_MENU),
             khaslana::ui_i18n::text(messages::HISTORY_HISTORY),
             MainMode::Worktree,
@@ -356,11 +529,11 @@ pub(super) fn function_entries(
     ] {
         entries.push(
             SearchEntry::new(
-                title,
+                text(title),
                 description,
                 khaslana::ui_i18n::text(messages::COMMANDS),
                 keywords,
-                SearchTarget::Feature(id, title, mode),
+                SearchTarget::Feature(id, title.key, mode),
             )
             .disabled(repo_reason),
         );
@@ -375,7 +548,8 @@ pub(super) fn function_entries(
     for category in crate::settings_center::SETTINGS_CATEGORY_ORDER {
         let meta = crate::settings_center::settings_pane_meta(category);
         let keywords = match category {
-            SettingsCategory::Credentials => khaslana::ui_i18n::text(messages::SETTINGS_KEYS_TOKENS_ACCOUNTS_SSH_PASSWORDS_CREDENTIALS_TOKEN),
+            SettingsCategory::Credentials => text(messages::SETTINGS_CREDENTIALS_KEYWORDS),
+            SettingsCategory::Ssh => text(messages::SETTINGS_SSH_KEYWORDS),
             SettingsCategory::GitConfig => khaslana::ui_i18n::text(messages::SETTINGS_GIT_CONFIG_USER_NAME_EMAIL_IDENTITY),
             SettingsCategory::Proxy => khaslana::ui_i18n::text(messages::SETTINGS_PROXY_SOCKS_HTTP_HTTPS_PROXY),
             SettingsCategory::Ai => khaslana::ui_i18n::text(messages::SETTINGS_MODELS_PROVIDERS_APIS_SERVICES_PROVIDER_API_AI),
@@ -424,7 +598,7 @@ pub(super) fn function_entries(
                 keywords,
                 SearchTarget::AiSettings(tab),
             )
-            .disabled((!ai_enabled).then_some(khaslana::ui_i18n::text(messages::ENABLE_AI_IN_AI_SETTINGS_FIRST))),
+            .disabled((!ai_enabled).then_some(messages::ENABLE_AI_IN_AI_SETTINGS_FIRST)),
         );
     }
     for (title, description, keywords, target, reason) in [
@@ -450,7 +624,7 @@ pub(super) fn function_entries(
             operation_reason.or_else(|| {
                 snapshot
                     .is_some_and(|snapshot| snapshot.merge_in_progress)
-                    .then_some(khaslana::ui_i18n::text(messages::COMPLETE_OR_ABORT_THE_MERGE_FIRST))
+                    .then_some(messages::COMPLETE_OR_ABORT_THE_MERGE_FIRST)
             }),
         ),
         (
@@ -498,6 +672,11 @@ pub(super) fn function_entries(
     ] {
         entries
             .push(SearchEntry::new(title, description, khaslana::ui_i18n::text(messages::COMMANDS), keywords, target).disabled(reason));
+    }
+    if let Some(remote) = remote {
+        for entry in &mut entries {
+            entry.disabled_reason = remote.function_reason(&entry.target).or(entry.disabled_reason);
+        }
     }
     entries
 }

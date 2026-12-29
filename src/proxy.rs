@@ -1,14 +1,27 @@
-use crate::types::domain_ui_resources;
-use git2::{FetchOptions, ProxyOptions, PushOptions};
+mod exclusions;
+pub mod http;
+pub(crate) mod tunnel;
+mod validation;
+
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use crate::types::{GitError, Result};
+use crate::ssh_host_trust::SshEndpoint;
+use crate::types::{GitError, Result, domain_ui_resources as messages};
+use crate::ui_i18n::{LocalizedMessage, UiMessage, encode};
+use validation::{ProxyFieldKind, parse_proxy};
+pub(crate) use validation::{ensure_git_http_direct, validate_system_proxy};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// 仅供新库初始化和手动添加。旧配置缺字段时必须保留原有路由。
+pub const RECOMMENDED_EXCLUSIONS: &str =
+    "localhost\n127.0.0.0/8\n::1\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\nfc00::/7";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NetworkProxySettings {
     pub mode: NetworkProxyMode,
     pub custom: CustomProxySettings,
+    pub exclusions: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -17,14 +30,27 @@ pub enum NetworkProxyMode {
     Disabled,
     System,
     Custom,
+    /// 加载失败时不允许以默认直连配置继续请求。
+    #[serde(skip)]
+    Unavailable,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CustomProxySettings {
     pub http_proxy: String,
     pub https_proxy: String,
     pub socks5_proxy: String,
+}
+
+impl std::fmt::Debug for CustomProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomProxySettings")
+            .field("http", &!self.http_proxy.is_empty())
+            .field("https", &!self.https_proxy.is_empty())
+            .field("socks5", &!self.socks5_proxy.is_empty())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,103 +61,103 @@ enum RemoteProtocol {
     Other,
 }
 
-impl Default for NetworkProxySettings {
-    fn default() -> Self {
-        Self {
-            mode: NetworkProxyMode::Disabled,
-            custom: CustomProxySettings::default(),
+fn error(message: UiMessage) -> GitError {
+    GitError::Localized(LocalizedMessage::new(message, &[]))
+}
+
+impl NetworkProxySettings {
+    fn checked_rules(&self) -> Result<Vec<exclusions::Rule>> {
+        match self.mode {
+            NetworkProxyMode::Unavailable => return Err(error(messages::PROXY_UNAVAILABLE)),
+            NetworkProxyMode::Custom => self.custom.validate()?,
+            NetworkProxyMode::System | NetworkProxyMode::Disabled => {}
+        }
+        exclusions::parse(&self.exclusions)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.checked_rules().map(|_| ())
+    }
+
+    pub fn exclusion_for_target(&self, target_url: &str) -> Result<Option<String>> {
+        let rules = self.checked_rules()?;
+        let (_, host) = target(target_url)?;
+        Ok(host.and_then(|h| exclusions::matching_rule(&rules, &h)))
+    }
+
+    /// 浏览器有自己的逐请求匹配逻辑，启动时只取协议对应的基础代理。
+    pub fn proxy_for_scheme(&self, https: bool) -> Result<Option<String>> {
+        self.validate()?;
+        self.base_proxy(if https { RemoteProtocol::Https } else { RemoteProtocol::Http })
+    }
+
+    fn base_proxy(&self, protocol: RemoteProtocol) -> Result<Option<String>> {
+        match self.mode {
+            NetworkProxyMode::Disabled => Ok(None),
+            NetworkProxyMode::System => system_proxy(protocol),
+            NetworkProxyMode::Custom => Ok(self.custom.proxy_for_protocol(protocol)),
+            NetworkProxyMode::Unavailable => Err(error(messages::PROXY_UNAVAILABLE)),
+        }
+    }
+
+    /// 只有显式直连、命中排除或没有对应代理时返回 None。配置错误由调用方终止请求。
+    pub fn proxy_url_for_target(&self, target_url: &str) -> Result<Option<String>> {
+        let rules = self.checked_rules()?;
+        let (protocol, host) = target(target_url)?;
+        let proxy = self.base_proxy(protocol)?;
+        if host.is_some_and(|host| exclusions::matching_rule(&rules, &host).is_some()) {
+            return Ok(None);
+        }
+        Ok(proxy)
+    }
+
+    pub fn describe_for_remote(&self, remote_url: Option<&str>) -> String {
+        let Some(url) = remote_url else { return encode(messages::NO_PROXY, &[]) };
+        if self.mode != NetworkProxyMode::Disabled {
+            match self.exclusion_for_target(url) {
+                Ok(Some(rule)) => return encode(messages::PROXY_EXCLUDED, &[("rule", &rule)]),
+                Err(_) => return encode(messages::PROXY_UNAVAILABLE, &[]),
+                Ok(None) => {}
+            }
+        }
+        match self.mode {
+            NetworkProxyMode::Disabled => encode(messages::NO_PROXY, &[]),
+            NetworkProxyMode::System => encode(messages::USING_A_PROXY_FROM_GIT_CONFIGURATION_OR_ENVIRONMENT_VARIABLES, &[]),
+            NetworkProxyMode::Custom => self.custom.proxy_for_remote(Some(url))
+                .map(|url| describe_proxy(messages::USING_CUSTOM_PROXY, &url))
+                .unwrap_or_else(|| encode(messages::NO_MATCHING_CUSTOM_PROXY_CONNECTING_DIRECTLY, &[])),
+            NetworkProxyMode::Unavailable => encode(messages::PROXY_UNAVAILABLE, &[]),
         }
     }
 }
 
-impl NetworkProxySettings {
-    /// 返回给定目标 URL 应使用的代理地址（供 ureq 等通用 HTTP 客户端使用）。
-    ///
-    /// - Disabled：None（直连）。
-    /// - System：读取 http_proxy/https_proxy 环境变量，返回非空值。
-    /// - Custom：按目标协议选择 https_proxy/http_proxy/socks5_proxy。
-    ///
-    /// 与 git2 的 ProxyOptions 不同，这里返回字符串供非 libgit2 的 HTTP 客户端使用。
-    pub fn proxy_url_for_target(&self, target_url: &str) -> Option<String> {
-        match self.mode {
-            NetworkProxyMode::Disabled => None,
-            NetworkProxyMode::System => system_proxy_for_url(target_url),
-            NetworkProxyMode::Custom => self.custom.proxy_for_remote(Some(target_url)),
-        }
-    }
+fn describe_proxy(message: UiMessage, value: &str) -> String {
+    let Ok(url) = parse_proxy(value, ProxyFieldKind::Any) else {
+        return encode(messages::INVALID_PROXY_ADDRESS, &[]);
+    };
+    // 绝不把 URL 中的账号、密码放进消息参数。
+    let address = format!("{}://{}", url.scheme(), &url[url::Position::BeforeHost..url::Position::BeforePath]);
+    encode(message, &[("url", &address)])
+}
 
-    pub fn validate(&self) -> Result<()> {
-        if self.mode == NetworkProxyMode::Custom {
-            self.custom.validate()?;
-        }
-        Ok(())
-    }
-
-    pub fn apply_to_fetch_options<'a>(
-        &self,
-        options: &mut FetchOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        if let Some(proxy) = self.proxy_options_for_remote(remote_url)? {
-            options.proxy_options(proxy);
-        }
-        Ok(())
-    }
-
-    pub fn apply_to_push_options<'a>(
-        &self,
-        options: &mut PushOptions<'a>,
-        remote_url: Option<&str>,
-    ) -> Result<()> {
-        if let Some(proxy) = self.proxy_options_for_remote(remote_url)? {
-            options.proxy_options(proxy);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn proxy_options_for_remote<'a>(
-        &self,
-        remote_url: Option<&str>,
-    ) -> Result<Option<ProxyOptions<'a>>> {
-        match self.mode {
-            NetworkProxyMode::Disabled => Ok(Some(ProxyOptions::new())),
-            NetworkProxyMode::System => {
-                let mut options = ProxyOptions::new();
-                // 系统代理交给 libgit2 的 GIT_PROXY_AUTO：Git 配置优先，其次环境变量。
-                if remote_url.map(remote_protocol) != Some(RemoteProtocol::Ssh) {
-                    options.auto();
-                }
-                Ok(Some(options))
-            }
-            NetworkProxyMode::Custom => {
-                self.custom.validate()?;
-                let Some(url) = self.custom.proxy_for_remote(remote_url) else {
-                    return Ok(Some(ProxyOptions::new()));
-                };
-                validate_proxy_url(&url, ProxyFieldKind::Any)?;
-                Ok(Some(proxy_options_from_url(url)))
-            }
-        }
-    }
-
-    pub fn describe_for_remote(&self, remote_url: Option<&str>) -> String {
-        match self.mode {
-            NetworkProxyMode::Disabled => crate::ui_i18n::text(domain_ui_resources::NO_PROXY).into(),
-            NetworkProxyMode::System => crate::ui_i18n::text(domain_ui_resources::USING_A_PROXY_FROM_GIT_CONFIGURATION_OR_ENVIRONMENT_VARIABLES).into(),
-            NetworkProxyMode::Custom => self
-                .custom
-                .proxy_for_remote(remote_url)
-                .map(|url| crate::ui_i18n::format(domain_ui_resources::USING_CUSTOM_PROXY, &[("url", &format!("{}", url))]))
-                .unwrap_or_else(|| crate::ui_i18n::text(domain_ui_resources::NO_MATCHING_CUSTOM_PROXY_CONNECTING_DIRECTLY).into()),
-        }
+pub(crate) fn describe_system_route(proxy: Option<&str>) -> String {
+    match proxy {
+        Some(url) => describe_proxy(messages::SYSTEM_PROXY_ROUTE, url),
+        None => encode(messages::NO_PROXY, &[]),
     }
 }
 
 impl CustomProxySettings {
     pub fn validate(&self) -> Result<()> {
-        validate_optional_proxy_url(&self.http_proxy, ProxyFieldKind::Http)?;
-        validate_optional_proxy_url(&self.https_proxy, ProxyFieldKind::Https)?;
-        validate_optional_proxy_url(&self.socks5_proxy, ProxyFieldKind::Socks5)?;
+        for (value, kind) in [
+            (&self.http_proxy, ProxyFieldKind::Http),
+            (&self.https_proxy, ProxyFieldKind::Http),
+            (&self.socks5_proxy, ProxyFieldKind::Socks5),
+        ] {
+            if !value.trim().is_empty() {
+                parse_proxy(value.trim(), kind)?;
+            }
+        }
         Ok(())
     }
 
@@ -144,118 +170,93 @@ impl CustomProxySettings {
     }
 
     pub fn proxy_for_remote(&self, remote_url: Option<&str>) -> Option<String> {
-        let settings = self.normalized();
-        let protocol = remote_url
-            .map(remote_protocol)
-            .unwrap_or(RemoteProtocol::Other);
-        let candidates = match protocol {
-            RemoteProtocol::Http => [settings.http_proxy.as_str(), settings.socks5_proxy.as_str()],
-            RemoteProtocol::Https => [
-                settings.https_proxy.as_str(),
-                settings.socks5_proxy.as_str(),
-            ],
-            RemoteProtocol::Ssh => [settings.socks5_proxy.as_str(), ""],
-            RemoteProtocol::Other => ["", ""],
+        self.proxy_for_protocol(target(remote_url?).ok()?.0)
+    }
+
+    pub(crate) fn ssh_proxy(&self) -> Option<String> {
+        self.proxy_for_protocol(RemoteProtocol::Ssh)
+    }
+
+    fn proxy_for_protocol(&self, protocol: RemoteProtocol) -> Option<String> {
+        // 顺序只用于选择已填写的字段。选定后连接失败不会尝试其他线路。
+        let (http, https, socks) = (&self.http_proxy, &self.https_proxy, &self.socks5_proxy);
+        let fields = match protocol {
+            RemoteProtocol::Http => [http, socks, https],
+            RemoteProtocol::Https => [https, http, socks],
+            RemoteProtocol::Ssh => [socks, http, https],
+            RemoteProtocol::Other => return None,
         };
-        first_non_empty(candidates)
+        fields.into_iter().map(|s| s.trim()).find(|s| !s.is_empty()).map(str::to_owned)
     }
 }
 
-fn proxy_options_from_url<'a>(url: impl AsRef<str>) -> ProxyOptions<'a> {
-    let mut options = ProxyOptions::new();
-    options.url(url.as_ref());
-    options
+// SSH 在 Git 配置未指定代理时，与设备共用环境变量的协议优先级。
+pub(crate) fn ssh_environment_proxy() -> Result<Option<String>> {
+    let mut selected = None;
+    let mut best = u8::MAX;
+    for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        match std::env::var(key) {
+            Ok(value) if !value.trim().is_empty() => {
+                let value = value.trim();
+                let url = parse_proxy(value, ProxyFieldKind::Any)?;
+                let rank = match url.scheme() { "http" => 1, "https" => 2, _ => 0 };
+                if rank < best {
+                    selected = Some(value.to_owned());
+                    best = rank;
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => return Err(error(messages::INVALID_PROXY_ADDRESS)),
+            _ => {}
+        }
+    }
+    Ok(selected)
 }
 
-fn first_non_empty<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    values
-        .into_iter()
-        .find(|value| !value.trim().is_empty())
-        .map(|value| value.trim().to_string())
-}
-
-/// 读取系统/环境变量代理：https URL 取 https_proxy/HTTPS_PROXY，
-/// 其它取 http_proxy/HTTP_PROXY；ALL_PROXY 作为兜底。
-fn system_proxy_for_url(target_url: &str) -> Option<String> {
-    let protocol = remote_protocol(target_url);
-    let env_keys: &[&str] = match protocol {
-        RemoteProtocol::Https => &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
-        _ => &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
+fn system_proxy(protocol: RemoteProtocol) -> Result<Option<String>> {
+    let keys = match protocol {
+        RemoteProtocol::Https => ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
+        RemoteProtocol::Http => ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
+        RemoteProtocol::Ssh => return ssh_environment_proxy(),
+        RemoteProtocol::Other => return Ok(None),
     };
-    env_keys
-        .iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
-        .map(|value| value.trim().to_string())
+    for key in keys {
+        match std::env::var(key) {
+            Ok(value) if !value.trim().is_empty() => {
+                validate_system_proxy(value.trim())?;
+                return Ok(Some(value.trim().into()));
+            }
+            Err(std::env::VarError::NotUnicode(_)) => return Err(error(messages::INVALID_PROXY_ADDRESS)),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
-#[derive(Clone, Copy)]
-enum ProxyFieldKind {
-    Http,
-    Https,
-    Socks5,
-    Any,
-}
-
-fn validate_optional_proxy_url(value: &str, kind: ProxyFieldKind) -> Result<()> {
+fn target(value: &str) -> Result<(RemoteProtocol, Option<String>)> {
     let value = value.trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    validate_proxy_url(value, kind)
-}
-
-fn validate_proxy_url(value: &str, kind: ProxyFieldKind) -> Result<()> {
-    // 控制字符和空白会原样进入 libcurl/ureq 的 URL 解析：curl 可能拒绝，
-    // ureq 解析失败时该请求会被取消，都会让代理静默失效。
-    if value
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::PROXY_URLS_CANNOT_CONTAIN_CONTROL_CHARACTERS_OR_WHITESPACE, &[])));
-    }
-    let lower = value.trim().to_ascii_lowercase();
-    let valid = match kind {
-        ProxyFieldKind::Http | ProxyFieldKind::Https => {
-            lower.starts_with("http://") || lower.starts_with("https://")
+    if let Some((scheme, rest)) = value.split_once("://") {
+        let protocol = match scheme.to_ascii_lowercase().as_str() {
+            "http" => Some(RemoteProtocol::Http),
+            "https" => Some(RemoteProtocol::Https),
+            _ => None,
+        };
+        if let Some(protocol) = protocol {
+            let invalid = || error(messages::INVALID_PROXY_TARGET);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.is_empty() || authority.contains('\\') || authority.chars().any(char::is_control) {
+                return Err(invalid());
+            }
+            let url = Url::parse(value).map_err(|_| invalid())?;
+            return Ok((protocol, Some(url.host_str().ok_or_else(invalid)?.into())));
         }
-        ProxyFieldKind::Socks5 => lower.starts_with("socks5://") || lower.starts_with("socks5h://"),
-        ProxyFieldKind::Any => {
-            lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("socks5://")
-                || lower.starts_with("socks5h://")
-        }
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::UNSUPPORTED_PROXY_URL_SCHEME_USE_HTTP_HTTPS_SOCKS5_OR_SOCKS5H, &[])))
+    } else if value.split_once(':').is_some_and(|(prefix, _)| prefix.contains(['/', '\\'])) {
+        // 本地文件名可含冒号。只有第一个路径分隔符之前的冒号才可能是 SCP 地址。
+        return Ok((RemoteProtocol::Other, None));
     }
-}
-
-fn remote_protocol(url: &str) -> RemoteProtocol {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("http://") {
-        RemoteProtocol::Http
-    } else if lower.starts_with("https://") {
-        RemoteProtocol::Https
-    } else if lower.split_once("://").is_some_and(|(scheme, _)| crate::ssh_host_trust::is_ssh_scheme(scheme))
-        || looks_like_scp_ssh_url(&lower)
-    {
-        RemoteProtocol::Ssh
-    } else {
-        RemoteProtocol::Other
+    if let Some(endpoint) = SshEndpoint::from_url(value)? {
+        return Ok((RemoteProtocol::Ssh, Some(endpoint.host)));
     }
-}
-
-fn looks_like_scp_ssh_url(value: &str) -> bool {
-    let Some(at) = value.find('@') else {
-        return false;
-    };
-    let Some(colon) = value[at + 1..].find(':') else {
-        return false;
-    };
-    !value[..at].contains("://") && colon > 0
+    Ok((RemoteProtocol::Other, None))
 }
 
 #[cfg(test)]

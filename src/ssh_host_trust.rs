@@ -77,11 +77,6 @@ pub const MISSING_RAW_KEY: UiMessage = UiMessage::new(
     "SSH 后端未提供支持的原始主机公钥；连接已阻止。",
     "The SSH backend did not provide a supported raw host key; connection blocked.",
 );
-pub const UNSUPPORTED_PROXY: UiMessage = UiMessage::new(
-    "ssh_trust.unsupported_proxy",
-    "内置 SSH 后端不支持当前有效代理；连接已阻止，不会改为直连。",
-    "The built-in SSH backend does not support the effective proxy; connection blocked without falling back to a direct connection.",
-);
 pub const RESOURCES: &[UiMessage] = &[
     INVALID_ENDPOINT,
     REJECTED,
@@ -90,7 +85,6 @@ pub const RESOURCES: &[UiMessage] = &[
     SYSTEM_CHANGED,
     UNSAFE_KNOWN_HOSTS,
     MISSING_RAW_KEY,
-    UNSUPPORTED_PROXY,
 ];
 fn error(message: UiMessage) -> GitError {
     GitError::Localized(LocalizedMessage::new(message, &[]))
@@ -122,10 +116,13 @@ impl SshEndpoint {
         {
             (rest.split(['/', '?', '#']).next().unwrap_or(""), true)
         } else if url.contains("://") || !url.contains(':') || url.as_bytes().get(1) == Some(&b':')
+            || url.split_once(':').is_some_and(|(prefix, _)| prefix.contains(['/', '\\']))
         {
             return Ok(None);
         } else {
-            let rest = url.rsplit_once('@').map_or(url, |(_, rest)| rest);
+            // SCP 的仓库路径也能包含 @ 和冒号，不能用路径末尾的内容替换真实主机。
+            let rest = url.split_once('@').filter(|(user, _)| !user.contains(':'))
+                .map_or(url, |(_, rest)| rest);
             let end = if rest.starts_with('[') {
                 rest.find("]:").map(|i| i + 1)
             } else {
@@ -308,26 +305,6 @@ pub fn fingerprint(raw: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(raw)))
 }
 
-pub fn ensure_supported_proxy(
-    settings: &crate::proxy::NetworkProxySettings,
-    url: Option<&str>,
-) -> Result<()> {
-    settings.validate()?;
-    if let Some(url) = url
-        && SshEndpoint::from_url(url)?.is_some()
-    {
-        let git_proxy = settings.mode == crate::proxy::NetworkProxyMode::System
-            && git2::Config::open_default()
-                .ok()
-                .and_then(|config| config.get_string("http.proxy").ok())
-                .is_some_and(|value| !value.trim().is_empty());
-        if settings.proxy_url_for_target(url).is_some() || git_proxy {
-            return Err(error(UNSUPPORTED_PROXY));
-        }
-    }
-    Ok(())
-}
-
 pub fn install_certificate_check<'a>(
     callbacks: &mut git2::RemoteCallbacks<'a>,
     remote_url: Option<&str>,
@@ -363,6 +340,7 @@ pub fn install_certificate_check<'a>(
             raw,
             provider.as_ref(),
             Duration::from_secs(120),
+            None,
         )
         .map_err(|err| {
             let message = match err {
@@ -386,12 +364,13 @@ pub fn install_certificate_check<'a>(
     });
 }
 
-fn verify(
+pub(crate) fn verify(
     endpoint: &SshEndpoint,
     algorithm: &str,
     raw: &[u8],
     provider: &dyn HostTrustProvider,
     timeout: Duration,
+    storage: Option<&AppStorage>,
 ) -> Result<()> {
     let system = system_known_hosts(endpoint, algorithm, raw);
     match system {
@@ -401,10 +380,15 @@ fn verify(
         }
         _ => {}
     }
-    let storage = AppStorage::open_default()?;
-    verify_with_storage(
-        &storage, endpoint, algorithm, raw, provider, timeout, system,
-    )
+    let default_storage;
+    let storage = match storage {
+        Some(storage) => storage,
+        None => {
+            default_storage = AppStorage::open_default()?;
+            &default_storage
+        }
+    };
+    verify_with_storage(storage, endpoint, algorithm, raw, provider, timeout, system)
 }
 
 fn verify_with_storage(

@@ -5,21 +5,9 @@ mod deep_messages;
 use super::*;
 use super::document::{card, column, hint, text, edit_tool_selection};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::ElementExt;
-use gpui_kit::component::{Icon, Sizable, Disableable, button::{Button, ButtonVariants}, collapsible::Collapsible, menu::{DropdownMenu, PopupMenu, PopupMenuItem}};
-
-type MenuWidth = std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>;
-
-pub(super) fn measure_menu_field(field: gpui::Div, width: MenuWidth) -> gpui::Div {
-    field.on_prepaint(move |bounds, _, _| width.set(Some(bounds.size.width)))
-}
-
-pub(super) fn fit_menu(menu: PopupMenu, width: &MenuWidth, window: &Window) -> PopupMenu {
-    // Kit 的 min_w / max_w 都作用于菜单内容盒；同时设置才能覆盖默认最大宽度。
-    let available = (window.viewport_size().width - px(16.0)).max(px(1.0));
-    let width = width.get().unwrap_or(px(200.0)).min(available).max(px(1.0));
-    menu.min_w(width).max_w(width)
-}
+use gpui_kit::component::{Icon, Sizable, Disableable, button::{Button, ButtonVariants}, collapsible::Collapsible, menu::{DropdownMenu, PopupMenuItem}};
+use crate::ui::components::MenuWidth;
+pub(super) use crate::ui::components::{fit_menu, measure_menu_field};
 
 pub(super) fn icon(name: IconName, color: u32) -> Icon {
     Icon::new(name).with_size(px(16.0)).text_color(rgb(color))

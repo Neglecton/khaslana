@@ -44,6 +44,7 @@ impl RepositoryView {
 
         let content = match dialog {
             DialogState::CloneRepo => self.render_clone_dialog(window, cx).into_any_element(),
+            DialogState::RemoteDevice => self.render_device_dialog(window, cx),
             DialogState::CreateBranch => self
                 .render_create_branch_dialog(window, cx)
                 .into_any_element(),
@@ -2442,12 +2443,17 @@ impl RepositoryView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        self.dialog_panel(khaslana::ui_i18n::text(messages::ADD_CREDENTIALS), cx)
-            .w(px(680.0))
-            .max_h(px(760.0))
+        let ssh = self.credential_form_mode == CredentialFormMode::Ssh;
+        let (width, height) = dialog_panel_size(window, 680.0, if ssh { 760.0 } else { 580.0 });
+        let handle = self.scroll_handle("credential-form-fields");
+        let fields = div()
+            .id("credential-form-fields")
+            .flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0)).gap_3().pr_2()
+            .overflow_y_scroll().track_scroll(&handle)
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(
@@ -2473,8 +2479,7 @@ impl RepositoryView {
             .when(
                 self.credential_form_mode == CredentialFormMode::Ssh,
                 |this| {
-                    this.child(self.button(khaslana::ui_i18n::text(crate::ssh_ui_resources::GENERATE), !self.ssh_ui.generating,
-                        |this, _, _| this.open_generate_ssh_key(), cx))
+                    this.child(self.credential_managed_key_picker(cx))
                     .child(self.render_ssh_credential_discovery(cx))
                     .child(
                         div()
@@ -2482,19 +2487,18 @@ impl RepositoryView {
                             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
                             .child(khaslana::ui_i18n::text(messages::PREFER_SSH_AGENT_WHEN_USING_A_PRIVATE_KEY_FILE_ONLY)),
                     )
-                    .child(self.toggle_row(
-                        "credential-form-use-ssh-agent",
-                        khaslana::ui_i18n::text(messages::USE_SSH_AGENT_DO_NOT_SAVE_A_PRIVATE_KEY_PATH),
-                        self.credential_use_ssh_agent,
-                        |this, _, _| {
-                            this.credential_use_ssh_agent = !this.credential_use_ssh_agent;
-                            if this.credential_use_ssh_agent {
-                                this.credential_key_path.clear();
-                                this.credential_passphrase.clear();
-                            }
-                        },
-                        cx,
-                    ))
+                    .child({
+                        let label = khaslana::ui_i18n::text(messages::USE_SSH_AGENT_DO_NOT_SAVE_A_PRIVATE_KEY_PATH);
+                        self.toggle_switch("credential-form-use-ssh-agent", self.credential_use_ssh_agent, false,
+                            |this, checked, _, _| {
+                                this.ssh_ui.reset_credential_key();
+                                this.credential_use_ssh_agent = checked;
+                                if checked {
+                                    this.credential_key_path.clear();
+                                    this.credential_passphrase.clear();
+                                }
+                            }, cx).label(label).accessibility_label(label)
+                    })
                     .when(!self.credential_use_ssh_agent, |this| {
                         this.child(
                             div()
@@ -2519,18 +2523,21 @@ impl RepositoryView {
                                     cx,
                                 )),
                         )
-                        .child(self.input(
-                            FieldId::CredentialPassphrase,
-                            false,
-                            window,
-                            cx,
-                        ))
+                        .child(if self.ssh_ui.credential_key_pending()
+                            && let Some(field) = self.kit_field(FieldId::CredentialPassphrase)
+                        {
+                            field.render(false, true, false)
+                        } else {
+                            self.input(FieldId::CredentialPassphrase, false, window, cx)
+                        })
                     })
                 },
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(
@@ -2546,41 +2553,37 @@ impl RepositoryView {
                         cx,
                     ))
                     .child(self.credential_scope_button(khaslana::ui_i18n::text(messages::SAME_HOST), CredentialScope::Host, true, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(self.button(
-                        khaslana::ui_i18n::text(messages::CANCEL),
-                        !self.busy,
-                        |this, _, _| this.close_credential_form(),
-                        cx,
-                    ))
-                    .child(self.primary_button(
-                        khaslana::ui_i18n::text(messages::SAVE),
-                        !self.busy,
-                        |this, _, _| this.save_credential_form(),
-                        cx,
-                    )),
-            )
+            );
+        self.dialog_panel(khaslana::ui_i18n::text(messages::ADD_CREDENTIALS), cx)
+            .w(width).h(height).min_h(px(0.0))
+            .child(scrollable_frame_when("credential-form-fields", ScrollbarMode::Vertical,
+                fields.into_any_element(), handle, true, cx))
+            .child(dialog_actions().flex_none().flex_wrap()
+                .child(self.button(
+                    khaslana::ui_i18n::text(messages::CANCEL),
+                    !self.busy,
+                    |this, _, _| this.close_credential_form(),
+                    cx,
+                ))
+                .child(self.primary_button(
+                    khaslana::ui_i18n::text(messages::SAVE),
+                    !self.busy && !self.ssh_ui.credential_key_pending(),
+                    |this, _, _| this.save_credential_form(),
+                    cx,
+                )))
     }
 
     /// 凭据管理页的分组（Kit `SettingGroup` 列表）。
     ///
-    /// 一组「凭据」：操作按钮 + 凭据列表（行内点击看详情、右键菜单、测试 /
-    /// 删除）；新增/编辑表单打开时内嵌在列表之后。表单的 Enter 提交、IME
-    /// 与操作遮罩语义都挂在 `active_dialog == CredentialForm` 上，不随承载
-    /// 从模态弹窗改为页内分区而改变。表单输入全部经
-    /// `this.input(FieldId, compact, window, cx)` 复用 `src/ui/fields.rs` 的
-    /// `TextFieldState` 宿主，不新建第二套输入状态。
-    ///
-    /// `Entity` 非 `Copy`：每个 `move` 闭包各自 `cx.entity()` 取一份句柄。
-    ///
-    /// 主线把本函数接入 `settings_pane_groups` 前暂无调用方。
-    #[allow(dead_code)]
+    /// 此页只展示凭据操作与列表。表单由 `CredentialForm` 弹窗承载，
+    /// 托管密钥和受信任主机在独立的 SSH 管理页维护。
     pub(crate) fn settings_credentials_groups(&self, cx: &mut Context<Self>) -> Vec<SettingGroup> {
+        let keywords = [
+            khaslana::ui_i18n::text(crate::main_ui_resources::CREDENTIALS),
+            khaslana::ui_i18n::text(messages::CREDENTIALS),
+            khaslana::ui_i18n::text(messages::ADD_CREDENTIALS),
+            "凭据管理", "credentials", "令牌", "token", "OAuth", "HTTPS",
+        ];
         let group = SettingGroup::new()
             .item(crate::settings_center::settings_group_heading(
                 khaslana::ui_i18n::text(messages::CREDENTIALS),
@@ -2588,7 +2591,7 @@ impl RepositoryView {
                     khaslana::ui_i18n::text(messages::SECRETS_ARE_STORED_ONLY_IN_THE_SYSTEM_CREDENTIAL_MANAGER_PASSWORDS)
                         .into(),
                 ),
-            ))
+            ).keywords(keywords))
             .item(SettingItem::render({
                 let view = cx.entity();
                 move |_options, _window, cx| {
@@ -2611,7 +2614,7 @@ impl RepositoryView {
                             ))
                     })
                 }
-            }))
+            }).keywords(keywords))
             .item(SettingItem::render({
                 let view = cx.entity();
                 move |_options, _window, cx| {
@@ -2765,11 +2768,9 @@ impl RepositoryView {
                             )
                     })
                 }
-            }));
+            }).keywords(keywords));
 
-        let mut groups = vec![group];
-        groups.extend(self.settings_ssh_groups(cx));
-        groups
+        vec![group]
     }
 
     fn render_credential_details_dialog(

@@ -73,6 +73,8 @@ impl RepositoryView {
             remote_credential_bindings,
             credential_records: Vec::new(),
             ssh_ui: repository_ssh_ui::SshUiState::new(cx),
+            device_dialog: device_dialog::DeviceDialogState::new(cx),
+            remote_workspaces: repository_remote::RemoteWorkspaces::load(&storage),
             workflow_templates: Vec::new(),
             workflow_templates_request_id: 0,
             workflow_template_dir: None,
@@ -376,6 +378,8 @@ impl RepositoryView {
                 .with_value(proxy_custom.https_proxy),
             proxy_socks5_url: TextFieldState::localized(cx, messages::SOCKS5_PROXY_URL)
                 .with_value(proxy_custom.socks5_proxy),
+            proxy_exclusions: TextFieldState::localized(cx, messages::PROXY_EXCLUSIONS)
+                .with_value(proxy_settings.exclusions.clone()),
             git_config_ui: crate::git_config_view::GitConfigUiState::new(cx),
             // Kit 输入宿主按需创建（见 `ui::fields`）。
             kit_fields: Vec::new(),
@@ -665,18 +669,24 @@ impl RepositoryView {
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.last_active_at = now_epoch_secs();
             // 记录最近打开时间，供仓库切换下拉排序。
-            if let Some(path) = tab.repo_path.clone() {
-                let _ = self.storage.upsert_recent_repo(&path);
+            match tab.location() {
+                Some(WorkspaceLocation::Local(path)) => { let _ = self.storage.upsert_recent_repo(&path); }
+                Some(WorkspaceLocation::Remote(location)) => { let _ = self.storage.upsert_remote_recent(&location); }
+                None => {}
             }
         }
         // 切换仓库保持当前区域：主模式（工作区/提交记录/工作流/图谱）跟随切换
         // 带过去；专用页面（追溯/浏览/冲突等）不继承，落回目标 tab 自身模式。
         self.inherit_main_mode(previous_mode);
-        self.ensure_history_loaded();
+        if !self.is_remote_workspace() {
+            self.ensure_history_loaded();
+        }
         self.sync_conflict_mode_with_snapshot();
         self.save_session();
-        // 切换仓库后自动本地刷新
-        self.refresh();
+        // 离线标签只在明确请求重连时发起认证。
+        if !self.is_remote_workspace() || (!self.remote_workspace_offline() && !self.busy) {
+            self.refresh();
+        }
         // Git 配置页打开时，仓库级配置随活动仓库切换重新加载（不污染其他仓库）。
         if self.settings_center == Some(SettingsCategory::GitConfig) {
             self.reload_git_config();
@@ -695,14 +705,31 @@ impl RepositoryView {
     /// 必须在 `active_tab` 已指向目标 tab 之后调用（经 Deref 写入该 tab）。
     pub(crate) fn inherit_main_mode(&mut self, previous: Option<MainMode>) {
         if let Some(mode) = inheritable_main_mode(previous) {
-            self.main_mode = mode;
+            self.main_mode = if self.is_remote_workspace() && !matches!(mode, MainMode::Worktree | MainMode::History) {
+                MainMode::Worktree
+            } else {
+                mode
+            };
         }
     }
 
     pub(crate) fn close_tab(&mut self, tab_id: RepoTabId) {
+        self.close_tab_inner(tab_id, true);
+    }
+
+    // 移除设备的后台结果可能在新弹窗打开后才到达，只回收原设备的标签资源。
+    pub(crate) fn close_removed_device_tab(&mut self, tab_id: RepoTabId) {
+        self.close_tab_inner(tab_id, false);
+    }
+
+    fn close_tab_inner(&mut self, tab_id: RepoTabId, dismiss_popups: bool) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
+        if self.remote_write_in_progress(tab_id) {
+            self.last_error = Some(ui_encode(messages::AN_OPERATION_IS_RUNNING, &[]));
+            return;
+        }
         self.cancel_ssh_host_operations_for_tab(tab_id);
         self.tabs[index].recovery.cancel_tasks();
         if let Some(run) = self.tabs[index].workflow_state.active_run.as_ref() {
@@ -713,7 +740,9 @@ impl RepositoryView {
         {
             self.close_dialog();
         }
-        self.close_popups();
+        if dismiss_popups {
+            self.close_popups();
+        }
         self.tabs.remove(index);
         // 清理该 tab 的滚动句柄：句柄按 `tab-{id}:` 前缀入表，不随 tab 关闭
         // 移除会长期缓慢积累（频繁开合仓库时无上限）。
@@ -792,8 +821,8 @@ impl RepositoryView {
         }
     }
 
-    fn load_session_state(&self) -> Option<SessionState> {
-        match self.storage.load_session_state() {
+    fn load_session_state(&self) -> Option<WorkspaceSession> {
+        match self.storage.load_workspace_session() {
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!("session load skipped: {err}");
@@ -817,10 +846,10 @@ impl RepositoryView {
     }
 
     fn load_proxy_settings(storage: &khaslana::AppStorage) -> NetworkProxySettings {
-        storage
-            .load_proxy_settings()
-            .inspect_err(|err| tracing::warn!("network proxy settings load skipped: {err}"))
-            .unwrap_or_default()
+        storage.load_proxy_settings().unwrap_or_else(|_| {
+            tracing::warn!("network proxy settings unavailable");
+            NetworkProxySettings { mode: NetworkProxyMode::Unavailable, ..Default::default() }
+        })
     }
 
     fn load_ai_provider_settings(storage: &khaslana::AppStorage) -> AiProviderSettings {
@@ -971,10 +1000,22 @@ impl RepositoryView {
         }
     }
 
-    pub(crate) fn save_proxy_settings(&self) {
-        if let Err(err) = self.storage.save_proxy_settings(&self.proxy_settings) {
-            tracing::warn!("network proxy settings write skipped: {err}");
+    fn apply_proxy_settings(&mut self, settings: NetworkProxySettings) -> bool {
+        let changed = self.proxy_settings != settings;
+        if changed && !self.can_change_device_proxy() {
+            self.last_error = Some(khaslana::ui_i18n::encode(crate::remote_workspace_resources::BUSY, &[]));
+            return false;
         }
+        // 预检和写库之间不让出 UI。持久化失败不能断开仍使用旧配置的会话。
+        if let Err(err) = self.storage.save_proxy_settings(&settings) {
+            self.last_error = Some(repository_operations::repository_open_error(err));
+            return false;
+        }
+        if changed {
+            self.proxy_settings = settings;
+            self.prepare_device_proxy_change();
+        }
+        true
     }
 
     pub(crate) fn diff_encoding_choice_for_path(&self, path: &Path) -> DiffEncodingChoice {
@@ -986,31 +1027,46 @@ impl RepositoryView {
     }
 
     pub(crate) fn current_diff_encoding_choice(&self) -> DiffEncodingChoice {
-        self.repo_path
-            .as_ref()
-            .map(|path| self.diff_encoding_choice_for_path(path))
+        if let Some(remote) = &self.remote_workspace {
+            return self.remote_workspaces.encodings.get(&remote.location).copied().unwrap_or_default();
+        }
+        self.path_key()
+            .and_then(|key| self.diff_encoding_preferences.repositories.get(&key).copied())
             .unwrap_or_default()
     }
 
     pub(crate) fn set_current_diff_encoding(&mut self, encoding: DiffEncodingChoice) {
-        let Some(repo_path) = self.repo_path.clone() else {
+        if let Some(remote) = &self.remote_workspace {
+            let location = remote.location.clone();
+            if let Err(err) = self.storage.save_remote_diff_encoding(&location, encoding) {
+                self.last_error = Some(repository_operations::repository_open_error(err));
+                return;
+            }
+            if encoding == DiffEncodingChoice::Auto {
+                self.remote_workspaces.encodings.remove(&location);
+            } else {
+                self.remote_workspaces.encodings.insert(location, encoding);
+            }
+        } else if let Some(key) = self.path_key() {
+            if encoding == DiffEncodingChoice::Auto {
+                self.diff_encoding_preferences.repositories.remove(&key);
+            } else {
+                self.diff_encoding_preferences.repositories.insert(key, encoding);
+            }
+            self.save_diff_encoding_preferences();
+        } else {
             self.last_error = Some(khaslana::ui_i18n::encode(messages::OPEN_A_REPOSITORY_FIRST, &[]));
             return;
-        };
-        let key = normalize_repo_path(&repo_path);
-        if encoding == DiffEncodingChoice::Auto {
-            self.diff_encoding_preferences.repositories.remove(&key);
-        } else {
-            self.diff_encoding_preferences
-                .repositories
-                .insert(key, encoding);
         }
-        self.save_diff_encoding_preferences();
         self.status = khaslana::ui_i18n::encode(messages::DIFF_ENCODING_CHANGED_TO, &[("arg0", &(encoding.label()).to_string())]);
         self.reload_visible_diffs_after_encoding_change();
     }
 
     fn reload_visible_diffs_after_encoding_change(&mut self) {
+        if self.is_remote_workspace() {
+            self.reload_visible_diffs_after_options_change();
+            return;
+        }
         self.diff_cache.borrow_mut().clear();
         if let Some(diff) = self.diff.clone() {
             self.load_diff(diff.path.clone(), diff.scope.clone());
@@ -1039,26 +1095,19 @@ impl RepositoryView {
         if self.restoring_session {
             return;
         }
-        let repo_paths = dedupe_repo_paths(
-            self.tabs
-                .iter()
-                .filter_map(|tab| tab.repo_path.clone())
-                .collect::<Vec<_>>(),
-        );
-        let active_repo_path = self
-            .active_tab()
-            .and_then(|tab| tab.repo_path.as_ref())
-            .cloned();
-        let state = SessionState {
-            repo_paths,
-            active_repo_path,
+        let mut seen = HashSet::new();
+        let state = WorkspaceSession {
+            tabs: self.tabs.iter().filter_map(RepoTabState::location)
+                .filter(|location| seen.insert(repository_remote::location_key(location)))
+                .collect(),
+            active: self.active_tab().and_then(RepoTabState::location),
         };
-        if let Err(err) = self.storage.save_session_state(&state) {
+        if let Err(err) = self.storage.save_workspace_session(&state) {
             tracing::warn!("session write skipped: {err}");
         }
     }
 
-    fn restore_session(&mut self) {
+    pub(crate) fn restore_session(&mut self) {
         let Some(session) = self.load_session_state() else {
             return;
         };
@@ -1067,16 +1116,17 @@ impl RepositoryView {
         let mut failed = 0usize;
         let mut seen = BTreeSet::new();
 
-        for path in session.repo_paths {
-            let key = normalize_repo_path(&path);
-            if !seen.insert(key) {
+        for location in session.tabs {
+            if !seen.insert(repository_remote::location_key(&location)) {
                 continue;
             }
-            if !path.exists() || GitService::open_worktree(&path).is_err() {
+            if let WorkspaceLocation::Local(path) = &location
+                && (!path.exists() || GitService::open_worktree(path).is_err())
+            {
                 failed += 1;
                 continue;
             }
-            restored.push(path);
+            restored.push(location);
         }
 
         if restored.is_empty() {
@@ -1089,14 +1139,15 @@ impl RepositoryView {
             return;
         }
 
-        let active_key = session
-            .active_repo_path
-            .as_ref()
-            .map(|path| normalize_repo_path(path));
+        let active_key = session.active.as_ref().map(repository_remote::location_key);
         let mut active = None;
-        for path in restored {
-            let id = self.ensure_tab_for_path(path.clone());
-            if active_key.as_deref() == Some(normalize_repo_path(&path).as_str()) {
+        for location in restored {
+            let key = repository_remote::location_key(&location);
+            let id = match location {
+                WorkspaceLocation::Local(path) => self.ensure_tab_for_path(path),
+                WorkspaceLocation::Remote(remote) => self.ensure_remote_tab(remote),
+            };
+            if active_key.as_deref() == Some(key.as_str()) {
                 active = Some(id);
             }
         }
@@ -1138,6 +1189,10 @@ impl RepositoryView {
     }
 
     pub(crate) fn service_for_tab(&self, tab_id: RepoTabId) -> GitService {
+        self.service_with_proxy(tab_id, self.proxy_settings.clone())
+    }
+
+    fn service_with_proxy(&self, tab_id: RepoTabId, settings: NetworkProxySettings) -> GitService {
         GitService::new(
             Arc::new(TabCredentialProvider::new(
                 self.credential_store.clone(),
@@ -1145,14 +1200,14 @@ impl RepositoryView {
                 self.remote_credential_bindings.clone(),
                 self.tx.clone(),
                 Some(tab_id),
-                self.proxy_settings.clone(),
+                settings.clone(),
             )),
             Arc::new(TabProgress {
                 tx: self.tx.clone(),
                 tab_id,
             }),
         )
-        .with_proxy_settings(self.proxy_settings.clone())
+        .with_proxy_settings(settings)
         .with_host_trust_provider(Arc::new(repository_ssh_ui::TabHostTrustProvider {
             tx: self.tx.clone(), tab_id: Some(tab_id),
         }))
@@ -1211,7 +1266,9 @@ impl RepositoryView {
             None
         } else if self.busy {
             Some(khaslana::ui_i18n::text(messages::AN_OPERATION_IS_RUNNING))
-        } else if self.repo_path.is_none() {
+        } else if self.remote_workspace_offline() {
+            Some(ui_text(remote_workspace_resources::OFFLINE))
+        } else if !self.workspace_ready() {
             Some(khaslana::ui_i18n::text(messages::OPEN_A_REPOSITORY_FIRST_2))
         } else {
             Some(fallback)
@@ -1334,6 +1391,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn sync_conflict_mode_with_snapshot(&mut self) {
+        if self.is_remote_workspace() { return; }
         let conflict_paths = self
             .snapshot
             .as_ref()
@@ -1603,6 +1661,19 @@ impl RepositoryView {
         if !self.recovery_field_accepts_input(field) {
             return;
         }
+        if field.is_device_field() {
+            if self.active_dialog == Some(DialogState::RemoteDevice) {
+                self.submit_device_dialog();
+            }
+            return;
+        }
+        if self.is_remote_workspace() && matches!(field,
+            FieldId::ReflogSearch | FieldId::BrowseCodeSearch | FieldId::RecoveryBranchName
+            | FieldId::BranchName | FieldId::BranchRename | FieldId::StashMessage
+            | FieldId::TagName | FieldId::RemoteName | FieldId::RemoteUrl) {
+            self.remote_unsupported();
+            return;
+        }
         if field == FieldId::ReflogSearch {
             self.refresh_recovery_query(cx, false);
         } else if field == FieldId::BrowseCodeSearch {
@@ -1651,10 +1722,11 @@ impl RepositoryView {
             self.remote_branch_operation.branch_dropdown_open = false;
         } else if matches!(
             field,
-            FieldId::ProxyHttpUrl | FieldId::ProxyHttpsUrl | FieldId::ProxySocks5Url
+            FieldId::ProxyHttpUrl | FieldId::ProxyHttpsUrl | FieldId::ProxySocks5Url | FieldId::ProxyExclusions
         ) {
-            if self.settings_center == Some(SettingsCategory::Proxy) {
+            if self.settings_center == Some(SettingsCategory::Proxy) && !self.busy {
                 self.save_network_proxy_settings();
+                self.notify_settings_save(khaslana::ui_i18n::encode(messages::PROXY_SETTINGS_SAVED, &[]), cx);
             }
         } else if matches!(
             field,
@@ -1778,7 +1850,7 @@ impl RepositoryView {
             .focused_kit_field(window, cx)
             .or_else(|| self.focused_text_field(window, cx))
         {
-            if matches!(field, FieldId::SshKeyName | FieldId::SshKeyComment | FieldId::SshKeyPassphrase | FieldId::SshKeyPassphraseConfirm)
+            if (field.is_device_field() || matches!(field, FieldId::ProxyExclusions | FieldId::SshKeyName | FieldId::SshKeyComment | FieldId::SshKeyPassphrase | FieldId::SshKeyPassphraseConfirm))
                 && self.kit_field_has_ime_composition(field, window, cx) {
                 return;
             }
@@ -1872,6 +1944,13 @@ impl RepositoryView {
             FieldId::CredentialSecret => &mut self.credential_secret,
             FieldId::CredentialKeyPath => &mut self.credential_key_path,
             FieldId::CredentialPassphrase => &mut self.credential_passphrase,
+            FieldId::DeviceName => &mut self.device_dialog.name,
+            FieldId::DeviceHost => &mut self.device_dialog.host,
+            FieldId::DevicePort => &mut self.device_dialog.port,
+            FieldId::DeviceUsername => &mut self.device_dialog.username,
+            FieldId::DeviceSecret => &mut self.device_dialog.secret,
+            FieldId::DeviceKeyPath => &mut self.device_dialog.key_path,
+            FieldId::DeviceRoot => &mut self.device_dialog.root,
             FieldId::SshKeyName => &mut self.ssh_ui.name,
             FieldId::SshKeyComment => &mut self.ssh_ui.comment,
             FieldId::SshKeyPassphrase => &mut self.ssh_ui.passphrase,
@@ -1900,6 +1979,7 @@ impl RepositoryView {
             FieldId::ProxyHttpUrl => &mut self.proxy_http_url,
             FieldId::ProxyHttpsUrl => &mut self.proxy_https_url,
             FieldId::ProxySocks5Url => &mut self.proxy_socks5_url,
+            FieldId::ProxyExclusions => &mut self.proxy_exclusions,
             FieldId::GitConfigUserName => &mut self.git_config_ui.user_name,
             FieldId::GitConfigUserEmail => &mut self.git_config_ui.user_email,
             FieldId::GitConfigDefaultBranch => &mut self.git_config_ui.default_branch,
@@ -1981,6 +2061,10 @@ impl RepositoryView {
     }
 
     pub(crate) fn close_popups(&mut self) {
+        if self.active_dialog == Some(DialogState::RemoteDevice) {
+            self.cancel_device_dialog_task();
+            self.device_dialog.clear();
+        }
         // 全局搜索面板与其他弹层互斥：任何新弹层打开前都要关掉它。
         self.code_search_palette = None;
         if self.active_dialog == Some(DialogState::CreateRecoveryBranch) {
@@ -1988,6 +2072,11 @@ impl RepositoryView {
         }
         self.active_dialog = None;
         self.ai_review_history = None;
+        self.close_popup_menus();
+    }
+
+    // 弹窗内部操作（如拖动目录滚动条）只能收起菜单，不能关闭承载它的弹窗。
+    pub(crate) fn close_popup_menus(&mut self) {
         self.remote_branch_operation.branch_dropdown_open = false;
         self.remote_branch_search.clear();
         self.branch_context_menu = None;
@@ -2265,6 +2354,9 @@ impl RepositoryView {
                         && this.workflow_document_picker_focus().is_some() => {
                         this.workflow_document_picker_search_focus()
                     }
+                    TopOverlayKind::Dialog if this.active_dialog == Some(DialogState::RemoteDevice) => {
+                        Some(this.device_dialog.initial_focus())
+                    }
                     TopOverlayKind::Dialog if this.active_dialog == Some(DialogState::GenerateSshKey) => {
                         Some(this.ssh_ui.name.focus.clone())
                     }
@@ -2297,6 +2389,7 @@ impl RepositoryView {
         self.context_navigator_overlay_open = false;
         // 展开时同步加载最近仓库列表（SQLite 本地查询 < 1ms），渲染时纯读缓存。
         self.repo_switcher_recent = self.storage.load_recent_repos().unwrap_or_default();
+        self.remote_workspaces.recent = self.storage.load_remote_recent().unwrap_or_default();
         let viewport_size = window.viewport_size();
         // 锚点由触发器 paint 时记录；首帧尚未记录时回退到视口左上角。
         let (x, y) = self
@@ -2540,6 +2633,14 @@ impl RepositoryView {
                 }
             }
         }
+        if self.active_dialog == Some(DialogState::RemoteDevice) {
+            if self.device_dialog.cancel_remove() {
+                self.request_overlay_focus_restore();
+                return;
+            }
+            self.cancel_device_dialog_task();
+            self.device_dialog.clear();
+        }
         if self.active_dialog == Some(DialogState::GenerateSshKey) {
             self.close_ssh_key_form();
             return;
@@ -2630,9 +2731,16 @@ impl RepositoryView {
                 .and_then(|tray| tray.hide_window(window));
             match result {
                 Ok(()) => {
-                    self.active_dialog = None;
-                    self.dialog_before_window_close = None;
-                    self.last_error = None;
+                    if matches!(self.dialog_before_window_close,
+                        Some(DialogState::RemoteDevice | DialogState::VerifySshHost { .. }))
+                    {
+                        // 托盘隐藏不丢弃待确认的主机指纹，也不让设备任务失去所属表单。
+                        self.cancel_window_close();
+                    } else {
+                        self.active_dialog = None;
+                        self.dialog_before_window_close = None;
+                        self.last_error = None;
+                    }
                 }
                 Err(error) => {
                     self.last_error = Some(error);
@@ -2697,9 +2805,7 @@ impl RepositoryView {
     pub(crate) fn open_settings_center(&mut self) {
         self.close_popups();
         self.settings_center_generation = self.settings_center_generation.wrapping_add(1);
-        self.settings_center = Some(SettingsCategory::Credentials);
-        self.reload_ssh_keys();
-        self.reload_credential_records(khaslana::ui_i18n::encode(messages::CREDENTIAL_LIST_LOADED, &[]));
+        self.apply_settings_category(SettingsCategory::Credentials);
     }
 
     /// 通知气泡「点击查看更新」的直达入口：打开设置中心并定位到更新设置页。
@@ -2739,9 +2845,9 @@ impl RepositoryView {
         self.settings_center = Some(category);
         match category {
             SettingsCategory::Credentials => {
-                self.reload_ssh_keys();
                 self.reload_credential_records(khaslana::ui_i18n::encode(messages::CREDENTIAL_LIST_LOADED, &[]));
             }
+            SettingsCategory::Ssh => self.reload_ssh_keys(),
             SettingsCategory::GitConfig => {
                 self.reload_git_config();
             }
@@ -2804,11 +2910,13 @@ impl RepositoryView {
         self.proxy_http_url.set_value(custom.http_proxy);
         self.proxy_https_url.set_value(custom.https_proxy);
         self.proxy_socks5_url.set_value(custom.socks5_proxy);
+        self.proxy_exclusions.set_value(self.proxy_settings.exclusions.clone());
     }
 
     pub(crate) fn proxy_form_settings(&self) -> NetworkProxySettings {
         NetworkProxySettings {
             mode: self.proxy_mode,
+            exclusions: self.proxy_exclusions.value.clone(),
             custom: CustomProxySettings {
                 http_proxy: self.proxy_http_url.value.trim().to_string(),
                 https_proxy: self.proxy_https_url.value.trim().to_string(),
@@ -2825,11 +2933,12 @@ impl RepositoryView {
     pub(crate) fn save_network_proxy_settings(&mut self) {
         let settings = self.proxy_form_settings();
         if let Err(err) = settings.validate() {
-            self.last_error = Some(err.to_string());
+            self.last_error = Some(repository_operations::repository_open_error(err));
             return;
         }
-        self.proxy_settings = settings;
-        self.save_proxy_settings();
+        if !self.apply_proxy_settings(settings) {
+            return;
+        }
         self.status = khaslana::ui_i18n::encode(messages::PROXY_SETTINGS_SAVED, &[]);
         self.last_error = None;
     }
@@ -3204,36 +3313,28 @@ impl RepositoryView {
         };
         let settings = self.proxy_form_settings();
         if let Err(err) = settings.validate() {
-            self.last_error = Some(err.to_string());
+            self.last_error = Some(repository_operations::repository_open_error(err));
             return;
         }
-
-        self.proxy_settings = settings;
-        self.save_proxy_settings();
         self.begin_global_test_busy(&khaslana::ui_i18n::encode(messages::TESTING_PROXY_CONNECTION, &[]));
-        let service = self.service_for_tab(tab_id);
+        // Git 和凭据刷新共用一份草稿，不更新正在使用的设置和设备会话。
+        let service = self.service_with_proxy(tab_id, settings);
         let tx = self.tx.clone();
         self.tasks.spawn(TaskKind::Long, move || {
-            let result = (|| -> khaslana::Result<()> {
-                let repo = GitService::open_repository(repo_path)?;
-                service.test_proxy(&repo, &RemoteName::new(remote))?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => send_ui_event(
-                    &tx,
-                    UiEvent::ProxyTestFinished {
-                        message: khaslana::ui_i18n::encode(messages::PROXY_TEST_PASSED, &[]),
-                    },
-                ),
-                Err(err) => send_ui_event(
-                    &tx,
-                    UiEvent::OperationFailed {
-                        tab_id: None,
-                        error: err.to_string(),
-                    },
-                ),
-            }
+            let result = GitService::open_repository(repo_path)
+                .and_then(|repo| service.test_proxy(&repo, &RemoteName::new(remote)));
+            let event = match result {
+                Ok(route) => UiEvent::ProxyTestFinished {
+                    message: khaslana::ui_i18n::encode_with_messages(
+                        messages::PROXY_TEST_PASSED, &[], &[("route", &route)],
+                    ),
+                },
+                Err(err) => UiEvent::OperationFailed {
+                    tab_id: None,
+                    error: repository_operations::repository_open_error(err),
+                },
+            };
+            send_ui_event(&tx, event);
         });
     }
 }

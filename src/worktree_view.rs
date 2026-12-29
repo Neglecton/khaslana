@@ -8,7 +8,12 @@ use gpui::{
     Context, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, Window, div, prelude::*,
     px, uniform_list,
 };
-use khaslana::DiffScope;
+use khaslana::{
+    DiffScope, RepositorySnapshot,
+    ui_i18n::{UiMessage, text},
+};
+
+use crate::remote_workspace_resources as remote_messages;
 
 use crate::{
     CHANGE_ROW_HEIGHT, DiffHeaderTarget, EncodingMenuTarget, FieldId, RepositoryView, ResizeTarget,
@@ -347,7 +352,82 @@ pub(crate) const fn commit_and_push_enabled(
     !merge_in_progress && repo_open && !busy && has_remote
 }
 
+/// 远程工作区不接管设备上进行中的合并与变基，避免整文件暂存意外标记冲突已解决。
+fn remote_write_blocker(snapshot: &RepositorySnapshot) -> Option<UiMessage> {
+    (!snapshot.conflicts.is_empty() || snapshot.merge_in_progress || snapshot.rebase_in_progress)
+        .then_some(remote_messages::CONFLICT_HELP)
+}
+
 impl RepositoryView {
+    pub(crate) fn remote_workspace_write_blocker(&self) -> Option<UiMessage> {
+        if !self.is_remote_workspace() {
+            return None;
+        }
+        self.snapshot.as_ref().and_then(remote_write_blocker)
+    }
+
+    /// 工作区和历史共用离线、连接中与无仓库三种状态。远程标签没有本机路径。
+    pub(crate) fn render_workspace_placeholder(
+        &self,
+        empty: EmptyState,
+        open_label: UiMessage,
+        clone_label: UiMessage,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let state = if self.remote_workspace_offline() {
+            EmptyState::new(text(remote_messages::OFFLINE)).action(
+                self.primary_button_with_icon(
+                    text(remote_messages::RECONNECT),
+                    ToolbarIcon::Refresh,
+                    !self.busy,
+                    |this, _, _| this.reconnect_remote_workspace(),
+                    cx,
+                )
+                .into_any_element(),
+            )
+        } else if self.is_remote_workspace() {
+            EmptyState::new(text(remote_messages::CONNECTING))
+        } else {
+            empty.action(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(ui_theme::SPACE_2))
+                    .child(self.toolbar_button(
+                        text(open_label),
+                        ToolbarIcon::Open,
+                        true,
+                        |this, _, _| this.browse_open(),
+                        cx,
+                    ))
+                    .child(self.toolbar_button(
+                        text(clone_label),
+                        ToolbarIcon::Clone,
+                        true,
+                        |this, window, cx| this.open_clone_dialog(window, cx),
+                        cx,
+                    ))
+                    .child(self.toolbar_button(
+                        text(remote_messages::CONNECT_DEVICE),
+                        ToolbarIcon::Globe,
+                        true,
+                        |this, _, _| this.open_device_dialog(None, None),
+                        cx,
+                    ))
+                    .into_any_element(),
+            )
+        };
+        floating_panel()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(state.fill().build())
+            .into_any_element()
+    }
+
     pub(crate) fn render_worktree_view(
         &self,
         window: &Window,
@@ -355,43 +435,14 @@ impl RepositoryView {
     ) -> impl IntoElement {
         // 「没有仓库」是页面级空态：不渲染空列表与禁用的提交条，
         // 给出可执行入口（视觉规范 §2：无仓库与干净工作区分别设计）。
-        if self.repo_path.is_none() {
-            return floating_panel()
-                .flex()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(
-                    EmptyState::new(khaslana::ui_i18n::text(messages::NO_REPOSITORY_OPEN))
-                        .detail(khaslana::ui_i18n::text(messages::OPEN_A_LOCAL_REPOSITORY_OR_CLONE_A_REMOTE_REPOSITORY_TO))
-                        .fill()
-                        .action(
-                            self.toolbar_button(
-                                khaslana::ui_i18n::text(messages::OPEN_REPOSITORY),
-                                ToolbarIcon::Open,
-                                true,
-                                |this, _window, _cx| {
-                                    this.browse_open();
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        )
-                        .action(
-                            self.toolbar_button(
-                                khaslana::ui_i18n::text(messages::CLONE_REPOSITORY),
-                                ToolbarIcon::Clone,
-                                true,
-                                |this, window, cx| {
-                                    this.open_clone_dialog(window, cx);
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        )
-                        .build(),
-                )
-                .into_any_element();
+        if !self.workspace_ready() {
+            return self.render_workspace_placeholder(
+                EmptyState::new(text(messages::NO_REPOSITORY_OPEN))
+                    .detail(text(messages::OPEN_A_LOCAL_REPOSITORY_OR_CLONE_A_REMOTE_REPOSITORY_TO)),
+                messages::OPEN_REPOSITORY,
+                messages::CLONE_REPOSITORY,
+                cx,
+            );
         }
 
         let conflict_count = self
@@ -408,13 +459,11 @@ impl RepositoryView {
             .min_h(px(0.0))
             // 页面不再有静态头行（工作区/已暂存/未暂存）：分支名在 titlebar，
             // 计数由下方各分区标题自带，模式入口在左侧 Context Navigator。
-            .when_some(self.render_merge_banner(cx), |this, banner| {
-                this.child(banner)
+            .when(!self.is_remote_workspace(), |this| {
+                this.children(self.render_merge_banner(cx))
+                    .children(self.render_rebase_banner(cx))
             })
-            .when_some(self.render_rebase_banner(cx), |this, banner| {
-                this.child(banner)
-            })
-            .when(conflict_count > 0, |this| {
+            .when(conflict_count > 0 || self.remote_workspace_write_blocker().is_some(), |this| {
                 this.child(self.render_worktree_conflict_banner(conflict_count))
             })
             .child(
@@ -453,39 +502,74 @@ impl RepositoryView {
             .bg(rgb(ui_theme::FEEDBACK_WARNING_BG))
             .text_size(px(ui_theme::TYPE_BODY))
             .text_color(rgb(ui_theme::FEEDBACK_WARNING_TEXT))
-            .child(khaslana::ui_i18n::format(messages::CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT, &[("conflict_count", &(conflict_count).to_string())]))
+            .child(if let Some(reason) = self.remote_workspace_write_blocker() {
+                text(reason).to_owned()
+            } else {
+                khaslana::ui_i18n::format(
+                    messages::CONFLICT_COUNT_CONFLICT_FILES_REMAIN_RESOLVE_THEM_IN_THE_CONFLICT,
+                    &[("conflict_count", &conflict_count.to_string())],
+                )
+            })
+    }
+
+    fn worktree_change_rows(&self, scope: &DiffScope) -> WorktreeChangeRows {
+        build_worktree_change_rows(
+            self.snapshot.as_ref().map(|s| s.changes.as_slice()).unwrap_or(&[]),
+            self.change_indexes.for_scope(scope),
+            &self.worktree_change_filter.value,
+            self.worktree_tree_view,
+            scope,
+            &self.worktree_collapsed_dirs,
+        )
+    }
+
+    pub(crate) fn visible_change_paths(&self, scope: &DiffScope) -> Vec<String> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        self.worktree_change_rows(scope)
+            .rows
+            .into_iter()
+            .filter_map(|row| match row {
+                WorktreeChangeRow::File { change_index, .. } => {
+                    snapshot.changes.get(change_index).map(|change| change.path.clone())
+                }
+                // 目录快捷操作包含折叠的后代，Shift 范围只包含展开的文件行。
+                WorktreeChangeRow::Directory { .. } => None,
+            })
+            .collect()
     }
 
     fn render_changes(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter_text = self.worktree_change_filter.value.trim().to_string();
-        let filter_active = !filter_text.is_empty();
-        let changes_slice = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.changes.as_slice())
-            .unwrap_or(&[]);
-        let staged_indices = self.change_indexes.for_scope(&DiffScope::Staged);
-        let unstaged_indices = self.change_indexes.for_scope(&DiffScope::Unstaged);
-        let staged_total = staged_indices.len();
-        let unstaged_total = unstaged_indices.len();
-        let staged_view = build_worktree_change_rows(
-            changes_slice,
-            staged_indices,
-            &filter_text,
-            self.worktree_tree_view,
-            &DiffScope::Staged,
-            &self.worktree_collapsed_dirs,
-        );
-        let unstaged_view = build_worktree_change_rows(
-            changes_slice,
-            unstaged_indices,
-            &filter_text,
-            self.worktree_tree_view,
-            &DiffScope::Unstaged,
-            &self.worktree_collapsed_dirs,
-        );
-        let has_staged = staged_total > 0;
-        let has_unstaged = unstaged_total > 0;
+        let (_, width) = self.workspace_column_widths(window, self.changes_width);
+        let filter_active = !self.worktree_change_filter.value.trim().is_empty();
+        let staged_total = self.change_indexes.for_scope(&DiffScope::Staged).len();
+        let unstaged_total = self.change_indexes.for_scope(&DiffScope::Unstaged).len();
+        let staged_view = self.worktree_change_rows(&DiffScope::Staged);
+        let unstaged_view = self.worktree_change_rows(&DiffScope::Unstaged);
+        let blocked = self.remote_workspace_write_blocker().is_some();
+        let can_stage = !self.busy && !blocked;
+        let mut unstaged_actions = vec![
+            self.change_icon_button(
+                text(messages::STAGE_ALL),
+                ToolbarIcon::Plus,
+                unstaged_total > 0 && can_stage,
+                |this, _, _| this.stage_all(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if !self.is_remote_workspace() {
+            unstaged_actions.push(
+                self.change_destructive_icon_button(
+                    text(messages::DISCARD_ALL),
+                    unstaged_total > 0 && !self.busy,
+                    |this, _, _| this.confirm_discard_all(),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         let layout = change_sections_layout(
             staged_view.matched_files,
             self.loading.staged(),
@@ -608,8 +692,8 @@ impl RepositoryView {
             .flex()
             .flex_none()
             .flex_col()
-            .w(px(self.changes_width))
-            .min_w(px(self.changes_width))
+            .w(px(width))
+            .min_w(px(width))
             .min_h(px(0.0))
             // 右侧分隔线由紧随的列分割条（Changes）统一绘制；
             // 面板不得再自画右边框，否则出现两条平行框线。
@@ -619,7 +703,9 @@ impl RepositoryView {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(self.render_conflict_section(cx))
+                    .when(!self.is_remote_workspace(), |this| {
+                        this.child(self.render_conflict_section(cx))
+                    })
                     .child(filter_bar)
                     .when(layout.show_staged, |this| {
                         this.child(self.render_virtual_change_section(
@@ -636,7 +722,7 @@ impl RepositoryView {
                                 self.change_icon_button(
                                     khaslana::ui_i18n::text(messages::UNSTAGE_ALL),
                                     ToolbarIcon::Minus,
-                                    has_staged && !self.busy,
+                                    staged_total > 0 && can_stage,
                                     |this, _, _| this.unstage_all(),
                                     cx,
                                 )
@@ -657,24 +743,13 @@ impl RepositoryView {
                         filter_active,
                         DiffScope::Unstaged,
                         staged_total > 0,
-                        vec![
-                            self.change_icon_button(
-                                khaslana::ui_i18n::text(messages::STAGE_ALL),
-                                ToolbarIcon::Plus,
-                                has_unstaged && !self.busy,
-                                |this, _, _| this.stage_all(),
-                                cx,
-                            )
-                            .into_any_element(),
-                            self.change_destructive_icon_button(
-                                khaslana::ui_i18n::text(messages::DISCARD_ALL),
-                                has_unstaged && !self.busy,
-                                |this, _, _| this.confirm_discard_all(),
-                                cx,
-                            )
-                            .into_any_element(),
-                        ],
-                        layout.unstaged,
+                        unstaged_actions,
+                        if unstaged_total == 0 && blocked {
+                            // 只有冲突文件时不能同时提示「工作区干净」。
+                            ChangeSectionHeight::HeaderOnly
+                        } else {
+                            layout.unstaged
+                        },
                         false,
                         cx,
                     )),
@@ -1029,7 +1104,7 @@ impl RepositoryView {
                         action_label,
                         action_icon,
                         ui_theme::CONTENT_SECONDARY,
-                        !self.busy && !file_paths.is_empty(),
+                        !self.busy && !file_paths.is_empty() && self.remote_workspace_write_blocker().is_none(),
                         move |this, _window, cx| {
                             if is_staged {
                                 this.unstage_paths(
@@ -1079,7 +1154,7 @@ impl RepositoryView {
         } else {
             khaslana::ui_i18n::text(messages::STAGE_THIS_FILE)
         };
-        let row_action_enabled = !self.busy;
+        let row_action_enabled = !self.busy && self.remote_workspace_write_blocker().is_none();
         let row_action_click: std::sync::Arc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> =
             if is_staged {
                 std::sync::Arc::new({
@@ -1140,6 +1215,9 @@ impl RepositoryView {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                if !this.workspace_ready() {
+                    return;
+                }
                 this.open_change_context_menu(path.clone(), scope.clone(), event, _window);
                 cx.notify();
             }),
@@ -1219,13 +1297,16 @@ impl RepositoryView {
     /// 「提交到 &lt;分支&gt;」是浅色次级按钮，「提交并推送」是蓝色主按钮；
     /// 合并进行中用「完成合并」+「中止合并」，不出现推送入口。
     fn render_commit_box(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let merge_in_progress = self.merge_in_progress();
+        let remote = self.is_remote_workspace();
+        let merge_in_progress = !remote && self.merge_in_progress();
+        let amend_mode = !remote && self.amend_mode;
+        let can_write = self.workspace_ready() && self.remote_workspace_write_blocker().is_none();
         let conflict_count = self
             .snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.conflicts.len());
         let can_primary_commit = commit_action_enabled(
-            self.repo_path.is_some(),
+            can_write,
             self.busy,
             merge_in_progress,
             merge_view::merge_can_finish(
@@ -1236,10 +1317,11 @@ impl RepositoryView {
             ),
         );
         let can_commit_and_push = commit_and_push_enabled(
-            self.repo_path.is_some(),
+            can_write,
             self.busy,
             merge_in_progress,
-            self.current_remote().is_some(),
+            self.current_remote().is_some()
+                && self.remote_sync_blocker(crate::RemoteBranchOperationKind::Push).is_none(),
         );
         let head_branch = self
             .snapshot
@@ -1247,15 +1329,15 @@ impl RepositoryView {
             .and_then(|snapshot| snapshot.head.as_deref());
         // 次级动作文案精简为「提交」（修补态为「修补提交」），避免长分支名截断；
         // 悬停 tooltip 展示完整目标分支，标题行同时附轻量分支标签便于提交前核对。
-        let secondary_label: &'static str = if self.amend_mode {
+        let secondary_label: &'static str = if amend_mode {
             khaslana::ui_i18n::text(messages::AMEND_COMMIT)
         } else {
             khaslana::ui_i18n::text(messages::COMMIT)
         };
-        let secondary_tooltip = (!self.amend_mode)
+        let secondary_tooltip = (!amend_mode)
             .then(|| gpui::SharedString::from(commit_branch_tooltip(head_branch)));
         // 主动作文案同样预计算：修补模式下变为「修补提交并推送」。
-        let primary_label: &'static str = if self.amend_mode {
+        let primary_label: &'static str = if amend_mode {
             khaslana::ui_i18n::text(messages::AMEND_AND_PUSH)
         } else {
             khaslana::ui_i18n::text(messages::COMMIT_AND_PUSH)
@@ -1313,7 +1395,7 @@ impl RepositoryView {
                     secondary_tooltip,
                     can_primary_commit,
                     |this, _, _| {
-                        if this.amend_mode {
+                        if !this.is_remote_workspace() && this.amend_mode {
                             this.amend();
                         } else {
                             this.commit();
@@ -1326,7 +1408,7 @@ impl RepositoryView {
                     ToolbarIcon::ArrowUp,
                     can_commit_and_push,
                     |this, _, _| {
-                        if this.amend_mode {
+                        if !this.is_remote_workspace() && this.amend_mode {
                             this.amend_and_push();
                         } else {
                             this.commit_and_push();
@@ -1369,17 +1451,21 @@ impl RepositoryView {
                             .tooltip(move |_window, cx| tooltip_text(tip.clone(), cx))
                             .child(format!("{count} / 50")),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(1.0))
-                            .h(px(12.0))
-                            .bg(rgb(ui_theme::BORDER_MUTED)),
-                    )
+                    .when(!remote, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .w(px(1.0))
+                                .h(px(12.0))
+                                .bg(rgb(ui_theme::BORDER_MUTED)),
+                        )
+                    })
                     .into_any_element(),
             );
         }
-        commit_header = commit_header.action(self.render_ai_commit_button(cx).into_any_element());
+        if !remote {
+            commit_header = commit_header.action(self.render_ai_commit_button(cx).into_any_element());
+        }
 
         div()
             .flex()
@@ -1409,7 +1495,7 @@ impl RepositoryView {
                     // 修补上次提交复选框：位于提交信息下方左侧；
                     // 合并进行中不提供（合并提交用“完成合并”路径）。
                     // 设计稿是复选框（方框 + 勾）而不是开关。
-                    .when(!merge_in_progress && self.repo_path.is_some(), |this| {
+                    .when(!remote && !merge_in_progress && self.workspace_ready(), |this| {
                         this.child(self.checkbox_row(
                             "commit-amend-toggle",
                             khaslana::ui_i18n::text(messages::AMEND_LAST_COMMIT),

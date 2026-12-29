@@ -4141,7 +4141,9 @@ dependencies = [
  "git2",
  "gpui-kit",
  "gpui-pre",
+ "httparse",
  "ignore",
+ "ipnet",
  "json5",
  "jsonschema",
  "keyring",
@@ -4151,6 +4153,7 @@ dependencies = [
  "libssh2-sys",
  "lru",
  "percent-encoding",
+ "pollster 0.4.0",
  "pulldown-cmark",
  "rand_core 0.6.4",
  "raw-window-handle",
@@ -4161,17 +4164,22 @@ dependencies = [
  "rquickjs",
  "rusqlite",
  "rust-embed",
+ "rustls-native-certs",
+ "scoped-tls",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "smallvec",
  "ssh-key",
+ "ssh2",
  "syntect",
  "tar",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
+ "tokio-socks",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
@@ -4189,6 +4197,7 @@ dependencies = [
  "tree-sitter-typescript",
  "unicode-segmentation",
  "ureq",
+ "url",
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "zeroize",
@@ -7570,6 +7579,18 @@ dependencies = [
  "ssh-encoding",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "ssh2"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c95eb3c09e378543395a3fa9796f897861862466ee331d59140ade4ea0dcfdfc"
+dependencies = [
+ "bitflags 2.13.1",
+ "libc",
+ "libssh2-sys",
+ "parking_lot",
 ]
 
 [[package]]

@@ -32,6 +32,20 @@ fn minimum_window_size_keeps_native_controls_reachable() {
 }
 
 #[test]
+fn remote_file_columns_leave_room_for_actions_even_with_wide_saved_preferences() {
+    for (viewport, docked) in [(MIN_WINDOW_WIDTH, false), (NARROW_LAYOUT_WIDTH, true)] {
+        let (navigator, files) = remote_column_widths(viewport, docked, 640.0, 720.0);
+        let available = viewport - SHELL_PADDING * 3.0 - theme::SPACE_2 - navigator - files;
+        assert!(available >= 304.0);
+        assert!(files >= crate::MIN_COLUMN_WIDTH);
+        if !docked {
+            assert_eq!(navigator, theme::NAVIGATOR_COLLAPSED_WIDTH);
+        }
+    }
+    assert_eq!(remote_column_widths(1440.0, true, 300.0, 370.0), (300.0, 370.0));
+}
+
+#[test]
 fn ultra_narrow_width_still_uses_narrow_policy() {
     let policy = shell_layout_policy(MIN_WINDOW_WIDTH);
     assert_eq!(policy.band, LayoutBand::Narrow);

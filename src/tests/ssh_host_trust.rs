@@ -1,4 +1,8 @@
 use super::*;
+use crate::git::transport::GitRoute;
+use crate::proxy::{NetworkProxyMode, NetworkProxySettings, describe_system_route};
+use crate::types::domain_ui_resources as messages;
+use crate::ui_i18n::encode;
 use base64::engine::general_purpose::STANDARD;
 
 fn endpoint(port: u16) -> SshEndpoint {
@@ -17,6 +21,8 @@ impl HostTrustProvider for Decide {
 fn endpoints_keep_ports_and_strip_users() {
     for (url, host, port) in [
         ("git@EXAMPLE.com:repo.git", "example.com", 22),
+        ("git@EXAMPLE.com:team/@other.test:repo", "example.com", 22),
+        ("EXAMPLE.com:team/@other.test:repo", "example.com", 22),
         ("ssh://git@example.com:2222/repo", "example.com", 2222),
         ("SSH+GIT://git@example.com:2222/repo", "example.com", 2222),
         ("git+ssh://git@example.com:2222/repo", "example.com", 2222),
@@ -298,18 +304,107 @@ fn trust_once_does_not_persist() {
             .is_none()
     );
 }
-#[test]
-fn ssh_custom_proxy_is_refused_instead_of_direct() {
-    let mut settings = crate::proxy::NetworkProxySettings::default();
-    settings.mode = crate::proxy::NetworkProxyMode::Custom;
-    settings.custom.socks5_proxy = "socks5://127.0.0.1:1080".into();
-    assert!(
-        ensure_supported_proxy(&settings, Some("git@example.com:a"))
-            .unwrap_err()
-            .is_message(UNSUPPORTED_PROXY.key)
-    );
-    assert!(ensure_supported_proxy(&settings, Some("https://example.com/a")).is_ok());
+
+fn describe_route(settings: &NetworkProxySettings, url: &str) -> Result<String> {
+    let remote = git2::Remote::create_detached(url)?;
+    let actual = remote.url()?;
+    GitRoute::check(settings, &remote, actual)?.describe(settings, actual)
 }
+
+#[test]
+fn ssh_and_https_accept_custom_tunnel_proxies() {
+    for proxy in ["http://127.0.0.1:8080", "https://127.0.0.1:8443", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"] {
+        let mut settings = NetworkProxySettings { mode: NetworkProxyMode::Custom, ..Default::default() };
+        match proxy.split_once("://").unwrap().0 {
+            "http" => settings.custom.http_proxy = proxy.into(),
+            "https" => settings.custom.https_proxy = proxy.into(),
+            _ => settings.custom.socks5_proxy = proxy.into(),
+        }
+        for url in ["git@127.0.0.1:a", "https://127.0.0.1/a"] {
+            assert_eq!(describe_route(&settings, url).unwrap(), encode(messages::USING_CUSTOM_PROXY, &[("url", proxy)]));
+        }
+    }
+}
+
+#[test]
+fn ssh_exclusions_allow_only_matching_hosts_after_validation() {
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "*.internal.test,192.168.0.0/16,::1".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = "socks5h://127.0.0.1:1080".into();
+    for (url, rule) in [
+        ("git@GIT.internal.test:project", "*.internal.test"),
+        ("git.internal.test:project", "*.internal.test"),
+        ("ssh+git://192.168.1.5:2222/repo", "192.168.0.0/16"),
+        ("git+ssh://git@[::1]:2022/repo", "::1"),
+        ("git@[::1]:repo", "::1"),
+    ] {
+        assert_eq!(describe_route(&settings, url).unwrap(), encode(messages::PROXY_EXCLUDED, &[("rule", rule)]));
+    }
+    assert_eq!(settings.proxy_url_for_target("./dir/file:version").unwrap(), None);
+    for url in ["internal.test:repo", "git@public.test:group/@git.internal.test:repo"] {
+        assert_eq!(describe_route(&settings, url).unwrap(),
+            encode(messages::USING_CUSTOM_PROXY, &[("url", &settings.custom.socks5_proxy)]));
+    }
+    let url = "git@host.internal.test:repo";
+    settings.custom.socks5_proxy = "socks5://localhost:0".into();
+    assert!(describe_route(&settings, url).unwrap_err().is_message(messages::INVALID_PROXY_ADDRESS.key));
+    settings.mode = NetworkProxyMode::Unavailable;
+    assert!(describe_route(&settings, url).unwrap_err().is_message(messages::PROXY_UNAVAILABLE.key));
+}
+
+#[test]
+fn ssh_system_proxy_prefers_git_config_to_environment() {
+    const CHILD: &str = "KLADO_SSH_SYSTEM_PROXY_TEST";
+    const ENV_PROXY: &str = "socks5h://127.0.0.1:1080";
+    let Ok(case) = std::env::var(CHILD) else {
+        for (case, proxy) in [("valid", "http://127.0.0.1:8080"), ("invalid", "http://user:neverlog@127.0.0.1:0")] {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "ssh_host_trust::tests::ssh_system_proxy_prefers_git_config_to_environment"])
+                .env_clear().current_dir(home.path()).env(CHILD, case)
+                .env("http_proxy", proxy).env("all_proxy", ENV_PROXY);
+            for key in ["PATH", "SystemRoot", "WINDIR", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(key) { child.env(key, value); }
+            }
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "XDG_CONFIG_HOME", "TEMP", "TMP", "TMPDIR"] {
+                child.env(key, home.path());
+            }
+            assert!(child.status().unwrap().success());
+        }
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // 仅在独立子进程中更改 libgit2 的全局查找路径，隔离用户和系统的 Git 配置。
+    use git2::ConfigLevel::{Global, ProgramData, System, XDG};
+    for level in [Global, XDG, System, ProgramData] {
+        unsafe { git2::opts::set_search_path(level, dir.path()).unwrap(); }
+    }
+    let settings = NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        exclusions: "git.internal.test".into(),
+        ..Default::default()
+    };
+    let config = dir.path().join(".gitconfig");
+    let url = "git@external.test:repo";
+    std::fs::write(&config, "[http]\nproxy = http://127.0.0.1:7890\n").unwrap();
+    assert_eq!(describe_route(&settings, "git@git.internal.test:repo").unwrap(),
+        encode(messages::PROXY_EXCLUDED, &[("rule", "git.internal.test")]));
+    assert_eq!(describe_route(&settings, url).unwrap(), describe_system_route(Some("http://127.0.0.1:7890")));
+    std::fs::write(&config, "[http]\nproxy =\n").unwrap();
+    assert_eq!(describe_route(&settings, url).unwrap(), describe_system_route(None));
+    std::fs::remove_file(&config).unwrap();
+    if case == "valid" {
+        assert_eq!(describe_route(&settings, url).unwrap(), describe_system_route(Some(ENV_PROXY)));
+    } else {
+        let error = describe_route(&settings, url).unwrap_err();
+        assert!(error.is_message(messages::INVALID_PROXY_ADDRESS.key));
+        assert!(!error.to_string().contains("neverlog"));
+    }
+}
+
 #[test]
 fn completed_and_panicked_operations_invalidate_owned_requests() {
     let operation = {

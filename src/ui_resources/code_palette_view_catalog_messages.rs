@@ -85,7 +85,8 @@ pub const HISTORY_HISTORY: UiMessage = UiMessage::new("views.code_palette_view.c
 pub const SETTINGS_CENTER: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_center", "设置中心", "Settings center");
 pub const OPEN_APPLICATION_SETTINGS_AND_PREFERENCES: UiMessage = UiMessage::new("views.code_palette_view.catalog.open_application_settings_and_preferences", "打开应用设置和偏好", "Open application settings and preferences");
 pub const SETTINGS: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings", "设置", "Settings");
-pub const SETTINGS_KEYS_TOKENS_ACCOUNTS_SSH_PASSWORDS_CREDENTIALS_TOKEN: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_keys_tokens_accounts_ssh_passwords_credentials_token", "设置 密钥 令牌 账号 SSH 密码 credentials token", "Settings keys tokens accounts SSH passwords credentials token");
+pub const SETTINGS_CREDENTIALS_KEYWORDS: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_keys_tokens_accounts_ssh_passwords_credentials_token", "设置 令牌 账号 密码 credentials token password HTTPS OAuth", "Settings tokens accounts passwords credentials HTTPS OAuth");
+pub const SETTINGS_SSH_KEYWORDS: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_ssh_keywords", "设置 SSH 管理 托管密钥 公钥 私钥 生成 Ed25519 主机信任 可信主机 指纹 managed keys public private host trust fingerprint known_hosts", "Settings SSH management managed keys public key private key generate Ed25519 host trust fingerprint known_hosts 托管密钥 公钥 私钥 主机信任 指纹");
 pub const SETTINGS_GIT_CONFIG_USER_NAME_EMAIL_IDENTITY: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_git_config_user_name_email_identity", "设置 Git 配置 用户名 邮箱 身份 user.name user.email config", "Settings Git configuration user name email identity user.name user.email config");
 pub const SETTINGS_PROXY_SOCKS_HTTP_HTTPS_PROXY: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_proxy_socks_http_https_proxy", "设置 代理 socks http https proxy", "Settings proxy socks http https proxy");
 pub const SETTINGS_MODELS_PROVIDERS_APIS_SERVICES_PROVIDER_API_AI: UiMessage = UiMessage::new("views.code_palette_view.catalog.settings_models_providers_apis_services_provider_api_ai", "设置 模型 大模型 接口 服务 商 provider API AI", "Settings models providers APIs services provider API AI");
@@ -229,7 +230,8 @@ const ALL_MESSAGES: &[UiMessage] = &[
     SETTINGS_CENTER,
     OPEN_APPLICATION_SETTINGS_AND_PREFERENCES,
     SETTINGS,
-    SETTINGS_KEYS_TOKENS_ACCOUNTS_SSH_PASSWORDS_CREDENTIALS_TOKEN,
+    SETTINGS_CREDENTIALS_KEYWORDS,
+    SETTINGS_SSH_KEYWORDS,
     SETTINGS_GIT_CONFIG_USER_NAME_EMAIL_IDENTITY,
     SETTINGS_PROXY_SOCKS_HTTP_HTTPS_PROXY,
     SETTINGS_MODELS_PROVIDERS_APIS_SERVICES_PROVIDER_API_AI,

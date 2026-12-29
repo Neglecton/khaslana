@@ -198,57 +198,81 @@ fn create_bare_remote_with_seed(file_name: &str, body: &str) -> (TempDir, GitSer
     (remote_dir, service)
 }
 
+// 每次操作都要完成代理握手。夹具只校验请求并拒绝，不解析或连接目标地址。
+fn loopback_proxy(
+    requests: usize,
+    respond: impl Fn(&mut std::net::TcpStream) + Send + 'static,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..requests {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "假代理未收到连接");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("假代理 accept 失败：{err}"),
+                }
+            };
+            // Windows 接受的连接继承监听器的非阻塞模式，切回阻塞模式使读写超时生效。
+            stream.set_nonblocking(false).unwrap();
+            let timeout = Some(Duration::from_secs(5));
+            stream.set_read_timeout(timeout).unwrap();
+            stream.set_write_timeout(timeout).unwrap();
+            respond(&mut stream);
+        }
+    });
+    (address, worker)
+}
+
+fn rejecting_http_proxy(
+    requests: usize,
+    target: &'static str,
+    status: &'static str,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    loopback_proxy(requests, move |stream| {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut buf).expect("假代理读取 CONNECT 请求失败");
+            assert_ne!(n, 0, "CONNECT 请求头尚未完整，连接已关闭");
+            request.extend_from_slice(&buf[..n]);
+            assert!(request.len() < 64 * 1024, "CONNECT 请求头过大");
+        }
+        assert!(request.starts_with(format!("CONNECT {target} ").as_bytes()));
+        write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+    })
+}
+
+fn rejecting_socks_proxy(requests: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    loopback_proxy(requests, |stream| {
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        stream.write_all(&[5, 0]).unwrap();
+        let mut request = [0; 10];
+        stream.read_exact(&mut request).unwrap();
+        // 仅接受指向 127.0.0.1:1 的 CONNECT，返回 SOCKS5 的连接被拒绝状态。
+        assert_eq!(request, [5, 1, 0, 1, 127, 0, 0, 1, 0, 1]);
+        stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    })
+}
+
 #[test]
 fn clone_honors_custom_proxy_settings() {
     use crate::proxy::{CustomProxySettings, NetworkProxyMode, NetworkProxySettings};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    // 本地假代理：记录克隆发来的 CONNECT 请求后回 502 让克隆失败。
-    // 直接断言代理收到了目标主机的隧道请求——比检查错误文本更可靠
-    // （Windows WinHTTP 的错误消息不含代理地址）。若克隆绕过代理直连，
-    // 假代理收不到任何请求，断言失败。
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let proxy_thread = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let (mut stream, _) = loop {
-            match listener.accept() {
-                Ok(pair) => break pair,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(std::time::Instant::now() < deadline, "假代理未收到克隆连接");
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(err) => panic!("假代理 accept 失败：{err}"),
-            }
-        };
-        // Windows 接受的连接继承监听器的非阻塞模式。CONNECT 可能晚于握手到达，
-        // 必须切回阻塞模式让读超时生效，不能把 WouldBlock 当作请求结束。
-        stream.set_nonblocking(false).unwrap();
-        let timeout = Some(std::time::Duration::from_secs(5));
-        stream.set_read_timeout(timeout).unwrap();
-        stream.set_write_timeout(timeout).unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            let n = stream.read(&mut buf).expect("假代理读取 CONNECT 请求失败");
-            assert_ne!(n, 0, "CONNECT 请求头尚未完整，克隆连接已关闭");
-            request.extend_from_slice(&buf[..n]);
-            if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-            assert!(request.len() < 64 * 1024, "CONNECT 请求头过大");
-        }
-        stream
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            .expect("假代理发送 502 响应失败");
-        String::from_utf8_lossy(&request).into_owned()
-    });
-
+    let (proxy_addr, proxy_thread) = rejecting_http_proxy(1, "example.invalid:443", "502 Bad Gateway");
     let (_seed_dir, _seed_repo, base_service) = git_support::init_repo();
     let service = base_service.with_proxy_settings(NetworkProxySettings {
         mode: NetworkProxyMode::Custom,
+        exclusions: String::new(),
         custom: CustomProxySettings {
             https_proxy: format!("http://{proxy_addr}"),
             ..Default::default()
@@ -259,12 +283,9 @@ fn clone_honors_custom_proxy_settings() {
     let err = service
         .clone_repo("https://example.invalid/repo.git", &RepoPath::new(&target))
         .expect_err("假代理返回 502，克隆必须失败，不能静默成功");
-    assert!(!err.to_string().is_empty());
-    let request = proxy_thread.join().unwrap();
-    assert!(
-        request.contains("CONNECT example.invalid:443"),
-        "克隆必须经代理发起目标主机的 CONNECT 隧道请求：{request:?}"
-    );
+    proxy_thread.join().unwrap();
+    assert!(err.is_message(domain_ui_resources::PROXY_REJECTED.key));
+    assert!(err.to_string().contains("502"));
 
     // 本地路径克隆（Other 协议）不受自定义代理影响，仍可直连成功。
     let (remote_dir, _remote_service) = create_bare_remote_with_seed("README.md", "seed\n");
@@ -2089,9 +2110,388 @@ fn test_proxy_connects_to_current_remote_refs() {
         .push(&mut seed_repo, &RemoteName::new("origin"))
         .unwrap();
 
-    service
-        .test_proxy(&seed_repo, &RemoteName::new("origin"))
-        .unwrap();
+    let route = service.test_proxy(&seed_repo, &RemoteName::new("origin")).unwrap();
+    assert_eq!(crate::ui_i18n::message_key(&route).as_deref(), Some(domain_ui_resources::NO_PROXY.key));
+}
+
+#[test]
+fn proxy_draft_is_isolated_and_unavailable_settings_do_not_fall_back() {
+    use crate::proxy::NetworkProxyMode;
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "file", "seed");
+    git_support::commit_all(&repo, "seed");
+    let (remote, _) = create_bare_remote_with_seed("file", "remote");
+    repo.remote("origin", &git_support::path_url(remote.path())).unwrap();
+    let origin = RemoteName::new("origin");
+    let failed = service.clone().with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::Unavailable,
+        ..Default::default()
+    });
+    let key = domain_ui_resources::PROXY_UNAVAILABLE.key;
+    assert!(failed.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(failed.fetch(&mut repo, &origin).unwrap_err().is_message(key));
+    assert!(failed.push(&mut repo, &origin).unwrap_err().is_message(key));
+    let draft = failed.clone().with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        exclusions: "unrelated.test".into(),
+        ..Default::default()
+    });
+    let description = draft.test_proxy(&repo, &origin).unwrap();
+    assert_eq!(description, crate::proxy::describe_system_route(None));
+    assert!(failed.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(service.test_proxy(&repo, &origin).is_ok());
+}
+
+#[test]
+fn git_proxy_cancellation_interrupts_handshake_and_stalled_origin() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use crate::proxy::NetworkProxyMode;
+    for (url, established) in [
+        ("http://127.0.0.1:1/test.git", false),
+        ("ssh://git@127.0.0.1:1/test.git", false),
+        ("http://127.0.0.1:1/test.git", true),
+        ("https://127.0.0.1:1/test.git", true),
+        ("ssh://git@127.0.0.1:1/test.git", true),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let (address, worker) = loopback_proxy(1, move |stream| {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while !line.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            assert!(line.starts_with("CONNECT 127.0.0.1:1 "));
+            if established {
+                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // 等到业务端真正发出 HTTP、TLS 或 SSH 首包后，再模拟源站挂起。
+                reader.read_exact(&mut [0]).unwrap();
+            }
+            let started = Instant::now();
+            trigger.store(true, Ordering::Release);
+            let mut buf = [0; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => break,
+                    Ok(_) => {}
+                    Err(e) => panic!("{url} 已建连={established}，没有及时释放连接：{e}"),
+                }
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
+        let mut settings = NetworkProxySettings { mode: NetworkProxyMode::Custom, ..Default::default() };
+        settings.custom.http_proxy = format!("http://{address}");
+        let service = git_support::service().with_proxy_settings(settings).with_cancel_flag(cancel);
+        let remote = git2::Remote::create_detached(url).unwrap();
+        let error = service.source_format(remote, None).unwrap_err();
+        worker.join().unwrap();
+        assert!(error.is_message(domain_ui_resources::CANCELLED.key), "{url} {established} {error:?}");
+    }
+}
+
+#[test]
+#[ignore = "离线长传输回归，需要 Git CLI，实际持续超过两分钟"]
+fn git_proxy_keeps_receiving_active_response_past_idle_timeout() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let (dir, repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "file", "seed");
+    git_support::commit_all(&repo, "seed");
+    let refs = git_support::git(dir.path(), &["upload-pack", "--stateless-rpc", "--advertise-refs", "."]);
+    let body = format!("001e# service=git-upload-pack\n0000{refs}");
+    let (address, worker) = loopback_proxy(1, move |stream| {
+        let mut reader = BufReader::new(stream);
+        for prefix in ["CONNECT 127.0.0.1:1 ", "GET /test.git/info/refs?service=git-upload-pack "] {
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+            }
+            assert!(request.starts_with(prefix));
+            if prefix.starts_with("CONNECT") {
+                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            }
+        }
+        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        // 真实公告分四段到达。总时长超过空闲上限，每次读取的等待时间都在上限内。
+        for (i, part) in body.as_bytes().chunks(body.len().div_ceil(4)).enumerate() {
+            if i > 0 { std::thread::sleep(Duration::from_secs(41)); }
+            reader.get_mut().write_all(part).unwrap();
+        }
+    });
+    let mut settings = NetworkProxySettings { mode: crate::proxy::NetworkProxyMode::Custom, ..Default::default() };
+    settings.custom.http_proxy = format!("http://{address}");
+    repo.remote("origin", "http://127.0.0.1:1/test.git").unwrap();
+    let start = Instant::now();
+    let result = service.with_proxy_settings(settings).test_proxy(&repo, &RemoteName::new("origin"));
+    let elapsed = start.elapsed();
+    worker.join().unwrap();
+    result.unwrap();
+    assert!(elapsed > Duration::from_secs(120));
+}
+
+#[test]
+fn git_proxy_concurrent_repositories_keep_routes_and_cancellation_separate() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::AtomicUsize;
+    use crate::proxy::NetworkProxyMode;
+
+    // 同一服务的克隆同时收到直连取消、两种代理拒绝、两个源站 401。每次取证必须仍指向自己的仓库。
+    const COUNT: usize = 5;
+    let (send, requests) = std::sync::mpsc::channel();
+    let provider = crate::credentials::PromptCredentialProvider::memory_only(move |request| {
+        send.send(request).unwrap();
+        Ok(None)
+    });
+    let service = GitService::new(Arc::new(provider), Arc::new(NoopProgress));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let mut paths = Vec::new();
+    std::thread::scope(|scope| {
+        for index in 0..COUNT {
+            let service = service.clone();
+            let ready = ready.clone();
+            let (dir, repo, _) = git_support::init_repo();
+            paths.push(repo.workdir().unwrap().to_owned());
+            scope.spawn(move || {
+                let _dir = dir;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let trigger = cancel.clone();
+                let (address, worker) = loopback_proxy(1, move |stream| {
+                    let mut reader = BufReader::new(stream);
+                    let mut request = String::new();
+                    while !request.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                    }
+                    if index != 0 {
+                        assert!(request.starts_with(&format!("CONNECT 127.0.0.1:{index} ")));
+                    }
+                    if index >= 3 {
+                        reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                        request.clear();
+                        while !request.ends_with("\r\n\r\n") {
+                            assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+                        }
+                    }
+                    if index == 0 || index >= 3 {
+                        assert!(request.starts_with("GET /test.git/info/refs?service=git-upload-pack "));
+                    }
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    let start = Instant::now();
+                    while ready.load(Ordering::SeqCst) != COUNT {
+                        assert!(start.elapsed() < Duration::from_secs(8));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if index == 0 {
+                        trigger.store(true, Ordering::Release);
+                        let closed = reader.read(&mut [0]);
+                        assert!(matches!(closed, Ok(0)) || closed.is_err_and(|e| matches!(e.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted)));
+                    } else if index >= 3 {
+                        reader.get_mut().write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    } else {
+                        let status = if index == 1 { 403 } else { 407 };
+                        write!(reader.get_mut(), "HTTP/1.1 {status} Denied\r\n\r\n").unwrap();
+                    }
+                });
+                let port = if index == 0 { address.port() as usize } else { index };
+                let name = format!("origin{index}");
+                repo.remote(&name, &format!("http://127.0.0.1:{port}/test.git")).unwrap();
+                let proxy = if index == 0 { String::new() } else { format!("http://{address}") };
+                repo.config().unwrap().set_str(&format!("remote.{name}.proxy"), &proxy).unwrap();
+                let settings = NetworkProxySettings { mode: NetworkProxyMode::System, ..Default::default() };
+                let error = service.with_cancel_flag(cancel).with_proxy_settings(settings)
+                    .test_proxy(&repo, &RemoteName::new(name)).unwrap_err();
+                worker.join().unwrap();
+                let errors = [domain_ui_resources::CANCELLED, domain_ui_resources::PROXY_REJECTED,
+                    domain_ui_resources::PROXY_AUTH];
+                if let Some(expected) = errors.get(index) {
+                    assert!(error.is_message(expected.key), "{index} {error:?}");
+                }
+            });
+        }
+    });
+    let mut requests = requests.try_iter().collect::<Vec<_>>();
+    requests.sort_by(|left, right| left.url.cmp(&right.url));
+    assert_eq!(requests.len(), 2);
+    for (index, request) in (3..COUNT).zip(&requests) {
+        assert_eq!(request.url.trim_end_matches('/'), format!("http://127.0.0.1:{index}/test.git"));
+        assert_eq!(request.remote_name, Some(format!("origin{index}")));
+        assert_eq!(request.repo_path.as_ref(), Some(&paths[index]));
+        assert!(request.operation_id.is_some());
+    }
+    assert!(service.remote_context.is_none());
+    assert_ne!(requests[0].operation_id, requests[1].operation_id);
+}
+
+#[test]
+fn git_proxy_checks_fetch_push_and_probe_after_rewrites() {
+    use crate::proxy::NetworkProxyMode;
+    let (dir, mut repo, service) = git_support::init_repo();
+    git_support::write_file(dir.path(), "file", "seed");
+    git_support::commit_all(&repo, "seed");
+    // 仅排除重写前的地址。探测、抓取、来源格式和两种推送都必须连接重写后的 SSH 目标。
+    let (address, proxy) = rejecting_http_proxy(5, "127.0.0.1:1", "407 Proxy Authentication Required");
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "127.0.0.2".into(),
+        ..Default::default()
+    };
+    settings.custom.http_proxy = format!("http://{address}");
+    let service = service.with_proxy_settings(settings);
+    let mut config = repo.config().unwrap();
+    config.set_str("url.ssh://git@127.0.0.1:1/.insteadOf", "https://127.0.0.2:1/").unwrap();
+    repo.remote("origin", "https://127.0.0.2:1/repo").unwrap();
+    let origin = RemoteName::new("origin");
+    let key = domain_ui_resources::PROXY_AUTH.key;
+    assert!(service.test_proxy(&repo, &origin).unwrap_err().is_message(key));
+    assert!(service.fetch(&mut repo, &origin).unwrap_err().is_message(key));
+    let source = repo.remote_anonymous("https://127.0.0.2:1/repo").unwrap();
+    assert!(service.source_format(source, Some(&repo)).unwrap_err().is_message(key));
+
+    let (fetch, _) = create_bare_remote_with_seed("file", "remote");
+    let url = git_support::path_url(fetch.path());
+    repo.remote_set_url("origin", &url).unwrap();
+    config.set_str("url.ssh://git@127.0.0.1:1/push.pushInsteadOf", &url).unwrap();
+    assert!(service.test_proxy(&repo, &origin).is_ok());
+    assert!(service.push(&mut repo, &origin).unwrap_err().is_message(key));
+    config.remove("url.ssh://git@127.0.0.1:1/push.pushInsteadOf").unwrap();
+    repo.remote_set_pushurl("origin", Some("https://127.0.0.2:1/publish")).unwrap();
+    assert!(service.push(&mut repo, &origin).unwrap_err().is_message(key));
+    proxy.join().unwrap();
+    assert!(service.fetch(&mut repo, &origin).is_ok());
+}
+
+#[test]
+fn git_system_proxy_respects_remote_and_url_precedence_and_redacts_secrets() {
+    use crate::git::transport::GitRoute;
+    use crate::proxy::NetworkProxyMode;
+    let (_dir, repo, service) = git_support::init_repo();
+    let mut config = repo.config().unwrap();
+    let proxy = tokio::net::TcpSocket::new_v4().unwrap();
+    proxy.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let socks = format!("socks5h://{}", proxy.local_addr().unwrap());
+    config.set_str("http.proxy", &socks).unwrap();
+    config.set_str("http.https://mirror.test/team/.proxy", "http://url:secret@127.0.0.1:8080").unwrap();
+    config.set_str("url.https://mirror.test/.insteadOf", "example/").unwrap();
+    let remote = repo.remote("origin", "example/team/repo").unwrap();
+    config.set_str("remote.origin.proxy", "http://user:private@127.0.0.1:7980").unwrap();
+    let settings = NetworkProxySettings { mode: NetworkProxyMode::System, ..Default::default() };
+    let url = remote.url().unwrap();
+    assert_eq!(url, "https://mirror.test/team/repo");
+    let check_route = |expected: &str| {
+        let route = GitRoute::check(&settings, &remote, url).unwrap();
+        let description = route.describe(&settings, url).unwrap();
+        assert_eq!(description, crate::proxy::describe_system_route(Some(expected)));
+        assert!(!description.contains("secret") && !description.contains("private"));
+    };
+    check_route("http://127.0.0.1:7980");
+    config.remove("remote.origin.proxy").unwrap();
+    check_route("http://127.0.0.1:8080");
+    config.remove("http.https://mirror.test/team/.proxy").unwrap();
+    check_route(&socks);
+    let service = service.with_proxy_settings(settings);
+    let error = service.test_proxy(&repo, &RemoteName::new("origin")).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::PROXY_CONNECT.key));
+    config.set_str("http.proxy", "http://user:neverlog@127.0.0.1:0").unwrap();
+    let error = service.test_proxy(&repo, &RemoteName::new("origin")).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::INVALID_PROXY_ADDRESS.key));
+    assert!(!error.to_string().contains("neverlog"));
+    crate::ui_i18n::validate(&[transport::SYSTEM_PROXY_FAILED, submodule::SUBMODULE_SOURCE_CHANGED]).unwrap();
+}
+
+#[test]
+fn git_ssh_system_proxy_checks_the_repository_that_owns_the_remote() {
+    use crate::git::transport::GitRoute;
+    use crate::proxy::NetworkProxyMode;
+    let (_dir, repo, _) = git_support::init_repo();
+    let mut config = repo.config().unwrap();
+    let url = "ssh://git@127.0.0.1:1/repo";
+    let remote = repo.remote("origin", url).unwrap();
+    let probe = repo.remote_anonymous(url).unwrap();
+    let mut settings = NetworkProxySettings { mode: NetworkProxyMode::System, ..Default::default() };
+    let describe = |target: &git2::Remote<'_>| -> Result<String> {
+        GitRoute::check(&settings, target, url)?.describe(&settings, url)
+    };
+    let http = "http://127.0.0.1:7890";
+    config.set_str("http.proxy", http).unwrap();
+    for target in [&remote, &probe] {
+        assert_eq!(describe(target).unwrap(), crate::proxy::describe_system_route(Some(http)));
+    }
+    config.set_str("remote.origin.proxy", "https://user:hidden@127.0.0.1:8443").unwrap();
+    assert_eq!(describe(&remote).unwrap(), crate::proxy::describe_system_route(Some("https://127.0.0.1:8443")));
+    assert_eq!(describe(&probe).unwrap(), crate::proxy::describe_system_route(Some(http)));
+    config.set_str("remote.origin.proxy", "").unwrap();
+    assert_eq!(describe(&remote).unwrap(), crate::proxy::describe_system_route(None));
+    config.set_str("remote.origin.proxy", "http://user:hidden@127.0.0.1:0").unwrap();
+    let error = describe(&remote).unwrap_err();
+    assert!(error.is_message(domain_ui_resources::INVALID_PROXY_ADDRESS.key));
+    assert!(!error.to_string().contains("hidden"));
+    config.set_str("http.proxy", "http://127.0.0.1:0").unwrap();
+    assert!(describe(&probe).unwrap_err().is_message(domain_ui_resources::INVALID_PROXY_ADDRESS.key));
+    settings.exclusions = "127.0.0.0/8".into();
+    let route = GitRoute::check(&settings, &remote, url).unwrap();
+    assert_eq!(route.describe(&settings, url).unwrap(),
+        crate::ui_i18n::encode(domain_ui_resources::PROXY_EXCLUDED, &[("rule", "127.0.0.0/8")]));
+}
+
+#[test]
+fn submodule_source_probe_uses_named_proxy_before_sync() {
+    use crate::proxy::NetworkProxyMode;
+    let fixture = create_super_remote_with_named_submodules(&[("sub", "sub v1\n", None)]);
+    let (_dir, path, _) = clone_super_repo(&fixture, true);
+    let child = Repository::open(path.join("deps/sub")).unwrap();
+    let mut config = child.config().unwrap();
+    let original = config.get_string("remote.origin.url").unwrap();
+    let original_head = child.head().unwrap().target();
+    let (address, proxy) = rejecting_socks_proxy(1);
+    config.set_str("http.proxy", "http://127.0.0.1:0").unwrap();
+    config.set_str("remote.origin.proxy", &format!("socks5h://{address}")).unwrap();
+    set_gitmodules_url(&path, "deps/sub", "http://127.0.0.1:1/new");
+    let mut repo = Repository::open(&path).unwrap();
+    let parent_url = repo.config().unwrap().get_string("submodule.deps/sub.url").unwrap();
+    let service = fixture.service.with_proxy_settings(NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        ..Default::default()
+    });
+    let error = service.update_submodule_to_remote_latest(&mut repo, "deps/sub").unwrap_err();
+    proxy.join().unwrap();
+    assert!(error.is_message(domain_ui_resources::PROXY_TUNNEL.key));
+    assert_eq!(repo.config().unwrap().get_string("submodule.deps/sub.url").unwrap(), parent_url);
+    assert_eq!(config.get_string("remote.origin.url").unwrap(), original);
+    assert_eq!(child.head().unwrap().target(), original_head);
+}
+
+#[test]
+fn submodule_probe_and_fetch_check_the_childs_rewritten_remote() {
+    use crate::proxy::NetworkProxyMode;
+    let fixture = create_super_remote_with_named_submodules(&[("sub", "sub v1\n", None)]);
+    let (_dir, path, repo) = clone_super_repo(&fixture, true);
+    let child = Repository::open(path.join("deps/sub")).unwrap();
+    child.remote_set_url("origin", "https://127.0.0.2:1/sub").unwrap();
+    child.config().unwrap().set_str("url.ssh://git@127.0.0.1:1/.insteadOf", "https://127.0.0.2:1/").unwrap();
+    let (address, proxy) = rejecting_socks_proxy(2);
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "127.0.0.2".into(),
+        ..Default::default()
+    };
+    settings.custom.socks5_proxy = format!("socks5://{address}");
+    let service = fixture.service.with_proxy_settings(settings);
+    // 显式准备缓存的默认分支，删除后再验证需要独立连接探测的路径。
+    child.reference_symbolic(
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/main", true, "test default branch",
+    ).unwrap();
+    for probe in [false, true] {
+        if probe {
+            child.find_reference("refs/remotes/origin/HEAD").unwrap().delete().unwrap();
+        }
+        // 状态查询仅对主机信任错误整体失败，其他传输错误保留在对应子模块上。
+        assert_eq!(
+            single_submodule_remote_status(&service, &repo),
+            SubmoduleRemoteSyncStatus::Unavailable(crate::ui_i18n::text(domain_ui_resources::PROXY_TUNNEL).into()),
+        );
+    }
+    proxy.join().unwrap();
 }
 
 #[test]
@@ -2867,6 +3267,32 @@ fn credential_provider_is_called_when_required() {
     );
     assert!(result.is_err());
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn credential_provider_and_error_do_not_receive_embedded_passwords() {
+    let (send, requests) = std::sync::mpsc::channel();
+    let provider = crate::credentials::PromptCredentialProvider::memory_only(move |request| {
+        send.send(request).unwrap();
+        Ok(None)
+    });
+    for (url, expected, display, kind) in [
+        ("https://alice:p%40ss@host.invalid:8443/Team/Repo.git?account=one#part",
+         "https://host.invalid:8443/Team/Repo.git?account=one#part",
+         "https://host.invalid:8443/Team/Repo.git", CredentialType::USER_PASS_PLAINTEXT),
+        ("ssh://alice:p%40ss@[::1]:2222/team/repo.git", "ssh://alice@[::1]:2222/team/repo.git",
+         "ssh://[::1]:2222/team/repo.git", CredentialType::SSH_KEY),
+        ("alice@host.invalid:team/a@b.git", "alice@host.invalid:team/a@b.git",
+         "alice@host.invalid:team/a@b.git", CredentialType::SSH_KEY),
+    ] {
+        let error = credential_for_remote(None, &provider, url, Some("alice"), kind, None).err().unwrap();
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.url, expected);
+        assert_eq!(request.username_from_url.as_deref(), Some("alice"));
+        assert_eq!(error.message(), crate::ui_i18n::format(
+            domain_ui_resources::AUTHENTICATION_IS_REQUIRED_TO_ACCESS, &[("url", display)],
+        ));
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! RepositoryView 的仓库加载、远端、分支、标签与提交级操作。
 
 use crate::*;
+use khaslana::git::remote_workspace::WriteAction;
 use khaslana::ui_i18n::{UiMessage, LocalizedMessage};
 use crate::operation_ui_resources as operation_messages;
 #[path = "operation_feedback_resources.rs"]
@@ -102,6 +103,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn refresh(&mut self) {
+        if self.is_remote_workspace() { self.refresh_remote_workspace(); return; }
         let Some(tab_id) = self.active_tab_id() else {
             self.last_error = Some(encode(feedback_messages::OPEN_REQUIRED, &[]).into());
             return;
@@ -496,6 +498,7 @@ impl RepositoryView {
             + Send
             + 'static,
     {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         let Some(tab_id) = self.active_tab_id() else {
             self.last_error = Some(encode(feedback_messages::OPEN_REQUIRED, &[]).into());
             return;
@@ -578,6 +581,7 @@ impl RepositoryView {
             + Send
             + 'static,
     {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         let Some(tab_id) = self.active_tab_id() else {
             self.last_error = Some(encode(feedback_messages::OPEN_REQUIRED, &[]).into());
             return;
@@ -681,6 +685,10 @@ impl RepositoryView {
             self.last_error = Some(encode(feedback_messages::NO_REMOTE, &[]).into());
             return;
         };
+        if self.is_remote_workspace() {
+            self.remote_write(WriteAction::Fetch(remote), None, operation_messages::FETCHED);
+            return;
+        }
         self.with_repo(operation_messages::FETCHED, move |service, repo| {
             service.fetch(repo, &RemoteName::new(remote))
         });
@@ -689,12 +697,23 @@ impl RepositoryView {
     pub(crate) fn refresh_remote(&mut self, remote: String) {
         self.remote_context_menu = None;
         self.selected_remote = Some(remote.clone());
+        if self.is_remote_workspace() {
+            self.remote_write(WriteAction::Fetch(remote), None, operation_messages::FETCHED);
+            return;
+        }
         self.with_repo(operation_messages::REMOTE_REFRESHED, move |service, repo| {
             service.refresh(repo, Some(&RemoteName::new(remote)))
         });
     }
 
     pub(crate) fn open_remote_branch_operation(&mut self, kind: RemoteBranchOperationKind) {
+        if self.is_remote_workspace()
+            && let Some(reason) = self.remote_sync_blocker(kind)
+                .or(self.busy.then_some(crate::remote_workspace_resources::BUSY))
+        {
+            self.last_error = Some(encode(reason, &[]));
+            return;
+        }
         if matches!(
             kind,
             RemoteBranchOperationKind::Pull | RemoteBranchOperationKind::Push
@@ -724,6 +743,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn open_set_branch_upstream_dialog(&mut self, branch: String) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         let Some(snapshot) = self.snapshot.as_ref() else {
             self.last_error = Some(encode(feedback_messages::OPEN_REQUIRED, &[]).into());
             return;
@@ -778,12 +798,24 @@ impl RepositoryView {
         };
         self.remote_branch_operation.branch_dropdown_open = false;
         self.remote_branch_operation.refreshing = true;
+        if self.is_remote_workspace() {
+            self.remote_write(WriteAction::Fetch(remote), None, operation_messages::FETCHED);
+            self.remote_branch_operation.refreshing = self.remote_write_in_progress(self.id);
+            return;
+        }
         self.with_repo_keep_dialog(operation_messages::FETCHED, move |service, repo| {
             service.fetch(repo, &RemoteName::new(remote))
         });
     }
 
     pub(crate) fn confirm_remote_branch_operation(&mut self, kind: RemoteBranchOperationKind) {
+        if self.is_remote_workspace()
+            && let Some(reason) = self.remote_sync_dialog_blocker(kind)
+                .or(self.busy.then_some(crate::remote_workspace_resources::BUSY))
+        {
+            self.last_error = Some(encode(reason, &[]));
+            return;
+        }
         if matches!(
             kind,
             RemoteBranchOperationKind::Pull | RemoteBranchOperationKind::Push
@@ -826,6 +858,18 @@ impl RepositoryView {
         self.active_dialog = None;
         self.remote_branch_operation.refreshing = false;
         self.remote_branch_operation.branch_dropdown_open = false;
+        if self.is_remote_workspace() {
+            if use_rebase { self.remote_unsupported(); return; }
+            self.selected_remote = Some(remote.clone());
+            match kind {
+                RemoteBranchOperationKind::Pull => self.remote_write(
+                    WriteAction::Pull { remote, branch: remote_branch }, None, operation_messages::PULLED),
+                RemoteBranchOperationKind::Push => self.remote_write(
+                    WriteAction::Push { remote, local: local_branch, branch: remote_branch }, None, operation_messages::PUSHED),
+                RemoteBranchOperationKind::SetUpstream => self.remote_unsupported(),
+            }
+            return;
+        }
         match kind {
             RemoteBranchOperationKind::Pull => {
                 if use_rebase {
@@ -872,6 +916,14 @@ impl RepositoryView {
     }
 
     pub(crate) fn checkout(&mut self, name: String) {
+        if self.is_remote_workspace() {
+            if let Some(reason) = self.remote_checkout_blocker() {
+                self.last_error = Some(encode(reason, &[]));
+                return;
+            }
+            self.remote_write(WriteAction::Checkout(name), None, operation_messages::BRANCH_CHECKED_OUT);
+            return;
+        }
         if !self.ensure_no_merge_in_progress(text(feedback_messages::CHECKOUT)) {
             return;
         }
@@ -921,6 +973,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn checkout_remote_branch(&mut self, name: String) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if !self.ensure_no_merge_in_progress(text(feedback_messages::CHECKOUT_REMOTE)) {
             return;
         }
@@ -932,6 +985,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn checkout_tag(&mut self, name: String) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if !self.ensure_no_merge_in_progress(text(feedback_messages::CHECKOUT_TAG)) {
             return;
         }
@@ -1230,6 +1284,7 @@ impl RepositoryView {
         scope: DiffScope,
         target: DiscardTarget,
     ) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if paths.is_empty() {
             self.last_error = Some(encode(feedback_messages::NO_DISCARD_FILES, &[]).into());
             self.change_context_menu = None;
@@ -1316,6 +1371,7 @@ impl RepositoryView {
         scope: DiffScope,
         target: DiscardTarget,
     ) {
+        if self.is_remote_workspace() { self.remote_unsupported(); return; }
         if !self.ensure_no_merge_in_progress(text(feedback_messages::DISCARD)) {
             return;
         }
@@ -1452,6 +1508,13 @@ impl RepositoryView {
     }
 
     pub(crate) fn copy_file_absolute_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote_workspace {
+            let absolute = format!("{}/{}", remote.location.root.trim_end_matches('/'), path);
+            cx.write_to_clipboard(ClipboardItem::new_string(absolute));
+            self.close_popups();
+            self.notify_success(encode(feedback_messages::PATH_COPIED, &[]), cx);
+            return;
+        }
         let Some(repo_path) = self.repo_path.as_deref() else {
             self.change_context_menu = None;
             self.file_path_context_menu = None;

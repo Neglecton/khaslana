@@ -53,6 +53,7 @@ impl RepositoryView {
                 });
             }
             UiEvent::SshUi(event) => self.handle_ssh_ui_event(event, cx),
+            UiEvent::RemoteWorkspace(event) => self.handle_remote_event(*event, cx),
             UiEvent::GitConfigLoaded { request_id, result } => {
                 self.handle_git_config_loaded(request_id, result, cx);
             }
@@ -61,6 +62,7 @@ impl RepositoryView {
             }
             UiEvent::UiTick => {
                 self.tick_ssh_host_challenges(cx);
+                self.resume_device_reply(cx);
                 self.tick_recovery(cx);
                 self.progress_phase = self.progress_phase.wrapping_add(1);
                 let now = Instant::now();
@@ -608,7 +610,7 @@ impl RepositoryView {
                             scope,
                             path_filter.as_deref(),
                         ) {
-                            this.history_refs_cache = Some(refs_cache);
+                            this.history_refs_cache = refs_cache;
                             this.history_has_more = has_more;
                             if append {
                                 this.history_commits.extend(commits);
@@ -1989,9 +1991,8 @@ impl RepositoryView {
                 self.notify_toast(AppToastKind::Error, khaslana::ui_i18n::encode_with_messages(messages::UPDATE_FAILED_ERROR, &[], &[("error", &error)]), cx);
             }
             UiEvent::BackgroundTaskPanicked { message } => {
-                // 无法定位具体是哪个任务 panic：保守复位所有 tab 的 busy/加载
-                // 标志与仓库加载槽位（序号守卫会丢弃迟到的旧结果，复位是安全的）。
-                for tab in self.tabs.iter_mut() {
+                // 远程任务自行捕获异常并按连接和请求收尾，其他任务不能解锁它的写入。
+                for tab in self.tabs.iter_mut().filter(|tab| tab.remote_workspace.is_none()) {
                     tab.pending_search_branch = None;
                     if let Some(run) = tab.workflow_state.active_run.take() {
                         run.control.cancel();
@@ -2030,7 +2031,9 @@ impl RepositoryView {
                 self.remote_workflow_downloading = None;
                 // 索引任务有带身份的 panic 兜底，其他任务异常不能清除其运行态。
                 self.reset_ai_loading_after_panic();
-                self.status = encode(messages::TASK_FAILED, &[]).into();
+                if !self.is_remote_workspace() {
+                    self.status = encode(messages::TASK_FAILED, &[]).into();
+                }
                 self.notify_toast(
                     AppToastKind::Error,
                     encode(messages::TASK_RESET, &[("message", &message)]),

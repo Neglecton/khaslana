@@ -316,6 +316,36 @@ fn skill_http_fixture() -> (String, std::thread::JoinHandle<serde_json::Value>) 
 }
 
 #[test]
+fn ai_route_errors_only_affect_workflows_that_send_ai_requests() {
+    use crate::language::{Language, TaskLanguages};
+    let data_dir = tempfile::tempdir().unwrap();
+    test_skill(data_dir.path());
+    let proxy = crate::NetworkProxySettings { mode: crate::NetworkProxyMode::Unavailable, ..Default::default() };
+    let languages = TaskLanguages { system: Language::ZhCn, output: Language::En };
+    let (_repo_dir, mut repo, service) = git_support::init_repo();
+    let mut registry = WorkflowActionRegistry::default();
+    let grant = grant_for("{op:'invoke',id:'js',uses:'js.run',with:{script:'return 1;'}}");
+    extensions::register_external_actions_with_languages(
+        &mut registry, WorkflowMcpConfig::default(), Some(grant), Some(Default::default()),
+        proxy.clone(), Some(data_dir.path()), Default::default(), languages,
+    ).unwrap();
+    let result = registry.get("js.run").unwrap().execute(&service, &mut repo, &json!({"script":"return 1;"})).unwrap();
+    assert_eq!(result.output, Some(json!(1)));
+
+    let mut registry = WorkflowActionRegistry::default();
+    let mut grant = grant_for("{op:'invoke',id:'skill',uses:'skill.run',with:{skill:'fixture-skill',task:'review'}}");
+    grant.prepare_skills(data_dir.path()).unwrap();
+    extensions::register_external_actions_with_languages(
+        &mut registry, WorkflowMcpConfig::default(), Some(grant), Some(skill_settings("https://ai.test/".into())),
+        proxy, Some(data_dir.path()), Default::default(), languages,
+    ).unwrap();
+    let error = registry.get("skill.run").unwrap().execute(&service, &mut repo,
+        &json!({"skill":"fixture-skill","task":"review"})).unwrap_err();
+    let reason = crate::ui_i18n::text_in(Language::En, crate::types::domain_ui_resources::PROXY_UNAVAILABLE);
+    assert!(error.to_string().contains(reason));
+}
+
+#[test]
 fn skill_catalog_wrapper_localizes_only_host_and_keeps_contract_data() {
     use crate::ai::client::AgentChatMessage;
     use crate::language::{Language, TaskLanguages};
@@ -549,6 +579,49 @@ fn builtin_edge_mcp_requires_no_user_config_and_legacy_sample_is_migrated_in_mem
         super::browser_runtime::COMMAND_MARKER);
     assert!(std::fs::read_to_string(data.path().join("workflow-mcp.json5")).unwrap()
         .contains("npx.cmd"));
+}
+
+#[test]
+fn edge_proxy_uses_base_server_and_updates_only_builtin_entries() {
+    use crate::proxy::{NetworkProxyMode, NetworkProxySettings};
+    use super::browser_runtime::{LEGACY_SERVER_ID, SERVER_ID};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = load_mcp_config(dir.path()).unwrap();
+    config.servers.insert(LEGACY_SERVER_ID.into(), extensions::builtin_browser_server());
+    config.servers.extend(test_config(&dir.path().join("unused")).servers);
+    let custom = config.servers["fixture"].args.clone();
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::Custom,
+        exclusions: "Example.COM, *.Other.test\n127.0.0.1,10.0.0.0/8,::1".into(),
+        ..Default::default()
+    };
+    settings.custom.https_proxy = "http://proxy.test:8080".into();
+    config.configure_browser_proxy(&settings).unwrap();
+    let args = &config.servers[SERVER_ID].args;
+    assert_eq!(args[0], "--proxy-server=http://proxy.test:8080");
+    let rules = args[1].strip_prefix("--proxy-bypass-list=<-loopback>;").unwrap();
+    assert_eq!(rules.split(';').collect::<BTreeSet<_>>(),
+        BTreeSet::from(["example.com", "*.other.test", "127.0.0.1", "10.0.0.0/8", "[::1]"]));
+    assert_eq!(config.servers[LEGACY_SERVER_ID].args, *args);
+    assert_eq!(config.servers["fixture"].args, custom);
+
+    // 错误不应清空之前的成功配置，或留下只有一部分服务被修改的状态。
+    let previous = args.clone();
+    settings.exclusions = "*.".into();
+    assert!(config.configure_browser_proxy(&settings).is_err());
+    settings.exclusions.clear();
+    settings.custom.https_proxy = "http://user:secret@proxy.test:8080".into();
+    assert!(config.configure_browser_proxy(&settings).is_err());
+    for id in [SERVER_ID, LEGACY_SERVER_ID] { assert_eq!(config.servers[id].args, previous); }
+
+    let custom_server = config.servers["fixture"].clone();
+    config.servers.insert(LEGACY_SERVER_ID.into(), custom_server);
+    config.configure_browser_proxy(&NetworkProxySettings::default()).unwrap();
+    assert!(config.servers[SERVER_ID].args.is_empty());
+    assert_eq!(config.servers[LEGACY_SERVER_ID].args, custom);
+    config.servers.remove(SERVER_ID);
+    config.configure_browser_proxy(&settings).unwrap();
+    assert_eq!(config.servers["fixture"].args, custom);
 }
 
 #[test]
