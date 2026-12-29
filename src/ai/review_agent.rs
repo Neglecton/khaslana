@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::GitService;
 use crate::language::{Language, TaskLanguages};
 use super::prompt::text as localized;
-use crate::ai::client::{AGENT_STREAM_MAX_RETRIES, AgentChatMessage, ChatClient, ToolSchema};
+use crate::ai::client::{AgentChatMessage, ChatClient, ToolSchema};
 use crate::ai::review::{AiReviewResult, AiReviewStep};
 use crate::git::CodeSearchMatch;
 use crate::types::{
@@ -121,6 +121,7 @@ struct SearchCodeArgs {
 }
 
 /// 工具调用预算记账：轮次 / 次数 / 累计结果体积，任一超限即强制收尾。
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolBudget {
     pub rounds: usize,
@@ -128,6 +129,7 @@ pub(crate) struct ToolBudget {
     pub result_chars: usize,
 }
 
+#[cfg(test)]
 impl ToolBudget {
     /// 是否应停止提供工具（本轮请求省略 tools，逼模型直接给结论）。
     pub fn force_finish(&self) -> bool {
@@ -149,14 +151,6 @@ impl ToolBudget {
         } else {
             None
         }
-    }
-
-    fn limit_reason_in(&self, language: Language) -> Option<&'static str> {
-        self.limit_reason().map(|reason| match reason {
-            "工具调用轮次上限" => localized(language, "工具调用轮次上限", "tool-round limit"),
-            "工具调用次数上限" => localized(language, "工具调用次数上限", "tool-call limit"),
-            _ => localized(language, "工具结果累计体积上限", "cumulative result-size limit"),
-        })
     }
 
     pub fn note_result(&mut self, chars: usize) {
@@ -372,198 +366,56 @@ pub fn run_review_agent_with_languages(
     let entries = collect_initial_entries(service, &repo, input, languages.system)?;
     let user_prompt = assemble_initial_user_prompt_in(&input.target_display_name, &entries, languages.system);
 
-    let mut messages = vec![
-        AgentChatMessage::System(format!("{}
-
-{}", agent_system_prompt_in(languages.system), languages.output_instruction())),
+    let messages = vec![
+        AgentChatMessage::System(format!("{}\n\n{}", agent_system_prompt_in(languages.system), languages.output_instruction())),
         AgentChatMessage::User(user_prompt),
     ];
-    let mut steps: Vec<AiReviewStep> = Vec::new();
-    let mut budget = ToolBudget::default();
     let mut code_index = super::review_index::ReviewIndex::new(input.repo_path.clone(), input.target_commit_oid.clone());
     let tools = tool_schemas_in(languages.system);
-    // 强制收尾指令只注入一次（触顶后可能连续多轮收尾重试）。
-    let mut finish_instruction_injected = false;
 
-    let final_turn = loop {
-        // 取消检查在轮次边界：当前轮的流式请求自然读完后退出。
-        if is_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(None);
-        }
-        on_event(AgentEvent::Progress(lfmt!(languages.output,
-            "第 {} 轮 · 已执行工具 {} 次", "Round {} · {} tool calls completed",
-            budget.rounds + 1,
-            budget.calls
-        )));
-        // 触顶后的强制收尾轮：省略 tools 之外，先注入一条明确的 user 指令——
-        // 只靠省略 tools，部分模型会延续对话惯性继续吐 tool_calls，导致
-        // 「没到工具调用次数上限却报限额错误」的误伤。
-        let force_finish = budget.force_finish();
-        if force_finish && !finish_instruction_injected {
-            messages.push(AgentChatMessage::User(lfmt!(languages.system,
-                "工具调用预算已用尽（已到{}），请立即基于已获得的信息输出最终评审，不要再调用工具。", "Tool budget exhausted ({}). Give the final review now using existing evidence; do not call tools.",
-                budget.limit_reason_in(languages.system).unwrap_or(localized(languages.system, "工具调用上限", "tool-call limit"))
-            )));
-            finish_instruction_injected = true;
-        }
-        let effective_tools: &[ToolSchema] = if force_finish { &[] } else { &tools };
-        // 每轮都走流式：增量实时回传 UI（思考中/正文），且超时是读空闲
-        // 语义，长思维链不会被整体限时掐断。瞬态失败（供应商网关掐流、
-        // 5xx、限流）在此层自动重试：重试提示走 Progress 事件，UI 侧
-        // Progress 会清空上一轮的 live 流式文本，半截思考随之复位。
-        let mut turn: Option<crate::ai::client::AgentTurn> = None;
-        let mut last_retry_reason = String::new();
-        for attempt in 0..=AGENT_STREAM_MAX_RETRIES {
-            if attempt > 0 {
-                // 退避期间复查取消：用户取消后不再消耗重试请求与等待。
-                if is_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                on_event(AgentEvent::Progress(lfmt!(languages.output,
-                    "响应中断（{last_retry_reason}），正在重试第 {attempt}/{} 次…", "Response interrupted ({last_retry_reason}); retry {attempt}/{}…",
-                    AGENT_STREAM_MAX_RETRIES
-                )));
-                std::thread::sleep(std::time::Duration::from_secs(1u64 << (attempt - 1)));
-            }
-            match client.request_agent_stream(
-                &messages,
-                effective_tools,
-                client.max_output_tokens(),
-                &mut |delta| {
-                    let (content, reasoning) = match delta {
-                        crate::ai::client::StreamDelta::Content(text) => (Some(text), None),
-                        crate::ai::client::StreamDelta::Reasoning(text) => (None, Some(text)),
-                    };
-                    on_event(AgentEvent::Delta { content, reasoning });
-                },
-            ) {
-                Ok(result) => {
-                    turn = Some(result);
-                    break;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        target: "khaslana::ai",
-                        "agent 第 {} 轮请求失败（第 {} 次尝试，可重试：{}）：{}",
-                        budget.rounds + 1,
-                        attempt + 1,
-                        err.retryable(),
-                        err
-                    );
-                    // 按错误自带的重试上限判停：瞬态故障给满 3 次，
-                    // finish_reason=length 型截断基本确定性，只再试 1 次。
-                    if !err.retryable() || attempt >= err.retry_ceiling() {
-                        let message = if attempt > 0 {
-                            lfmt!(languages.output,"{}（已自动重试 {attempt} 次仍失败）", "{} (still failed after {attempt} automatic retries)", err.display_in(languages.output))
-                        } else {
-                            err.display_in(languages.output)
-                        };
-                        return Err(GitError::Message(message));
-                    }
-                    last_retry_reason = err.display_in(languages.output);
-                }
-            }
-        }
-        let turn = turn.expect("重试循环必然经 break 或 return 退出");
-        budget.rounds += 1;
-
-        if let Some(reasoning) = turn
-            .reasoning
-            .clone()
-            .filter(|reasoning| !reasoning.trim().is_empty())
-        {
-            steps.push(AiReviewStep::Reasoning { text: reasoning });
-            on_event(AgentEvent::Step(steps.last().cloned().unwrap()));
-        }
-
-        if turn.tool_calls.is_empty() {
-            break turn;
-        }
-        // 强制收尾轮里模型仍尝试调用工具：有正文就宽容接受为最终结论，
-        // 没有正文才报错，且文案指明具体触顶的限额。
-        if force_finish {
-            if !turn.content.trim().is_empty() {
-                break turn;
-            }
-            return Err(GitError::Message(lfmt!(languages.output,
-                "AI 评审已达{}后仍未输出结论，请重试或更换模型", "AI review reached {} without a conclusion. Retry or change models.",
-                budget.limit_reason_in(languages.system).unwrap_or(localized(languages.system, "工具调用上限", "tool-call limit"))
-            )));
-        }
-
-        // 中间轮的非思考链正文（模型明确说的话）进入时间线，不折叠展示。
-        if !turn.content.trim().is_empty() {
-            steps.push(AiReviewStep::Message {
-                text: turn.content.trim().to_string(),
-            });
-            on_event(AgentEvent::Step(steps.last().cloned().unwrap()));
-        }
-
-        let calls = turn.tool_calls.clone();
-        messages.push(turn.into_message());
-        for call in calls {
-            if is_cancelled.load(std::sync::atomic::Ordering::Relaxed) { return Ok(None); }
-            // 单轮内额度检查：模型一轮批量发起多个调用时不能整体放行
-            //（否则 119 + 一轮 10 个 = 129 次超额）。超限的调用不执行，
-            // 但仍回填 tool 消息——OpenAI 协议要求每个 tool_call_id 配对。
-            if budget.force_finish() {
-                let note = lfmt!(languages.system,
-                    "工具预算已用尽（已到{}），请直接输出最终评审。", "Tool budget exhausted ({}). Give the final review now.",
-                    budget.limit_reason_in(languages.system).unwrap_or(localized(languages.system, "工具调用上限", "tool-call limit"))
-                );
-                budget.note_result(note.chars().count());
-                steps.push(AiReviewStep::ToolCall {
-                    name: call.name.clone(),
-                    args_summary: tool_args_summary_in(&call.name, &call.arguments, languages.output),
-                    result_excerpt: note.clone(),
-                    error: true,
-                });
-                on_event(AgentEvent::Step(steps.last().cloned().unwrap()));
-                messages.push(AgentChatMessage::Tool {
-                    tool_call_id: call.id,
-                    content: note,
-                });
-                continue;
-            }
-            budget.calls += 1;
-            let (step, tool_message) = execute_tool(service, &repo, input, &call, &mut code_index, is_cancelled, languages);
-            budget.note_result(tool_message.chars().count());
-            steps.push(step);
-            on_event(AgentEvent::Step(steps.last().cloned().unwrap()));
-            messages.push(AgentChatMessage::Tool {
-                tool_call_id: call.id,
-                content: tool_message,
-            });
-        }
+    let budget_config = super::agent_loop::AgentLoopBudgetConfig {
+        max_rounds: MAX_TOOL_ROUNDS,
+        max_calls: MAX_TOOL_CALLS_TOTAL,
+        max_total_result_chars: MAX_TOTAL_TOOL_RESULT_CHARS,
+    };
+    let copy = super::agent_loop::AgentLoopCopy {
+        finish_zh: "工具调用预算已用尽（已到{reason}），请立即基于已获得的信息输出最终评审，不要再调用工具。",
+        finish_en: "Tool budget exhausted ({reason}). Give the final review now using existing evidence; do not call tools.",
+        exhausted_tool_zh: "工具预算已用尽（已到{reason}），请直接输出最终评审。",
+        exhausted_tool_en: "Tool budget exhausted ({reason}). Give the final review now.",
+        reached_limit_zh: "AI 评审已达{reason}后仍未输出结论，请重试或更换模型",
+        reached_limit_en: "AI review reached {reason} without a conclusion. Retry or change models.",
+        reasoning_only_zh: "AI 未返回评审正文（仅返回了思考过程），请重试或更换模型",
+        reasoning_only_en: "AI returned only reasoning without a review. Retry or change models.",
+        empty_zh: "AI 返回的评审内容为空，请重试或检查模型配置",
+        empty_en: "AI returned an empty review. Retry or check model configuration.",
     };
 
-    // 取消边界兜底：末轮流式恰好在用户按下取消后才完成时，按取消语义
-    // 收尾（不落盘、不算完成），避免「已取消却仍保存记录并提示后台完成」。
-    if is_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(None);
-    }
-
-    // 空正文按失败处理，与单文件评审一致。
-    let content = final_turn.content.trim().to_string();
-    if content.is_empty() {
-        return Err(GitError::Message(
-            if final_turn
-                .reasoning
-                .as_deref()
-                .is_some_and(|reasoning| !reasoning.trim().is_empty())
-            {
-                localized(languages.output, "AI 未返回评审正文（仅返回了思考过程），请重试或更换模型", "AI returned only reasoning without a review. Retry or change models.")
-            } else {
-                localized(languages.output, "AI 返回的评审内容为空，请重试或检查模型配置", "AI returned an empty review. Retry or check model configuration.")
+    let Some(output) = super::agent_loop::run_agent_loop(
+        client,
+        messages,
+        &tools,
+        budget_config,
+        languages,
+        copy,
+        is_cancelled,
+        |event| match event {
+            super::agent_loop::AgentLoopEvent::Progress(msg) => on_event(AgentEvent::Progress(msg)),
+            super::agent_loop::AgentLoopEvent::Delta { content, reasoning } => {
+                on_event(AgentEvent::Delta { content, reasoning });
             }
-            .into(),
-        ));
-    }
+            super::agent_loop::AgentLoopEvent::Step(step) => on_event(AgentEvent::Step(step)),
+        },
+        |call| execute_tool(service, &repo, input, call, &mut code_index, is_cancelled, languages),
+        tool_args_summary_in,
+    )? else {
+        return Ok(None);
+    };
 
     let result = AiReviewResult {
-        content,
-        reasoning: final_turn.reasoning,
-        steps,
+        content: output.content,
+        reasoning: output.reasoning,
+        steps: output.steps,
     };
     on_event(AgentEvent::Done(result.clone()));
     Ok(Some(result))

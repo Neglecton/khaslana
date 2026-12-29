@@ -24,6 +24,11 @@ use khaslana::{BrowseEntry, BrowseEntryKind, BrowseListMode};
 /// 内容视图每行高度（px），与 `browse_content_line` 中的 `h(px(18.0))` 一致。
 pub(crate) const BROWSE_ROW_HEIGHT: f32 = 18.0;
 
+/// 供 `wiki_view` 构造方案 A 源码快照标题使用。
+pub(crate) fn browse_wiki_snapshot_display_message() -> khaslana::ui_i18n::UiMessage {
+    messages::WIKI_SNAPSHOT_DISPLAY
+}
+
 /// Focus Workbench 内容画布的模式标签，保持分支比较的全文语义明确可见。
 pub(crate) fn browse_canvas_mode_label(
     is_compare: bool,
@@ -42,8 +47,8 @@ pub(crate) const fn browse_tree_indent(depth: usize) -> f32 {
 }
 
 use crate::{
-    BrowseViewMode, CHANGE_ROW_HEIGHT, EncodingMenuTarget, FieldId, RepositoryView, ResizeTarget,
-    diff_encoding_label, encoding_info_label,
+    BrowseViewMode, CHANGE_ROW_HEIGHT, EncodingMenuTarget, FieldId, MainMode, RepositoryView,
+    ResizeTarget, diff_encoding_label, encoding_info_label,
     ui::{
         components::{
             command_group, empty_state, floating_panel, icon_button, list_row_surface, page_header,
@@ -828,11 +833,13 @@ impl RepositoryView {
 
     /// 右侧顶部栏：模式切换 + 搜索按钮 + 编码按钮。
     fn render_browse_content_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_path = self
+        let selected_file_path = self
             .browse
             .selected_file
             .as_ref()
-            .map(|path| path.to_string_lossy().to_string())
+            .map(|path| path.to_string_lossy().to_string());
+        let selected_path = selected_file_path
+            .clone()
             .unwrap_or_else(|| khaslana::ui_i18n::text(messages::NO_FILE_SELECTED).to_string());
 
         let mode_label = browse_canvas_mode_label(
@@ -840,18 +847,56 @@ impl RepositoryView {
             self.browse.view_mode,
         );
 
-        page_header(khaslana::ui_i18n::text(messages::CONTENT_CANVAS), Some(khaslana::ui_i18n::text(messages::READ_ONLY_CONTENT_OR_DIFFERENCES_FOR_THE_SELECTED_FILE)))
+        let description = selected_file_path.is_none().then(|| {
+            khaslana::ui_i18n::text(messages::READ_ONLY_CONTENT_OR_DIFFERENCES_FOR_THE_SELECTED_FILE)
+        });
+        let path_label = format!("{mode_label}: {selected_path}");
+        page_header(khaslana::ui_i18n::text(messages::CONTENT_CANVAS), description)
+            .flex_wrap()
+            .gap(px(ui_theme::SPACE_2))
+            .py(px(ui_theme::SPACE_1))
             .child(
                 div()
+                    .id("browse-content-path")
+                    .flex_grow(1.0)
                     .min_w(px(0.0))
+                    .max_w_full()
                     .text_size(px(ui_theme::TYPE_BODY))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                     .truncate()
-                    .child(format!("{mode_label}: {selected_path}")),
+                    .child(path_label.clone())
+                    .tooltip(move |_, cx| tooltip_text(path_label.clone(), cx)),
             )
             .child(
                 command_group()
+                    .max_w_full()
+                    .flex_wrap()
+                    // 方案 A：从 Code Wiki 跳入源码快照时常驻「返回 Wiki」入口。
+                    .when(self.browse.return_mode == Some(MainMode::Wiki), |this| {
+                        this.child(self.button(
+                            khaslana::ui_i18n::text(messages::RETURN_TO_WIKI),
+                            true,
+                            |this, _, _| this.return_from_browse_to_wiki(),
+                            cx,
+                        ))
+                    })
+                    // 代码 → Wiki 反查入口：携带当前光标行号（若有）直达对应符号或所属模块解读。
+                    .when_some(selected_file_path, |this, path_str| {
+                        this.child(self.button(
+                            khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI),
+                            true,
+                            move |this, _, _| {
+                                let focus_line = (this.code_selection.active_viewer
+                                    == Some(CodeViewerId::BrowseContent))
+                                .then_some(this.code_selection.cursor)
+                                .flatten()
+                                .map(|pos| (pos.row + 1) as u32);
+                                this.open_wiki_from_browse(path_str.clone(), focus_line);
+                            },
+                            cx,
+                        ))
+                    })
                     // 内容/差异切换
                     .child(
                         div()
@@ -1320,7 +1365,7 @@ impl RepositoryView {
         )
     }
 
-    /// 渲染一行只读文件内容（带行号 + 语法高亮 + 搜索高亮 + 字符级光标选区）。
+    /// 渲染一行只读文件内容（带行号 + 语法高亮 + 搜索高亮 + Wiki 跳转目标行高亮 + 字符级光标选区）。
     fn browse_content_line(&self, index: usize, text: String) -> impl IntoElement {
         let (selection_range, extends_to_eol) = self.code_selection.row_selection(
             CodeViewerId::BrowseContent,
@@ -1328,6 +1373,12 @@ impl RepositoryView {
             text.len(),
         );
         let search_ranges = self.browse_search_ranges_for_row(index);
+        let line_no = index + 1;
+        let wiki_highlighted = self
+            .browse
+            .highlight_lines
+            .as_ref()
+            .is_some_and(|range| range.contains(&line_no));
         div()
             .flex()
             .flex_none()
@@ -1337,6 +1388,11 @@ impl RepositoryView {
             .gap_2()
             .h(px(BROWSE_ROW_HEIGHT))
             .cursor_text()
+            .when(wiki_highlighted, |this| {
+                this.bg(rgb(ui_theme::PRIMARY_SUBTLE))
+                    .border_l_2()
+                    .border_color(rgb(ui_theme::PRIMARY))
+            })
             .child(
                 div()
                     .flex_none()

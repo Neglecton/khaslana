@@ -37,6 +37,9 @@ pub const CLEAR_FILE_SEARCH: UiMessage = UiMessage::new("views.browse_view.clear
 pub const SEARCHING_FILES: UiMessage = UiMessage::new("views.browse_view.searching_files", "正在加载分支文件列表…", "Loading branch file list…");
 pub const NO_MATCHING_FILES: UiMessage = UiMessage::new("views.browse_view.no_matching_files", "没有匹配的文件", "No matching files");
 pub const MATCHING_FILES_COUNT: UiMessage = UiMessage::new("views.browse_view.matching_files_count", "匹配文件 · {count}", "Matching files · {count}");
+pub const RETURN_TO_WIKI: UiMessage = UiMessage::new("views.browse_view.return_to_wiki", "返回 Wiki", "Back to Wiki");
+pub const EXPLAIN_IN_WIKI: UiMessage = UiMessage::new("views.browse_view.explain_in_wiki", "在 Wiki 中解读", "Explain in Wiki");
+pub const WIKI_SNAPSHOT_DISPLAY: UiMessage = UiMessage::new("views.browse_view.wiki_snapshot_display", "{branch} @ {oid}（Wiki 快照）", "{branch} @ {oid} (Wiki Snapshot)");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -76,6 +79,9 @@ const ALL_MESSAGES: &[UiMessage] = &[
     SEARCHING_FILES,
     NO_MATCHING_FILES,
     MATCHING_FILES_COUNT,
+    RETURN_TO_WIKI,
+    EXPLAIN_IN_WIKI,
+    WIKI_SNAPSHOT_DISPLAY,
 ];
 
 #[cfg(test)]

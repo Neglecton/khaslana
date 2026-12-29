@@ -139,6 +139,9 @@ pub const STASH_STASH_2: UiMessage = UiMessage::new("views.code_palette_view.cat
 pub const HIGHLIGHT_CURRENT_BRANCH: UiMessage = UiMessage::new("views.code_palette_view_catalog.highlight_current_branch", "{repo_name} · 定位并高亮分支 · 当前分支", "{repo_name} · Locate and highlight branch · Current branch");
 
 pub const HIGHLIGHT_BRANCH: UiMessage = UiMessage::new("views.code_palette_view_catalog.highlight_branch", "{repo_name} · 定位并高亮分支", "{repo_name} · Locate and highlight branch");
+pub const CODE_WIKI: UiMessage = UiMessage::new("views.code_palette_view.catalog.code_wiki", "Code Wiki", "Code Wiki");
+pub const BROWSE_AI_GENERATED_CODE_WIKI_AND_SYMBOL_DOCS: UiMessage = UiMessage::new("views.code_palette_view.catalog.browse_ai_generated_code_wiki_and_symbol_docs", "浏览代码图谱架构文档、符号调用链与 AI 深度解读", "Browse code-graph architecture docs, symbol call graphs, and AI deep dives");
+pub const WIKI_DOCS_ARCHITECTURE_SYMBOLS_CODE: UiMessage = UiMessage::new("views.code_palette_view.catalog.wiki_docs_architecture_symbols_code", "wiki 文档 架构 符号 类 方法 代码理解 docs architecture symbols", "wiki docs architecture symbols class method code understanding");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -278,6 +281,9 @@ const ALL_MESSAGES: &[UiMessage] = &[
     STASH_STASH_2,
     HIGHLIGHT_CURRENT_BRANCH,
     HIGHLIGHT_BRANCH,
+    CODE_WIKI,
+    BROWSE_AI_GENERATED_CODE_WIKI_AND_SYMBOL_DOCS,
+    WIKI_DOCS_ARCHITECTURE_SYMBOLS_CODE,
 ];
 
 #[cfg(test)]

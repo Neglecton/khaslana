@@ -88,6 +88,13 @@ pub struct CodeIndexStore {
     pub(super) conn: Connection,
 }
 
+impl CodeIndexStore {
+    /// 只读暴露底层 SQLite 连接，供 crate 内只读查询模块（如 Wiki 聚类与符号聚焦）使用。
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 const SYMBOL_LABELS: &[&str] = &[
     "Function",
     "Method",
@@ -285,6 +292,34 @@ impl CodeIndexStore {
         &mut self, graph: &GraphBuffer, hashes: &[FileHashRow], meta: &CodeIndexMeta,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
+        self.replace_all_inner(graph, hashes, None, meta, cancel)
+    }
+
+    /// 供提交快照使用：在单事务内原子写入全图、`call_records` 与带 Git `blob_oid`（存于 `sha256` 列）的文件清单，
+    /// 以便后续相邻提交快照按 `blob_oid` 增量复用未变动文件的 AST 节点与边。
+    pub(super) fn replace_snapshot_cancellable(
+        &mut self,
+        graph: &GraphBuffer,
+        blob_hashes: &[(String, String, u64)],
+        meta: &CodeIndexMeta,
+        reused_files: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool> {
+        let written = self.replace_all_inner(graph, &[], Some(blob_hashes), meta, cancel)?;
+        if written {
+            self.set_meta("reused_files", &reused_files.to_string())?;
+        }
+        Ok(written)
+    }
+
+    fn replace_all_inner(
+        &mut self,
+        graph: &GraphBuffer,
+        hashes: &[FileHashRow],
+        blob_hashes: Option<&[(String, String, u64)]>,
+        meta: &CodeIndexMeta,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool> {
         let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
         if cancelled() { return Ok(false); }
         let tx = self
@@ -344,7 +379,15 @@ impl CodeIndexStore {
         super::search::fill_search_index(&tx, graph, cancel)?;
         tx.execute("DELETE FROM call_records", []).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_CLEAR_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
         write_calls(&tx, graph, None, cancel)?;
-        {
+        if let Some(blobs) = blob_hashes {
+            let mut stmt = tx
+                .prepare("INSERT INTO file_hashes (rel_path, sha256, mtime_ns, size) VALUES (?1, ?2, 0, ?3)")
+                .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PREPARE_FILE_HASH_WRITES, &[("e", &format!("{}", e))])))?;
+            for (rel_path, blob_oid, size) in blobs {
+                stmt.execute(params![rel_path, blob_oid, *size as i64])
+                    .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_FILE_HASHES, &[("e", &format!("{}", e))])))?;
+            }
+        } else {
             let mut stmt = tx
                 .prepare("INSERT INTO file_hashes (rel_path, mtime_ns, size) VALUES (?1, ?2, ?3)")
                 .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PREPARE_FILE_HASH_WRITES, &[("e", &format!("{}", e))])))?;
@@ -387,6 +430,48 @@ impl CodeIndexStore {
         Ok(())
     }
 
+    /// 一次性载入旧快照中所有未被清除文件的调用记录，供新快照增量复用并持久化以维持链式增量能力。
+    pub(super) fn load_surviving_call_records(
+        &self,
+        graph: &mut GraphBuffer,
+        excluded_paths: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, data FROM call_records")
+            .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
+        for row in rows {
+            let (path, bytes) = row.map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_DATA, &[("error", &format!("{}", error))])))?;
+            if excluded_paths.contains(&path) || graph.call_records.contains_key(path.as_str()) {
+                continue;
+            }
+            graph
+                .call_records
+                .insert(path.into(), super::calls::FileCalls::decode(&bytes)?);
+        }
+        Ok(())
+    }
+
+    /// 读取提交快照存储的 `rel_path -> git blob_oid`（复用 `file_hashes.sha256` 列）。
+    pub(super) fn load_file_blob_oids(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rel_path, sha256 FROM file_hashes WHERE sha256 != ''")
+            .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_FILE_HASHES, &[("e", &format!("{}", e))])))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_QUERY_FILE_HASHES, &[("e", &format!("{}", e))])))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, oid) = row.map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_FILE_HASHES_2, &[("error", &format!("{}", e))])))?;
+            out.insert(path, oid);
+        }
+        Ok(out)
+    }
+
     /// 保留未修改行与辅助索引；节点编号通过 QN 映射，不能使用内存紧凑下标作为旧库主键。
     pub(super) fn update_files_cancellable(
         &mut self, graph: &GraphBuffer, hashes: &[FileHashRow], meta: &CodeIndexMeta,
@@ -403,6 +488,18 @@ impl CodeIndexStore {
             tx.execute("DELETE FROM file_hashes WHERE rel_path=?1", params![path]).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DELETE_OLD_FILE_METADATA, &[("error", &format!("{}", error))])))?;
             tx.execute("DELETE FROM call_records WHERE file_path=?1", params![path]).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DELETE_OLD_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
         }
+        // 先清除失效结构再按限定名映射编号，避免新文件命中同名旧目录行。
+        let structures: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id,qualified_name FROM nodes WHERE label IN ('Module','Folder','Branch')").map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?
+                .collect::<rusqlite::Result<_>>().map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?
+        };
+        let live: std::collections::HashSet<_> = graph.nodes.iter().filter(|node| matches!(node.label,
+            super::graph::NodeLabel::Module | super::graph::NodeLabel::Folder | super::graph::NodeLabel::Branch)).map(|node| node.qualified_name.as_ref()).collect();
+        for (id, qn) in structures { if !live.contains(qn.as_str()) {
+            super::search::delete_search_node(&tx, id)?;
+            tx.execute("DELETE FROM nodes WHERE id=?1", params![id]).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DELETE_STALE_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?;
+        } }
         let mut ids = HashMap::<String, i64>::new();
         {
             let mut stmt = tx.prepare("SELECT qualified_name,id FROM nodes").map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_NODE_IDS, &[("error", &format!("{}", error))])))?;
@@ -448,18 +545,6 @@ impl CodeIndexStore {
                     .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_INCREMENTAL_RELATIONSHIPS, &[("error", &format!("{}", error))])))?; }
             }
         }
-        // 模块、目录和分支没有文件路径，按存活集合删除；保留未变化行及其编号。
-        let structures: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare("SELECT id,qualified_name FROM nodes WHERE label IN ('Module','Folder','Branch')").map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?;
-            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?
-                .collect::<rusqlite::Result<_>>().map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_OLD_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?
-        };
-        let live: std::collections::HashSet<_> = graph.nodes.iter().filter(|node| matches!(node.label,
-            super::graph::NodeLabel::Module | super::graph::NodeLabel::Folder | super::graph::NodeLabel::Branch)).map(|node| node.qualified_name.as_ref()).collect();
-        for (id, qn) in structures { if !live.contains(qn.as_str()) {
-            super::search::delete_search_node(&tx, id)?;
-            tx.execute("DELETE FROM nodes WHERE id=?1", params![id]).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_DELETE_STALE_STRUCTURAL_NODES, &[("error", &format!("{}", error))])))?;
-        } }
         write_calls(&tx, graph, Some(changed), Some(cancel))?;
         {
             let mut stmt = tx.prepare("INSERT INTO file_hashes(rel_path,mtime_ns,size) VALUES(?1,?2,?3)")

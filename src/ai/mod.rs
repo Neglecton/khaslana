@@ -12,7 +12,9 @@
 // 本模块不含 GPUI 依赖；UI 接入在 src/ai_view.rs。
 
 pub(crate) mod messages;
+pub mod agent_loop;
 pub mod client;
+pub mod commit_tools;
 pub mod config;
 pub mod merge;
 pub mod prompt;

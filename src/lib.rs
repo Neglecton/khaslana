@@ -14,6 +14,7 @@ pub mod ssh_host_trust;
 pub mod syntax;
 pub mod types;
 pub mod update;
+pub mod wiki;
 pub mod workflow;
 
 pub const APP_NAME: &str = "Klado";

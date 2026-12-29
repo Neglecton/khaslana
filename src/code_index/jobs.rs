@@ -39,7 +39,7 @@ pub(super) fn worker_count() -> usize {
 }
 
 /// GUI、MCP 和提交快照按数据库身份互斥，不阻塞其他仓库。
-pub(super) fn database_lock(path: &std::path::Path) -> Arc<Mutex<()>> {
+pub(crate) fn database_lock(path: &std::path::Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
     let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| {
         let parent = path.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
@@ -58,7 +58,7 @@ pub(super) fn database_lock(path: &std::path::Path) -> Arc<Mutex<()>> {
 
 /// 独立 MCP 进程与 GUI 共用系统文件锁；锁文件保留，句柄关闭或进程退出即解锁。
 /// 不能锁数据库本身：旧 schema 重建会替换数据库文件，导致锁身份分裂。
-pub(super) fn database_process_lock(path: &std::path::Path) -> crate::types::Result<std::fs::File> {
+pub(crate) fn database_process_lock(path: &std::path::Path) -> crate::types::Result<std::fs::File> {
     let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| {
         let parent = path.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
         parent.map_or_else(|| path.to_path_buf(), |parent| parent.join(path.file_name().unwrap_or_default()))

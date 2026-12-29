@@ -86,6 +86,8 @@ fn layout_preferences_default_and_round_trip() {
         history_inspector_files_width: Some(300.0),
         history_graph_width: Some(140.0),
         browse_tree_width: Some(420.0),
+        wiki_left_width: Some(280.0),
+        wiki_right_width: Some(240.0),
         history_details_height: Some(310.0),
         history_inspector_height: Some(360.0),
         history_details_collapsed: true,

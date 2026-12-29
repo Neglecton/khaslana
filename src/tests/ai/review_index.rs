@@ -149,6 +149,17 @@ fn review_index_search_source_and_calls_stay_on_target_commit() {
         generation,
         "相同提交重复使用缓存"
     );
+
+    // 首次建库和后续命中缓存的评审都应跨工具轮次保护快照，最后一个评审退出才可回收。
+    let prune = || code_index::prune_commit_snapshots(data.path(), dir.path(), &Default::default(), 0);
+    assert_eq!(prune(), 0);
+    let reopened = ReviewIndex::for_test(dir.path().into(), target, data.path().into());
+    drop(index);
+    assert_eq!(prune(), 0);
+    assert_eq!(code_index::index_generation(&db).unwrap(), generation);
+    drop(reopened);
+    assert_eq!(prune(), 1);
+    assert!(!db.exists());
 }
 
 #[test]

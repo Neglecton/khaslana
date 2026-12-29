@@ -60,7 +60,12 @@ pub use queries::{
 pub use resolve::Registry;
 pub use jobs::index_task_pool;
 pub use search::{SearchOptions, search_symbols_with_options};
-pub use snapshot::{commit_index_path, ensure_commit_index};
+pub use snapshot::{
+    CommitSnapshotGuard, DEFAULT_MAX_COMMIT_SNAPSHOTS, commit_index_path, ensure_commit_index,
+    ensure_commit_index_with_progress, guard_commit_snapshot, prune_commit_snapshots,
+};
+pub(crate) use snapshot::existing_commit_snapshot;
+pub(crate) use store::open_read_only_if_exists;
 pub use store::{
     CODE_INDEX_SCHEMA_VERSION, CodeIndexMeta, CodeIndexStore, FileHashRow, IndexStats, SearchHit,
     camel_split, index_generation, open_index_db_path, read_index_stats, search_symbols,

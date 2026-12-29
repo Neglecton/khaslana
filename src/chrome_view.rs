@@ -340,6 +340,7 @@ fn navigator_mode_label(mode: MainMode) -> &'static str {
         MainMode::Browse => khaslana::ui_i18n::text(messages::BROWSE_BRANCH),
         MainMode::Blame => khaslana::ui_i18n::text(messages::ATTRIBUTION),
         MainMode::CommitGraph => khaslana::ui_i18n::text(messages::COMMIT_GRAPH),
+        MainMode::Wiki => khaslana::ui_i18n::text(messages::CODE_WIKI),
     }
 }
 
@@ -628,6 +629,13 @@ impl RepositoryView {
             self.main_mode == MainMode::Workflow,
             MainMode::Workflow,
         ));
+        entries.push((
+            "nav-wiki",
+            ToolbarIcon::Wiki,
+            khaslana::ui_i18n::text(messages::CODE_WIKI),
+            self.main_mode == MainMode::Wiki,
+            MainMode::Wiki,
+        ));
         entries
     }
 
@@ -724,6 +732,19 @@ impl RepositoryView {
                 },
             ))
             .child(label)
+            .when(
+                mode == MainMode::Wiki && self.wiki_has_actionable_stale(),
+                |this| {
+                    this.child(
+                        div()
+                            .ml_auto()
+                            .mr(px(theme::SPACE_2))
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(theme::FEEDBACK_WARNING_BORDER)),
+                    )
+                },
+            )
     }
 
     /// `enabled` 为 false 时按钮禁用（专用页面没有可展开的导航区）。
@@ -1141,6 +1162,20 @@ impl RepositoryView {
                 18.0,
                 18.0,
             ))
+            .when(
+                mode == MainMode::Wiki && self.wiki_has_actionable_stale(),
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(5.0))
+                            .right(px(5.0))
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(theme::FEEDBACK_WARNING_BORDER)),
+                    )
+                },
+            )
     }
 }
 

@@ -618,6 +618,7 @@ where
                     | FieldId::SshKeyPassphrase
                     | FieldId::SshKeyPassphraseConfirm
                     | FieldId::BrowseCodeSearch
+                    | FieldId::WikiFind
             ) && this.kit_field_has_ime_composition(id, window, cx)
             {
                 return;

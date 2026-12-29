@@ -9,6 +9,7 @@ pub const STASHES: UiMessage = UiMessage::new("views.chrome_view.stashes", "贮�
 pub const BROWSE_BRANCH: UiMessage = UiMessage::new("views.chrome_view.browse_branch", "分支浏览", "Browse branch");
 pub const ATTRIBUTION: UiMessage = UiMessage::new("views.chrome_view.attribution", "追溯", "Attribution");
 pub const COMMIT_GRAPH: UiMessage = UiMessage::new("views.chrome_view.commit_graph", "提交图谱", "Commit graph");
+pub const CODE_WIKI: UiMessage = UiMessage::new("views.chrome_view.code_wiki", "Code Wiki", "Code Wiki");
 pub const AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT: UiMessage = UiMessage::new("views.chrome_view.an_operation_is_in_progress_please_wait", "当前操作进行中，请稍候", "An operation is in progress. Please wait.");
 pub const OPEN_A_REPOSITORY_FIRST: UiMessage = UiMessage::new("views.chrome_view.open_a_repository_first", "请先打开仓库", "Open a repository first");
 pub const THIS_REPOSITORY_HAS_NO_AVAILABLE_REMOTE: UiMessage = UiMessage::new("views.chrome_view.this_repository_has_no_available_remote", "当前仓库没有可用远端", "This repository has no available remote");
@@ -36,6 +37,7 @@ const ALL_MESSAGES: &[UiMessage] = &[
     BROWSE_BRANCH,
     ATTRIBUTION,
     COMMIT_GRAPH,
+    CODE_WIKI,
     AN_OPERATION_IS_IN_PROGRESS_PLEASE_WAIT,
     OPEN_A_REPOSITORY_FIRST,
     THIS_REPOSITORY_HAS_NO_AVAILABLE_REMOTE,

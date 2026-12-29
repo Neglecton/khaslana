@@ -30,6 +30,8 @@ pub const DISCARD_HUNK: UiMessage = UiMessage::new("views.diff_view.discard_hunk
 pub const ONLY_METADATA_IS_SHOWN_FOR_BINARY_FILES: UiMessage = UiMessage::new("views.diff_view.only_metadata_is_shown_for_binary_files", "二进制文件仅显示元信息", "Only metadata is shown for binary files");
 pub const NO_TEXT_DIFFERENCES_TO_DISPLAY: UiMessage = UiMessage::new("views.diff_view.no_text_differences_to_display", "没有可显示的文本差异", "No text differences to display");
 pub const ATTRIBUTION: UiMessage = UiMessage::new("views.diff_view.attribution", "追溯", "Attribution");
+pub const EXPLAIN_IN_WIKI: UiMessage = UiMessage::new("views.diff_view.explain_in_wiki", "Wiki 解读", "Wiki");
+pub const EXPLAIN_IN_WIKI_TOOLTIP: UiMessage = UiMessage::new("views.diff_view.explain_in_wiki_tooltip", "在 Code Wiki 中查看当前文件所属模块或光标所在符号", "Inspect module or symbol documentation in Code Wiki");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -62,6 +64,8 @@ const ALL_MESSAGES: &[UiMessage] = &[
     ONLY_METADATA_IS_SHOWN_FOR_BINARY_FILES,
     NO_TEXT_DIFFERENCES_TO_DISPLAY,
     ATTRIBUTION,
+    EXPLAIN_IN_WIKI,
+    EXPLAIN_IN_WIKI_TOOLTIP,
 ];
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ pub(crate) enum ToolbarIcon {
     Wrench,
     ListFlat,
     ListTree,
+    Wiki,
 }
 
 impl ToolbarIcon {
@@ -57,6 +58,7 @@ impl ToolbarIcon {
             Self::Wrench => "icons/wrench.svg",
             Self::ListFlat => "icons/list-flat.svg",
             Self::ListTree => "icons/list-tree.svg",
+            Self::Wiki => "icons/wiki.svg",
         }
     }
 }

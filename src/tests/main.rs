@@ -351,9 +351,11 @@ fn context_navigator_preferences_are_shared_across_modes() {
     assert!(preferences.is_visible(MainMode::History));
     assert!(preferences.is_visible(MainMode::Workflow));
 
-    // 提交图谱页同为专用模式：不承载 Navigator、不改共享展开状态。
+    // 提交图谱页与 Code Wiki 同为专用模式：不承载 Navigator、不改共享展开状态。
     assert!(!preferences.is_visible(MainMode::CommitGraph));
     preferences.toggle(MainMode::CommitGraph);
+    assert!(!preferences.is_visible(MainMode::Wiki));
+    preferences.toggle(MainMode::Wiki);
     assert!(preferences.is_visible(MainMode::History));
 }
 
@@ -402,6 +404,7 @@ fn inheritable_main_mode_carries_primary_modes_only() {
         MainMode::Stash,
         MainMode::Browse,
         MainMode::Blame,
+        MainMode::Wiki,
     ] {
         assert_eq!(inheritable_main_mode(Some(mode)), None);
     }

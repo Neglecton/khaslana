@@ -36,13 +36,13 @@ Klado 是 Rust 桌面 Git 客户端，支持多仓库、Git 工作流、差异�
 | `src/*_view.rs`、`src/conflicts/` | 页面与交互 |
 | `src/ui/` | 主题、Kit 桥接、通用组件和输入适配 |
 | `src/tasks.rs` | 后台任务调度 |
-| `src/ai/`、`src/workflow/`、`src/code_index/` | AI、工作流、代码索引服务 |
+| `src/ai/`、`src/workflow/`、`src/code_index/`、`src/wiki/` | AI、工作流、代码索引与 Code Wiki 服务 |
 | `src/storage.rs`、`src/credentials.rs` | 数据存储与凭据 |
 | `src/tests/` | 与源码结构对应的测试模块 |
 
 - 新功能按领域拆分；不要继续把完整实现塞入 `main.rs`、`git.rs` 或渲染函数。可用子模块中的 `impl RepositoryView` / `impl GitService` 扩展现有类型。
 - 每仓库状态放 `RepoTabState`；跨仓库偏好放 `RepositoryView`。模式切换、仓库切换不得污染其他仓库状态或重置全局布局偏好。
-- Git / IO 重任务经 `TaskExecutor` 调度、通过 `UiEvent` 回传，不能阻塞 UI 或随意新建线程。保留短任务、长任务、AI 评审和索引的调度隔离。
+- Git / IO 重任务经 `TaskExecutor` 调度、通过 `UiEvent` 回传，不能阻塞 UI 或随意新建线程。保留短任务、长任务、AI 评审、索引和 Wiki 的调度隔离。
 - 异步结果必须校验仓库、请求代际及业务对象身份；成功、失败、取消与 panic 均需正确收尾，迟到结果不能覆盖新会话或清除新任务的 loading。
 - Git 操作后的刷新沿用现有事件链，保留缓存失效、请求序号、选中项与历史刷新语义。
 

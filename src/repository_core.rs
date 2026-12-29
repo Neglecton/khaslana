@@ -167,6 +167,14 @@ impl RepositoryView {
                 .history_graph_width
                 .map(|width| width.clamp(MIN_HISTORY_GRAPH_WIDTH, MAX_HISTORY_GRAPH_WIDTH))
                 .unwrap_or(DEFAULT_HISTORY_GRAPH_WIDTH),
+            wiki_left_width: layout_preferences
+                .wiki_left_width
+                .map(|width| width.clamp(MIN_WIKI_LEFT_WIDTH, MAX_WIKI_LEFT_WIDTH))
+                .unwrap_or(DEFAULT_WIKI_LEFT_WIDTH),
+            wiki_right_width: layout_preferences
+                .wiki_right_width
+                .map(|width| width.clamp(MIN_WIKI_RIGHT_WIDTH, MAX_WIKI_RIGHT_WIDTH))
+                .unwrap_or(DEFAULT_WIKI_RIGHT_WIDTH),
             resizing_sidebar_width: None,
             resizing_changes_width: None,
             resizing_workflow_templates_width: None,
@@ -176,6 +184,8 @@ impl RepositoryView {
             resizing_history_inspector_height: None,
             resizing_browse_tree_width: None,
             resizing_history_graph_width: None,
+            resizing_wiki_left_width: None,
+            resizing_wiki_right_width: None,
             scroll_handles: RefCell::new(HashMap::new()),
             uniform_scroll_handles: RefCell::new(HashMap::new()),
             widest_diff_row_cache: RefCell::new(WidestDiffRowCache::default()),
@@ -358,6 +368,8 @@ impl RepositoryView {
             update_download_total: 0,
             update_error: None,
             staging_dir_for_install: None,
+            active_wiki_jobs: HashMap::new(),
+            wiki_job_seq: 0,
             proxy_http_url: TextFieldState::localized(cx, messages::HTTP_PROXY_URL)
                 .with_value(proxy_custom.http_proxy),
             proxy_https_url: TextFieldState::localized(cx, messages::HTTPS_PROXY_URL)
@@ -919,6 +931,8 @@ impl RepositoryView {
             history_inspector_files_width: Some(self.history_inspector_files_width),
             history_graph_width: Some(self.history_graph_width),
             browse_tree_width: Some(self.browse_tree_width),
+            wiki_left_width: Some(self.wiki_left_width),
+            wiki_right_width: Some(self.wiki_right_width),
             history_details_height: self.history_details_height,
             history_inspector_height: Some(self.history_inspector_height),
             history_details_collapsed: self.history_details_collapsed,
@@ -1593,6 +1607,14 @@ impl RepositoryView {
             self.refresh_recovery_query(cx, false);
         } else if field == FieldId::BrowseCodeSearch {
             self.navigate_browse_code_search(true);
+        } else if field == FieldId::WikiSearch {
+            if self.main_mode == MainMode::Wiki && self.active_dialog.is_none() {
+                self.wiki_confirm_omni_selection();
+            }
+        } else if field == FieldId::WikiFind {
+            if self.main_mode == MainMode::Wiki && self.active_dialog.is_none() {
+                self.navigate_wiki_find(true);
+            }
         } else if field == FieldId::RecoveryBranchName {
             self.submit_recovery_branch(cx);
         } else if matches!(field, FieldId::CommitMessage) {
@@ -1701,6 +1723,12 @@ impl RepositoryView {
         }
         if field == FieldId::BrowseFileSearch {
             self.on_browse_file_search_changed();
+        }
+        if field == FieldId::WikiSearch {
+            self.on_wiki_search_changed();
+        }
+        if field == FieldId::WikiFind {
+            self.refresh_wiki_find(true);
         }
         if matches!(field, FieldId::WorkflowInput(_)) {
             self.workflow_input_changed();
@@ -1860,6 +1888,8 @@ impl RepositoryView {
             FieldId::CodePaletteSearch => &mut self.code_palette_search,
             FieldId::BrowseFileSearch => &mut self.browse_file_search,
             FieldId::BrowseCodeSearch => &mut self.browse_code_search,
+            FieldId::WikiSearch => &mut self.wiki_search,
+            FieldId::WikiFind => &mut self.wiki_find,
             FieldId::CommitGraphSearch => &mut self.commit_graph_search,
             FieldId::CommitGraphBranchSearch => &mut self.commit_graph_branch_search,
             FieldId::WorktreeChangeFilter => &mut self.worktree_change_filter,
@@ -1975,6 +2005,7 @@ impl RepositoryView {
         self.active_tab_state_mut().commit_graph.branch_menu_open = false;
         self.commit_graph_branch_search.clear();
         self.context_navigator_overlay_open = false;
+        self.active_tab_state_mut().wiki.omni_open = false;
         self.close_repo_switcher();
         // 工作流编辑器的下拉（类型/守卫）在弹窗关闭时一并收起，防陈旧态。
         self.workflow_editor_close_menus();
@@ -2004,6 +2035,10 @@ impl RepositoryView {
         }
         if self.repo_switcher_menu.is_some() {
             self.close_repo_switcher();
+            return true;
+        }
+        if self.main_mode == MainMode::Wiki && self.wiki.omni_open {
+            self.wiki.omni_open = false;
             return true;
         }
         if self.branch_context_menu.is_some()
@@ -2176,7 +2211,8 @@ impl RepositoryView {
                 ResizeTarget::WorkflowTemplates, ResizeTarget::HistoryFiles,
                 ResizeTarget::HistoryInspectorFiles, ResizeTarget::HistoryDetails,
                 ResizeTarget::HistoryInspectorHeight, ResizeTarget::BrowseFiles,
-                ResizeTarget::HistoryGraph] {
+                ResizeTarget::HistoryGraph, ResizeTarget::WikiLeft,
+                ResizeTarget::WikiRight] {
                 if self.resize_state(target).is_some() {
                     self.finish_resize_column(target);
                 }

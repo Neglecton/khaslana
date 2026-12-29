@@ -207,6 +207,18 @@ impl RepositoryView {
             DialogState::ExeRelocationPrompt => {
                 self.render_exe_relocation_dialog(cx).into_any_element()
             }
+            DialogState::ConfirmWikiBatchGenerate { count, stale_only } => self
+                .render_confirm_wiki_batch_dialog(count, stale_only, cx)
+                .into_any_element(),
+            DialogState::ConfirmWikiReplan => self
+                .render_confirm_wiki_replan_dialog(cx)
+                .into_any_element(),
+            DialogState::ConfirmWikiClear => self
+                .render_confirm_wiki_clear_dialog(cx)
+                .into_any_element(),
+            DialogState::ConfirmWikiSymbolAiDive { symbol_name } => self
+                .render_confirm_wiki_symbol_dive_dialog(&symbol_name, cx)
+                .into_any_element(),
         };
 
         // 焦点圈：弹窗打开时焦点由 maintain_overlay_focus 移入其中，

@@ -62,6 +62,7 @@ use app_ui_resources as app_messages;
 mod tray;
 mod ui;
 mod ui_helpers;
+mod wiki_view;
 mod workflow_editor;
 mod workflow_view;
 mod worktree_view;
@@ -449,6 +450,13 @@ const MAX_WORKFLOW_TEMPLATES_WIDTH: f32 = 720.0;
 const DEFAULT_BROWSE_TREE_WIDTH: f32 = 400.0;
 const MIN_BROWSE_TREE_WIDTH: f32 = 240.0;
 const MAX_BROWSE_TREE_WIDTH: f32 = 640.0;
+// Code Wiki 左栏（目录/符号导航）与右栏（页内目录/核心符号）默认及拖拽宽度边界。
+pub(crate) const DEFAULT_WIKI_LEFT_WIDTH: f32 = 252.0;
+pub(crate) const MIN_WIKI_LEFT_WIDTH: f32 = 180.0;
+pub(crate) const MAX_WIKI_LEFT_WIDTH: f32 = 440.0;
+pub(crate) const DEFAULT_WIKI_RIGHT_WIDTH: f32 = 210.0;
+pub(crate) const MIN_WIKI_RIGHT_WIDTH: f32 = 160.0;
+pub(crate) const MAX_WIKI_RIGHT_WIDTH: f32 = 380.0;
 // 提交图列宽：默认显示 6 条泳道，可拖拽调整；过窄时仅显示少量泳道，超出以省略号提示。
 const DEFAULT_HISTORY_GRAPH_WIDTH: f32 = 96.0;
 const MIN_HISTORY_GRAPH_WIDTH: f32 = 64.0;
@@ -465,7 +473,7 @@ const CHANGE_MENU_HEIGHT: f32 = 330.0;
 const STAGED_CHANGE_MENU_HEIGHT: f32 = 395.0;
 const FILE_PATH_MENU_WIDTH: f32 = 180.0;
 // 提交文件右键菜单新增「查看文件历史」「追溯此文件」两项。
-const FILE_PATH_MENU_HEIGHT: f32 = 140.0;
+const FILE_PATH_MENU_HEIGHT: f32 = 174.0;
 const CREDENTIAL_MENU_WIDTH: f32 = 180.0;
 const CREDENTIAL_MENU_HEIGHT: f32 = 150.0;
 pub(crate) const TAG_MENU_WIDTH: f32 = 170.0;
@@ -557,6 +565,10 @@ enum FieldId {
     BrowseFileSearch,
     /// 分支浏览模式右侧文件内容/差异搜索框（Ctrl+F）。
     BrowseCodeSearch,
+    /// Code Wiki 顶部全维搜索输入框。
+    WikiSearch,
+    /// Code Wiki 文档阅读区页内查找输入框（Ctrl+F）。
+    WikiFind,
     StashMessage,
     WorkflowInput(usize),
     /// 工作流模板编辑器的动态字段（模板名/文件名/步骤参数/变量行），
@@ -707,6 +719,8 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
     (FieldId::BrowseCodeSearch, |view: &RepositoryView| {
         &view.browse_code_search
     }),
+    (FieldId::WikiSearch, |view: &RepositoryView| &view.wiki_search),
+    (FieldId::WikiFind, |view: &RepositoryView| &view.wiki_find),
 ];
 
 /// 全部 FieldId 变体（与枚举同步维护；tests 断言 DEDICATED_FIELDS 全覆盖，
@@ -766,6 +780,8 @@ pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::CodePaletteSearch,
     FieldId::BrowseFileSearch,
     FieldId::BrowseCodeSearch,
+    FieldId::WikiSearch,
+    FieldId::WikiFind,
     FieldId::StashMessage,
 ];
 
@@ -1017,6 +1033,16 @@ pub(crate) enum DialogState {
     PortableMigrationPrompt,
     // ── 程序位置风险搬迁提示（exe 位于临时/聊天软件接收/下载目录） ──
     ExeRelocationPrompt,
+    // ── Code Wiki 确认弹窗 ──
+    ConfirmWikiBatchGenerate {
+        count: usize,
+        stale_only: bool,
+    },
+    ConfirmWikiReplan,
+    ConfirmWikiClear,
+    ConfirmWikiSymbolAiDive {
+        symbol_name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1926,6 +1952,8 @@ pub(crate) struct BrowseCodeSearchState {
 /// 切换到其他主模式再切回时状态保留，可直接回到上次位置。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BrowseState {
+    /// 同仓库切换 Wiki 引用快照时，文件路径和仓库加载代际可能完全相同。
+    target_generation: u64,
     /// 当前浏览的目标引用（显示名 + tip commit OID）。
     pub target: Option<BrowseTarget>,
     /// 左侧列表模式：完整文件树或仅差异文件。
@@ -1968,12 +1996,24 @@ pub(crate) struct BrowseState {
     /// 内容视图最宽行扫描缓存：((Arc 地址, 行数), 最宽行索引)。
     /// 内容未变时每帧免 O(总字符) 扫描；行数参与比较可排除 Arc 地址复用误命中。
     pub widest_line_cache: RefCell<Option<((usize, usize), Option<usize>)>>,
+    /// 方案 A 源码跳转来源模式：从 Code Wiki 跳入时设为 `Some(MainMode::Wiki)`，
+    /// 浏览顶栏显示「返回 Wiki」；用户手动切离浏览页时自动清除。
+    pub return_mode: Option<MainMode>,
+    /// 待打开的文件路径（源码跳转异步加载内容就绪后消费高亮定位）。
+    pub pending_file: Option<PathBuf>,
+    /// 待消费的 1-based 目标高亮行区间（加载完成后写入 `highlight_lines` 并居中滚动）。
+    pub pending_highlight_lines: Option<std::ops::RangeInclusive<usize>>,
+    /// 当前文件内容视图高亮的 1-based 行区间（切换其他文件时清空）。
+    pub highlight_lines: Option<std::ops::RangeInclusive<usize>>,
 }
 
 impl BrowseState {
     /// 重置为初始状态（保留默认 view_mode）。
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            target_generation: self.target_generation.wrapping_add(1),
+            ..Self::default()
+        };
     }
 
     /// 根据当前路径返回目录的 git 风格 key（根为 ""）。
@@ -2071,6 +2111,12 @@ struct RepoTabState {
     pub(crate) ignore_whitespace: bool,
     // 分支浏览模式状态
     pub(crate) browse: BrowseState,
+    // Code Wiki 探索式工作台状态（每仓库隔离）
+    pub(crate) wiki: wiki_view::WikiTabState,
+    // Code Wiki 顶部全维搜索输入框（每仓库隔离）
+    pub(crate) wiki_search: TextFieldState,
+    // Code Wiki 文档阅读区页内查找输入框（Ctrl+F，每仓库隔离）
+    pub(crate) wiki_find: TextFieldState,
     // 文件追溯视图状态
     pub(crate) blame: BlameState,
     pub(crate) busy: bool,
@@ -2094,6 +2140,10 @@ impl RepoTabState {
         let mut worktree_change_filter = commit_message.empty_sibling();
         worktree_change_filter
             .set_placeholder_message(worktree_view::worktree_filter_placeholder_message());
+        let mut wiki_search = commit_message.empty_sibling();
+        wiki_search.set_placeholder_message(wiki_view::wiki_search_placeholder_message());
+        let mut wiki_find = commit_message.empty_sibling();
+        wiki_find.set_placeholder_message(wiki_view::wiki_find_placeholder_message());
         Self {
             id,
             repo_path,
@@ -2141,6 +2191,9 @@ impl RepoTabState {
             full_file_view: false,
             ignore_whitespace: false,
             browse: BrowseState::default(),
+            wiki: wiki_view::WikiTabState::default(),
+            wiki_search,
+            wiki_find,
             blame: BlameState::default(),
             busy: false,
             operation_blocker: OperationBlocker::None,
@@ -2321,6 +2374,8 @@ pub(crate) enum ResizeTarget {
     HistoryInspectorHeight,
     HistoryGraph,
     BrowseFiles,
+    WikiLeft,
+    WikiRight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2335,6 +2390,8 @@ pub(crate) enum MainMode {
     /// 提交图谱页（专用模式）：拓扑专注型，主历史页「图谱」按钮进入，
     /// 关闭/跳转返回 History。切换模式不重置图谱状态（无损往返）。
     CommitGraph,
+    /// Code Wiki 探索式工作台（专用无左侧仓库导航栏画布）。
+    Wiki,
 }
 
 /// Context Navigator 偏好：单一展开状态跨工作区/历史/工作流/图谱与**所有仓库**
@@ -2359,7 +2416,8 @@ impl ContextNavigatorPreferences {
             | MainMode::Stash
             | MainMode::Browse
             | MainMode::Blame
-            | MainMode::CommitGraph => false,
+            | MainMode::CommitGraph
+            | MainMode::Wiki => false,
         }
     }
 
@@ -2372,7 +2430,8 @@ impl ContextNavigatorPreferences {
             | MainMode::Stash
             | MainMode::Browse
             | MainMode::Blame
-            | MainMode::CommitGraph => {}
+            | MainMode::CommitGraph
+            | MainMode::Wiki => {}
         }
     }
 }
@@ -2696,12 +2755,14 @@ pub(crate) enum UiEvent {
     },
     // 分支浏览模式：目标引用解析完成
     BrowseTargetResolved {
+        target_generation: u64,
         tab_id: RepoTabId,
         target: BrowseTarget,
         load_id: u64,
     },
     // 分支浏览模式：目录树加载完成
     BrowseTreeLoaded {
+        target_generation: u64,
         tab_id: RepoTabId,
         dir_path: PathBuf,
         entries: Vec<BrowseEntry>,
@@ -2723,6 +2784,7 @@ pub(crate) enum UiEvent {
     },
     // 分支浏览模式：文件只读内容加载完成
     BrowseFileContentLoaded {
+        target_generation: u64,
         tab_id: RepoTabId,
         path: String,
         content: BrowseFileContent,
@@ -2730,6 +2792,7 @@ pub(crate) enum UiEvent {
     },
     // 分支浏览模式：文件与 HEAD 差异加载完成
     BrowseFileDiffLoaded {
+        target_generation: u64,
         tab_id: RepoTabId,
         path: String,
         diff: FileDiff,
@@ -3034,6 +3097,88 @@ pub(crate) enum UiEvent {
     GiteeTokenRefreshed {
         success: bool,
         message: String,
+    },
+    // ── Code Wiki 后台加载、搜索、标脏与生成事件 ──
+    WikiLoadProgress {
+        tab_id: RepoTabId,
+        repo_key: String,
+        generation: u64,
+        message: String,
+        done: usize,
+        total: usize,
+    },
+    WikiLoaded {
+        tab_id: RepoTabId,
+        repo_key: String,
+        generation: u64,
+        payload: Box<wiki_view::WikiLoadedPayload>,
+    },
+    WikiLoadFailed {
+        tab_id: RepoTabId,
+        repo_key: String,
+        generation: u64,
+        error: String,
+    },
+    WikiOutlinePlanned {
+        repo_key: String,
+        job_id: u64,
+        state: Box<khaslana::wiki::WikiStateRecord>,
+        cluster_graph: Box<khaslana::wiki::RepoClusterGraph>,
+        pages: Vec<khaslana::wiki::WikiPageRecord>,
+    },
+    WikiJobProgress {
+        repo_key: String,
+        job_id: u64,
+        current_target: String,
+        done: usize,
+        total: usize,
+        phase_message: String,
+        delta_content: Option<String>,
+        reset_preview: bool,
+    },
+    WikiPageFinished {
+        repo_key: String,
+        job_id: u64,
+        page: Box<khaslana::wiki::WikiPageRecord>,
+        glossary: Option<String>,
+    },
+    WikiSymbolNoteFinished {
+        repo_key: String,
+        job_id: u64,
+        note: Box<khaslana::wiki::WikiSymbolNoteRecord>,
+    },
+    WikiJobCompleted {
+        repo_key: String,
+        job_id: u64,
+        summary: Option<String>,
+        cleared: Option<usize>,
+        error: Option<String>,
+    },
+    WikiSymbolLensLoaded {
+        tab_id: RepoTabId,
+        repo_key: String,
+        request_id: u64,
+        qualified_name: String,
+        result: std::result::Result<Box<khaslana::wiki::symbol_lens::SymbolLensModel>, String>,
+    },
+    WikiOmniSearchLoaded {
+        tab_id: RepoTabId,
+        repo_key: String,
+        request_id: u64,
+        results: Box<khaslana::wiki::symbol_lens::OmniSearchResults>,
+    },
+    WikiStalenessUpdated {
+        tab_id: RepoTabId,
+        repo_key: String,
+        generation: u64,
+        revision: khaslana::wiki::workspace::WikiRevision,
+        report: Box<khaslana::wiki::RepoStalenessReport>,
+        catalog_pages: Vec<khaslana::wiki::store::WikiPageSearchHit>,
+    },
+    WikiExported {
+        tab_id: RepoTabId,
+        repo_key: String,
+        result: std::result::Result<khaslana::wiki::export::WikiExportSummary, String>,
     },
 }
 
@@ -3726,6 +3871,8 @@ pub(crate) struct RepositoryView {
     history_details_top_hint: Arc<Cell<f32>>,
     pub(crate) browse_tree_width: f32,
     pub(crate) history_graph_width: f32,
+    pub(crate) wiki_left_width: f32,
+    pub(crate) wiki_right_width: f32,
     resizing_sidebar_width: Option<ResizeState>,
     resizing_changes_width: Option<ResizeState>,
     resizing_workflow_templates_width: Option<ResizeState>,
@@ -3735,6 +3882,8 @@ pub(crate) struct RepositoryView {
     resizing_history_inspector_height: Option<ResizeState>,
     resizing_browse_tree_width: Option<ResizeState>,
     resizing_history_graph_width: Option<ResizeState>,
+    resizing_wiki_left_width: Option<ResizeState>,
+    resizing_wiki_right_width: Option<ResizeState>,
     scroll_handles: RefCell<HashMap<String, ScrollHandle>>,
     uniform_scroll_handles: RefCell<HashMap<String, UniformListScrollHandle>>,
     /// 差异区域最宽行扫描的单槽缓存（见 `cached_widest_diff_row_index`）。
@@ -4001,6 +4150,9 @@ pub(crate) struct RepositoryView {
     pub(crate) update_download_total: u64,
     pub(crate) update_error: Option<String>,
     pub(crate) staging_dir_for_install: Option<PathBuf>,
+    // ── Code Wiki 进程级活跃任务注册表（按 repo_key 隔离互斥） ──
+    pub(crate) active_wiki_jobs: HashMap<String, wiki_view::ActiveWikiJob>,
+    pub(crate) wiki_job_seq: u64,
 }
 
 /// 主模式继承判定（纯函数）：切换/打开/克隆仓库时，仅主模式
@@ -4114,27 +4266,40 @@ impl Render for RepositoryView {
                     && !shift
                     && key == "f"
                     && this.recording_shortcut.is_none()
-                    && this.main_mode == MainMode::Browse
                     && this.top_overlay_kind() == TopOverlayKind::None
-                    && !(this.browse.list_mode == BrowseListMode::Compare
-                        && this.ai_review_expanded)
                 {
-                    this.open_browse_code_search(window, cx);
-                    cx.stop_propagation();
-                    return;
+                    if this.main_mode == MainMode::Browse
+                        && !(this.browse.list_mode == BrowseListMode::Compare
+                            && this.ai_review_expanded)
+                    {
+                        this.open_browse_code_search(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.main_mode == MainMode::Wiki {
+                        this.open_wiki_find(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 if key == "f3"
                     && !control
                     && !alt
                     && this.recording_shortcut.is_none()
-                    && this.main_mode == MainMode::Browse
-                    && this.browse.code_search.open
                     && this.top_overlay_kind() == TopOverlayKind::None
                 {
-                    this.navigate_browse_code_search(!shift);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
+                    if this.main_mode == MainMode::Browse && this.browse.code_search.open {
+                        this.navigate_browse_code_search(!shift);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.main_mode == MainMode::Wiki && this.wiki.find_open {
+                        this.navigate_wiki_find(!shift);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                 }
                 // 根层 Ctrl/Cmd+C 兜底：焦点未落在输入控件/冲突编辑器，且无窗口级
                 // SelectableText 选区（Markdown/提交详情等）时，复制可见代码查看区的选区。
@@ -4176,6 +4341,20 @@ impl Render for RepositoryView {
                     // 焦点归还进入浮层前的触发器（已销毁则父层/根），
                     // 由下一帧 maintain_overlay_focus 执行。
                     this.request_overlay_focus_restore();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                // 无顶层浮层时，在 Code Wiki 聚焦阅读模式下按 Esc 一键还原三栏布局。
+                if key == "escape"
+                    && this.recording_shortcut.is_none()
+                    && this.main_mode == MainMode::Wiki
+                    && this.top_overlay_kind() == TopOverlayKind::None
+                    && !this.wiki.omni_open
+                    && !this.wiki.find_open
+                    && this.wiki.reader_maximized
+                {
+                    this.wiki.reader_maximized = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -4351,6 +4530,9 @@ impl Render for RepositoryView {
                                 MainMode::Blame => self.render_blame_view(cx).into_any_element(),
                                 MainMode::CommitGraph => {
                                     self.render_commit_graph_view(window, cx).into_any_element()
+                                }
+                                MainMode::Wiki => {
+                                    self.render_wiki_view(window, cx).into_any_element()
                                 }
                             }),
                     )

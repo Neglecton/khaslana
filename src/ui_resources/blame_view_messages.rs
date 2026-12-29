@@ -10,6 +10,8 @@ pub const CLOSE: UiMessage = UiMessage::new("views.blame_view.close", "关闭", 
 pub const LOADING_FILE_ATTRIBUTION: UiMessage = UiMessage::new("views.blame_view.loading_file_attribution", "正在加载文件追溯...", "Loading file attribution…");
 pub const SELECT_A_FILE_TO_VIEW_ITS_ATTRIBUTION: UiMessage = UiMessage::new("views.blame_view.select_a_file_to_view_its_attribution", "请选择一个文件查看追溯", "Select a file to view its attribution");
 pub const UNCOMMITTED: UiMessage = UiMessage::new("views.blame_view.uncommitted", "未提交", "Uncommitted");
+pub const EXPLAIN_IN_WIKI: UiMessage = UiMessage::new("views.blame_view.explain_in_wiki", "Wiki 解读", "Explain in Wiki");
+pub const EXPLAIN_IN_WIKI_TOOLTIP: UiMessage = UiMessage::new("views.blame_view.explain_in_wiki_tooltip", "在 Code Wiki 中解读当前文件及光标所在符号", "Explain this file and symbol at cursor in Code Wiki");
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
@@ -22,6 +24,8 @@ const ALL_MESSAGES: &[UiMessage] = &[
     LOADING_FILE_ATTRIBUTION,
     SELECT_A_FILE_TO_VIEW_ITS_ATTRIBUTION,
     UNCOMMITTED,
+    EXPLAIN_IN_WIKI,
+    EXPLAIN_IN_WIKI_TOOLTIP,
 ];
 
 #[cfg(test)]

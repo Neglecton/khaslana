@@ -4,6 +4,7 @@
 mod messages;
 
 use crate::{MainMode, RepoTabId, SettingsCategory, ai_extensions_view::AiSettingsTab};
+use khaslana::wiki::symbol_lens::FileSymbolGroup;
 use khaslana::{BranchKind, RepositorySnapshot};
 use std::path::PathBuf;
 
@@ -24,6 +25,48 @@ impl SearchScope {
     }
 }
 
+/// 面板会话只保留最近一次查询的位置，空结果也复用。展示文案随当前语言重新解析。
+#[derive(Default)]
+pub(super) struct WikiSymbolCache {
+    key: Option<(RepoTabId, u64, String)>,
+    hits: Vec<(usize, usize)>,
+}
+
+impl WikiSymbolCache {
+    pub(super) fn matches(
+        &mut self,
+        tab_id: RepoTabId,
+        generation: u64,
+        query: &str,
+        tree: &[FileSymbolGroup],
+    ) -> &[(usize, usize)] {
+        let key = (tab_id, generation, query.trim().to_lowercase());
+        if self.key.as_ref() == Some(&key) {
+            return &self.hits;
+        }
+        self.hits.clear();
+        let query = &key.2;
+        if !query.is_empty() {
+            'groups: for (group_index, group) in tree.iter().enumerate() {
+                let path_matches = group.file_path.to_lowercase().contains(query);
+                for (symbol_index, sym) in group.symbols.iter().enumerate() {
+                    if path_matches
+                        || sym.name.to_lowercase().contains(query)
+                        || sym.qualified_name.to_lowercase().contains(query)
+                    {
+                        self.hits.push((group_index, symbol_index));
+                        if self.hits.len() == 24 {
+                            break 'groups;
+                        }
+                    }
+                }
+            }
+        }
+        self.key = Some(key);
+        &self.hits
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SearchTarget {
     Mode(RepoTabId, MainMode),
@@ -38,6 +81,8 @@ pub(super) enum SearchTarget {
     Remote(RepoTabId, String),
     Stash(RepoTabId, String),
     Workflow(RepoTabId, PathBuf),
+    WikiPage(RepoTabId, String),
+    WikiSymbol(RepoTabId, String),
     OpenRepository,
     CloneRepository,
     CreateBranch(RepoTabId),
@@ -152,6 +197,12 @@ pub(super) fn function_entries(
             khaslana::ui_i18n::text(messages::CHOOSE_TEMPLATES_CONFIGURE_PARAMETERS_AND_VIEW_EXECUTION_LOGS),
             khaslana::ui_i18n::text(messages::AUTOMATION_TEMPLATES_WORKFLOW),
             MainMode::Workflow,
+        ),
+        (
+            khaslana::ui_i18n::text(messages::CODE_WIKI),
+            khaslana::ui_i18n::text(messages::BROWSE_AI_GENERATED_CODE_WIKI_AND_SYMBOL_DOCS),
+            khaslana::ui_i18n::text(messages::WIKI_DOCS_ARCHITECTURE_SYMBOLS_CODE),
+            MainMode::Wiki,
         ),
         (
             khaslana::ui_i18n::text(messages::CONFLICTS),

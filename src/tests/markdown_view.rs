@@ -25,8 +25,24 @@ fn all_block_text(blocks: &[MdBlock]) -> String {
                     out.push('\n');
                 }
             }
-            MdBlock::Code { text } => out.push_str(text),
+            MdBlock::Code { text, .. } => out.push_str(text),
             MdBlock::Quote(inner) => out.push_str(&all_block_text(inner)),
+            MdBlock::Table { headers, rows, .. } => {
+                for cell in headers {
+                    for span in cell {
+                        out.push_str(&span.text);
+                    }
+                    out.push(' ');
+                }
+                for row in rows {
+                    for cell in row {
+                        for span in cell {
+                            out.push_str(&span.text);
+                        }
+                        out.push(' ');
+                    }
+                }
+            }
             MdBlock::Rule => {}
         }
     }
@@ -93,7 +109,8 @@ fn fenced_code_block_keeps_lines() {
     let blocks = parse_markdown_blocks("前文\n\n```rust\nfn a() {\n    1\n}\n```\n\n后文");
     assert_eq!(blocks.len(), 3);
     match &blocks[1] {
-        MdBlock::Code { text } => {
+        MdBlock::Code { lang, text } => {
+            assert_eq!(lang, "rust");
             assert_eq!(text, "fn a() {\n    1\n}\n");
         }
         _ => panic!("第二块应为代码块"),
@@ -166,7 +183,10 @@ fn streaming_partial_document_is_safe() {
 
     let blocks = parse_markdown_blocks("开始\n\n```\nfn unfinished(");
     match blocks.last() {
-        Some(MdBlock::Code { text }) => assert!(text.contains("fn unfinished(")),
+        Some(MdBlock::Code { lang, text }) => {
+            assert!(lang.is_empty());
+            assert!(text.contains("fn unfinished("));
+        }
         _ => panic!("未闭合围栏应收尾为代码块"),
     }
 }
@@ -224,4 +244,151 @@ fn release_notes_file_parses_with_headings_and_lists() {
         _ => false,
     });
     assert!(has_list_items, "应存在列表条目");
+}
+
+#[test]
+fn gfm_table_and_links_and_toc_are_parsed() {
+    let md = "# 总览\n\n## 线程池\n\n| Pool | Threads |\n| :--- | ---: |\n| `Wiki` | 1 |\n| [TaskExecutor](klado-sym://TaskExecutor) | 3 |\n";
+    let blocks = parse_markdown_blocks(md);
+    let toc = extract_markdown_toc(&blocks);
+    assert_eq!(toc.len(), 2);
+    assert_eq!(toc[0].text, "总览");
+    assert_eq!(toc[1].text, "线程池");
+
+    let table = blocks
+        .iter()
+        .find(|b| matches!(b, MdBlock::Table { .. }))
+        .expect("应解析出 GFM 表格块");
+    match table {
+        MdBlock::Table {
+            alignments,
+            headers,
+            rows,
+        } => {
+            assert_eq!(alignments, &[MdTableAlign::Left, MdTableAlign::Right]);
+            assert_eq!(headers.len(), 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0][0][0].text, "Wiki");
+            assert!(rows[0][0][0].code);
+            assert_eq!(rows[1][0][0].text, "TaskExecutor");
+            assert_eq!(
+                rows[1][0][0].link.as_deref(),
+                Some("klado-sym://TaskExecutor")
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn table_widths_scale_with_content_and_search_matches_merge_cleanly() {
+    let md = "# 架构总览\n\n| ID | Description |\n| --- | --- |\n| 1 | 这是一段明显更长的详细说明文字 |\n\n```mermaid\ngraph LR\nA --> B\n```\n";
+    let blocks = parse_markdown_blocks(md);
+
+    let MdBlock::Table { headers, rows, .. } = &blocks[1] else {
+        panic!("第二块应为表格");
+    };
+    let widths = compute_table_column_widths(headers, rows, 2);
+    assert_eq!(widths.len(), 2);
+    assert!(
+        widths[1] > widths[0],
+        "长文本描述列应分得比短 ID 列更宽的比例：widths={widths:?}"
+    );
+
+    let MdBlock::Code { lang, .. } = &blocks[2] else {
+        panic!("第三块应为代码块");
+    };
+    assert_eq!(lang, "mermaid");
+
+    assert_eq!(count_markdown_matches(&blocks, "说明", false), 1);
+    assert_eq!(count_markdown_matches(&blocks, "graph", false), 1);
+    assert_eq!(count_markdown_matches(&blocks, "GRAPH", true), 0);
+
+    let base = vec![
+        (0..4, HighlightStyle::default()),
+        (
+            4..10,
+            HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        ),
+    ];
+    let merged = merge_search_highlights(&base, &[(2..6, true)]);
+    assert_eq!(merged.len(), 4);
+    assert!(merged[1].1.background_color.is_some());
+    assert!(merged[2].1.background_color.is_some());
+    assert_eq!(merged[2].1.font_weight, Some(FontWeight::BOLD));
+}
+
+#[test]
+fn search_highlights_preserve_styles_across_adjacent_hits_and_gaps() {
+    let link = span_highlight(
+        &MdInlineSpan {
+            code: true,
+            link: Some("klado-sym://Client".into()),
+            ..Default::default()
+        },
+        true,
+    );
+    let bold = HighlightStyle::from(FontWeight::BOLD);
+    let base = [(0..6, link), (6..9, bold), (12..15, bold)];
+    let merged = merge_search_highlights(&base, &[(3..9, false), (9..12, true)]);
+    let normal = Some(rgba(ui_theme::CODE_SEARCH_MATCH_BG).into());
+    let current = HighlightStyle {
+        background_color: Some(rgba(ui_theme::CODE_SEARCH_CURRENT_BG).into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        merged,
+        [
+            (0..3, link),
+            (3..6, HighlightStyle { background_color: normal, ..link }),
+            (6..9, HighlightStyle { background_color: normal, ..bold }),
+            (9..12, current),
+            (12..15, bold),
+        ]
+    );
+    assert!(merge_search_highlights(&[], &[]).is_empty());
+    assert_eq!(merge_search_highlights(&[], &[(3..6, true)]), [(3..6, current)]);
+}
+
+#[test]
+fn dense_search_highlights_keep_every_span_boundary() {
+    let count = 10_000;
+    let base: Vec<_> = (0..count)
+        .map(|i| (2 * i..2 * i + 2, HighlightStyle::default()))
+        .collect();
+    let hits: Vec<_> = (0..count).map(|i| (2 * i..2 * i + 1, i == count - 1)).collect();
+    let merged = merge_search_highlights(&base, &hits);
+    assert_eq!(merged.len(), 2 * count);
+    for (i, (range, style)) in merged.iter().enumerate() {
+        assert_eq!(*range, i..i + 1);
+        assert_eq!(style.background_color.is_some(), i % 2 == 0);
+    }
+}
+
+#[test]
+fn long_code_search_tracks_the_active_utf8_hit_in_document_order() {
+    let body = format!("命中\n{}命中\n末尾", "空行之后\n\n".repeat(500));
+    let mut search = MdSearchHighlight {
+        query: "命中".into(),
+        case_sensitive: false,
+        active_match: 2,
+        on_match_paint: Arc::new(|_, _| {}),
+    };
+    let mut cursor = 0;
+    let (_, before) = markdown_search_ranges("前文命中", Some(&search), &mut cursor);
+    assert_eq!(before, None);
+    let (ranges, offset) = markdown_search_ranges(&body, Some(&search), &mut cursor);
+    let last = body.rfind("命中").unwrap();
+    assert_eq!(ranges, [(0..6, false), (last..last + 6, true)]);
+    assert_eq!(offset, Some(last + '命'.len_utf8()));
+    assert_eq!(cursor, 3);
+
+    search.active_match = 1;
+    cursor = 1;
+    let (_, previous) = markdown_search_ranges(&body, Some(&search), &mut cursor);
+    assert_eq!(previous, Some('命'.len_utf8()));
+    assert_eq!(cursor, 3);
 }

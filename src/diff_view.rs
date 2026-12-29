@@ -725,7 +725,7 @@ impl RepositoryView {
                     )
                 },
             )
-            // 工作区差异的「追溯」入口：打开该文件的追溯视图
+            // 工作区差异的「追溯」与「Wiki 解读」入口：打开该文件的追溯视图或在 Code Wiki 中反查模块/符号
             //（规格严格复用「全文/编码」工具按钮；二进制文件不提供）。
             .when(
                 target == EncodingMenuTarget::Worktree
@@ -736,12 +736,39 @@ impl RepositoryView {
                         .as_ref()
                         .map(|diff| diff.path.clone())
                         .unwrap_or_default();
+                    let wiki_path = path.clone();
                     this.child(
                         diff_header_tool_button("worktree-diff-blame-button", khaslana::ui_i18n::text(messages::ATTRIBUTION), true)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.open_blame_file(path.clone());
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        diff_header_tool_button(
+                            "worktree-diff-wiki-button",
+                            khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI),
+                            false,
+                        )
+                        .tooltip(|_window, cx| {
+                            tooltip_text(khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI_TOOLTIP), cx)
+                        })
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            // 若用户勾选了工作区差异行，优先取首行对应的新文件（或旧文件）行号直达包围符号。
+                            let focus_line = this
+                                .diff_line_selection
+                                .iter()
+                                .next()
+                                .and_then(|idx| {
+                                    this.diff
+                                        .as_ref()
+                                        .and_then(|d| d.lines.get(*idx))
+                                        .and_then(|l| l.new_lineno.or(l.old_lineno))
+                                })
+                                .map(|n| n as u32);
+                            this.open_wiki_from_file(wiki_path.clone(), focus_line);
+                            cx.notify();
+                        })),
                     )
                 },
             );

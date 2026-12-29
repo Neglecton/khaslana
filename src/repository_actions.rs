@@ -393,6 +393,8 @@ impl RepositoryView {
             }
             ResizeTarget::BrowseFiles => self.resizing_browse_tree_width = Some(state),
             ResizeTarget::HistoryGraph => self.resizing_history_graph_width = Some(state),
+            ResizeTarget::WikiLeft => self.resizing_wiki_left_width = Some(state),
+            ResizeTarget::WikiRight => self.resizing_wiki_right_width = Some(state),
         }
     }
 
@@ -444,6 +446,17 @@ impl RepositoryView {
                     .clamp(MIN_HISTORY_GRAPH_WIDTH, MAX_HISTORY_GRAPH_WIDTH);
                 self.set_column_width(target, width);
             }
+            ResizeTarget::WikiLeft => {
+                let width = (resize.start_width + delta)
+                    .clamp(MIN_WIKI_LEFT_WIDTH, MAX_WIKI_LEFT_WIDTH);
+                self.set_column_width(target, width);
+            }
+            ResizeTarget::WikiRight => {
+                // 右栏分割线位于中栏与右栏之间：向右拖减小右栏宽度，向左拖增大右栏宽度。
+                let width = (resize.start_width - delta)
+                    .clamp(MIN_WIKI_RIGHT_WIDTH, MAX_WIKI_RIGHT_WIDTH);
+                self.set_column_width(target, width);
+            }
             ResizeTarget::Sidebar | ResizeTarget::Changes => {
                 let width = (resize.start_width + delta).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
                 self.set_column_width(target, width);
@@ -464,6 +477,8 @@ impl RepositoryView {
             ResizeTarget::HistoryInspectorHeight => self.resizing_history_inspector_height = None,
             ResizeTarget::BrowseFiles => self.resizing_browse_tree_width = None,
             ResizeTarget::HistoryGraph => self.resizing_history_graph_width = None,
+            ResizeTarget::WikiLeft => self.resizing_wiki_left_width = None,
+            ResizeTarget::WikiRight => self.resizing_wiki_right_width = None,
         }
         // 拖拽结束：布局已定型，同步落库（重启恢复）。
         self.save_layout_preferences();
@@ -488,6 +503,8 @@ impl RepositoryView {
             }
             ResizeTarget::BrowseFiles => self.browse_tree_width = DEFAULT_BROWSE_TREE_WIDTH,
             ResizeTarget::HistoryGraph => self.history_graph_width = DEFAULT_HISTORY_GRAPH_WIDTH,
+            ResizeTarget::WikiLeft => self.wiki_left_width = DEFAULT_WIKI_LEFT_WIDTH,
+            ResizeTarget::WikiRight => self.wiki_right_width = DEFAULT_WIKI_RIGHT_WIDTH,
         }
         // finish_resize_column 已保存一次；复位改写了默认值后再保存最终状态。
         self.save_layout_preferences();
@@ -503,6 +520,8 @@ impl RepositoryView {
             ResizeTarget::HistoryDetails | ResizeTarget::HistoryInspectorHeight => 0.0,
             ResizeTarget::BrowseFiles => self.browse_tree_width,
             ResizeTarget::HistoryGraph => self.history_graph_width,
+            ResizeTarget::WikiLeft => self.wiki_left_width,
+            ResizeTarget::WikiRight => self.wiki_right_width,
         }
     }
 
@@ -516,6 +535,8 @@ impl RepositoryView {
             ResizeTarget::HistoryDetails | ResizeTarget::HistoryInspectorHeight => {}
             ResizeTarget::BrowseFiles => self.browse_tree_width = width,
             ResizeTarget::HistoryGraph => self.history_graph_width = width,
+            ResizeTarget::WikiLeft => self.wiki_left_width = width,
+            ResizeTarget::WikiRight => self.wiki_right_width = width,
         }
     }
 
@@ -531,7 +552,9 @@ impl RepositoryView {
             | ResizeTarget::HistoryFiles
             | ResizeTarget::HistoryInspectorFiles
             | ResizeTarget::BrowseFiles
-            | ResizeTarget::HistoryGraph => 0.0,
+            | ResizeTarget::HistoryGraph
+            | ResizeTarget::WikiLeft
+            | ResizeTarget::WikiRight => 0.0,
         }
     }
 
@@ -545,7 +568,9 @@ impl RepositoryView {
             | ResizeTarget::HistoryFiles
             | ResizeTarget::HistoryInspectorFiles
             | ResizeTarget::BrowseFiles
-            | ResizeTarget::HistoryGraph => {}
+            | ResizeTarget::HistoryGraph
+            | ResizeTarget::WikiLeft
+            | ResizeTarget::WikiRight => {}
         }
     }
 
@@ -560,6 +585,8 @@ impl RepositoryView {
             ResizeTarget::HistoryInspectorHeight => self.resizing_history_inspector_height,
             ResizeTarget::BrowseFiles => self.resizing_browse_tree_width,
             ResizeTarget::HistoryGraph => self.resizing_history_graph_width,
+            ResizeTarget::WikiLeft => self.resizing_wiki_left_width,
+            ResizeTarget::WikiRight => self.resizing_wiki_right_width,
         }
     }
 
@@ -585,6 +612,11 @@ impl RepositoryView {
 
     pub(crate) fn set_main_mode(&mut self, mode: MainMode) {
         self.pending_search_branch = None;
+        // 手动切离分支浏览模式时自动清除方案 A 的 Wiki 返回栈，
+        // 避免之后从普通入口重新进入浏览页时误显示「返回 Wiki」。
+        if self.main_mode == MainMode::Browse && mode != MainMode::Browse {
+            self.browse.return_mode = None;
+        }
         self.main_mode = mode;
         self.code_selection.clear();
         // Navigator 偏好由 tab 内的各模式独立保存，切换模式不重置用户选择。
@@ -605,6 +637,9 @@ impl RepositoryView {
         }
         if self.main_mode == MainMode::History || self.main_mode == MainMode::CommitGraph {
             self.ensure_history_loaded();
+        }
+        if self.main_mode == MainMode::Wiki {
+            self.ensure_wiki_loaded();
         }
     }
 
@@ -842,12 +877,14 @@ impl RepositoryView {
     ) {
         let service = self.service_for_tab(tab_id);
         let tx = self.tx.clone();
+        let target_generation = self.browse.target_generation;
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
                 let repo = GitService::open_repository(&repo_path)?;
                 let target = service.resolve_browse_target(&repo, &name, ref_kind)?;
                 Ok(UiEvent::BrowseTargetResolved {
+                    target_generation,
                     tab_id,
                     target,
                     load_id,
@@ -886,12 +923,14 @@ impl RepositoryView {
         self.browse.loading_tree = true;
         let service = self.service_for_tab(tab_id);
         let tx = self.tx.clone();
+        let target_generation = self.browse.target_generation;
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
                 let repo = GitService::open_repository(&repo_path)?;
                 let entries = service.browse_tree_entries(&repo, &commit_oid, prefix.as_deref())?;
                 Ok(UiEvent::BrowseTreeLoaded {
+                    target_generation,
                     tab_id,
                     dir_path: dir,
                     entries,
@@ -1050,8 +1089,112 @@ impl RepositoryView {
         }
         self.browse.selected_file = Some(path.clone());
         self.browse.selected_compare_file = None;
+        self.browse.pending_file = None;
+        self.browse.pending_highlight_lines = None;
+        self.browse.highlight_lines = None;
         self.clear_browse_current_views();
         self.load_browse_current();
+    }
+
+    /// 方案 A：按固定 Commit 快照直接进入 `MainMode::Browse` 的文件树只读内容视图，
+    /// 展开目标文件的全部父目录、加载并居中滚动高亮目标行区间，同时记录 `return_mode`
+    /// 以便用户一键返回原 Wiki 视图与滚动位置。
+    pub(crate) fn open_browse_commit_snapshot(
+        &mut self,
+        commit_oid: String,
+        display_name: String,
+        file_path: PathBuf,
+        highlight_lines: Option<std::ops::RangeInclusive<usize>>,
+        return_mode: Option<MainMode>,
+    ) {
+        self.pending_search_branch = None;
+        self.close_popups();
+        self.code_selection.clear();
+        self.main_mode = MainMode::Browse;
+
+        let normalized_rel = PathBuf::from(file_path.to_string_lossy().replace('\\', "/"));
+        let same_target = self
+            .browse
+            .target
+            .as_ref()
+            .is_some_and(|t| t.commit_oid == commit_oid);
+
+        if !same_target {
+            self.browse.reset();
+            self.browse_file_search.clear();
+            self.browse.target = Some(khaslana::BrowseTarget {
+                display_name,
+                commit_oid,
+            });
+            self.browse.list_mode = BrowseListMode::Tree;
+            self.browse.view_mode = BrowseViewMode::Content;
+            self.load_browse_tree(PathBuf::new());
+        } else {
+            if let Some(target) = self.browse.target.as_mut() {
+                target.display_name = display_name;
+            }
+            self.browse.list_mode = BrowseListMode::Tree;
+            self.browse.view_mode = BrowseViewMode::Content;
+            if !self.browse.entries_by_dir.contains_key(Path::new("")) {
+                self.load_browse_tree(PathBuf::new());
+            }
+        }
+
+        // 收集并逐级展开目标文件的全部父目录，确保树形列表可直接看到该文件。
+        let mut ancestors = Vec::new();
+        let mut cursor = normalized_rel.parent();
+        while let Some(parent) = cursor {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            ancestors.push(parent.to_path_buf());
+            cursor = parent.parent();
+        }
+        ancestors.reverse();
+        for dir in ancestors {
+            self.browse.expanded.insert(dir.clone());
+            if !self
+                .browse
+                .entries_by_dir
+                .contains_key(&BrowseState::dir_key(&dir))
+            {
+                self.load_browse_tree(dir);
+            }
+        }
+
+        self.browse.return_mode = return_mode;
+        self.browse.selected_compare_file = None;
+
+        // 若目标快照与目标文件恰好已就绪，直接应用高亮与居中滚动，无需重复 IO。
+        if same_target
+            && self.browse.selected_file.as_ref() == Some(&normalized_rel)
+            && self.browse.content.is_some()
+        {
+            self.browse.pending_file = None;
+            self.browse.pending_highlight_lines = None;
+            self.browse.highlight_lines = highlight_lines.clone();
+            if let Some(range) = highlight_lines {
+                let row = (*range.start()).saturating_sub(1);
+                self.uniform_scroll_handle("browse-content-scroll")
+                    .scroll_to_item(row, gpui::ScrollStrategy::Center);
+            }
+            return;
+        }
+
+        self.browse.pending_file = Some(normalized_rel.clone());
+        self.browse.pending_highlight_lines = highlight_lines;
+        self.browse.highlight_lines = None;
+        self.browse.selected_file = Some(normalized_rel);
+        self.clear_browse_current_views();
+        self.load_browse_current();
+    }
+
+    /// 方案 A：从 Wiki 快照源码浏览一键返回 Code Wiki（保留原阅读视图与滚动位置）。
+    pub(crate) fn return_from_browse_to_wiki(&mut self) {
+        self.browse.return_mode = None;
+        self.main_mode = MainMode::Wiki;
+        self.code_selection.clear();
+        self.close_popups();
     }
 
     /// 选中比较模式中的差异文件，并保留旧路径/状态供 diff 与全文视图判断。
@@ -1138,6 +1281,7 @@ impl RepositoryView {
 
         let service = self.service_for_tab(tab_id);
         let tx = self.tx.clone();
+        let target_generation = self.browse.target_generation;
         let load_id = self.repository_load_id;
         self.tasks.spawn(TaskKind::Short, move || {
             let result = (|| -> khaslana::Result<UiEvent> {
@@ -1147,6 +1291,7 @@ impl RepositoryView {
                         let content =
                             service.browse_file_content(&repo, &commit_oid, &path, encoding)?;
                         Ok(UiEvent::BrowseFileContentLoaded {
+                            target_generation,
                             tab_id,
                             path: path.to_string_lossy().to_string(),
                             content,
@@ -1164,6 +1309,7 @@ impl RepositoryView {
                             encoding,
                         )?;
                         Ok(UiEvent::BrowseFileDiffLoaded {
+                            target_generation,
                             tab_id,
                             path: path.to_string_lossy().to_string(),
                             diff,
@@ -1187,6 +1333,7 @@ impl RepositoryView {
 
     /// 关闭浏览模式，回到工作区。
     pub(crate) fn close_browse(&mut self) {
+        self.browse.return_mode = None;
         self.main_mode = MainMode::Worktree;
         // 评审针对具体比较目标，退出浏览时整体作废，避免下次进入比较模式
         // 时残留旧评审直接占满右侧区域。

@@ -360,6 +360,8 @@ fn run_incremental_inner(
 
     // 3. 按文件清除（级联删边 + 幸存节点 id 重排）。
     graph.purge_files(&purge_set);
+    // Folder 与同路径 File 共用限定名，必须在插入新文件之前清掉已无子文件的目录。
+    graph.prune_stale_structure(repo_name, branch);
 
     // 4. 补建结构后分批提取并合并，只保留一批 AST 提取结果。
     build_structure_pass(repo_name, branch, &changed, &mut graph);
@@ -400,7 +402,6 @@ fn run_incremental_inner(
     //    模块（Module 无 file_path，purge_files 清不到；参考项目靠整图
     //    重建播种 registry 天然无此残留）。
     graph.prune_orphan_modules();
-    graph.prune_stale_structure(repo_name, branch);
 
     // 8. 仅替换变更文件和受影响调用文件，数据库节点编号保持稳定。
     super::coverage::attach_discovery_issues(&mut graph, &options.discovery_issues);
@@ -413,7 +414,7 @@ fn run_incremental_inner(
     Ok(InnerOutcome::Done)
 }
 
-fn java_getter_names(field: &str) -> [String; 2] {
+pub(super) fn java_getter_names(field: &str) -> [String; 2] {
     let mut chars = field.chars();
     let suffix = chars.next().map(|first| first.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default();
     [format!("get{suffix}"), format!("is{suffix}")]
@@ -654,6 +655,10 @@ impl GraphMerger {
             resolve_paths: None,
             pending_types: Vec::new(),
         }
+    }
+
+    pub(super) fn set_resolve_paths(&mut self, paths: HashSet<String>) {
+        self.resolve_paths = Some(paths);
     }
 
     pub(super) fn merge_parsed(&mut self, graph: &mut GraphBuffer, parsed: Vec<ParseOutput>) {

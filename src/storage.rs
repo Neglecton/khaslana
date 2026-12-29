@@ -112,6 +112,10 @@ pub struct LayoutPreferences {
     pub history_graph_width: Option<f32>,
     #[serde(default)]
     pub browse_tree_width: Option<f32>,
+    #[serde(default)]
+    pub wiki_left_width: Option<f32>,
+    #[serde(default)]
+    pub wiki_right_width: Option<f32>,
     /// None = 从未手动拖拽（详情区按对半分推导）。
     #[serde(default)]
     pub history_details_height: Option<f32>,

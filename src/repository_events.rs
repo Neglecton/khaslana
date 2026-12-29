@@ -249,6 +249,8 @@ impl RepositoryView {
                         this.operation_blocker_started = None;
                         this.operation_kind = OperationKind::Local;
                     });
+                    // 仅当本仓库已存在 wiki.db 时异步刷新过期标脏状态，无 Wiki 的仓库零开销。
+                    self.schedule_wiki_staleness_refresh_if_exists(tab_id);
                 }
                 self.start_queued_repository_loads();
             }
@@ -359,6 +361,11 @@ impl RepositoryView {
                         .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
                         .and_then(|tab| tab.repo_path.clone());
                     self.maybe_auto_code_index_refresh(op_repo.as_deref(), cx);
+                }
+                if affects_commit_history
+                    && let Some(tid) = tab_id
+                {
+                    self.schedule_wiki_staleness_refresh_if_exists(tid);
                 }
                 if let Some((tab_id, path, _)) = full_status_request {
                     // 代际需在差异重载之后取最新值（见上），否则结果会被守卫丢弃。
@@ -1137,10 +1144,14 @@ impl RepositoryView {
                 });
             }
             UiEvent::BrowseTargetResolved {
+                target_generation,
                 tab_id,
                 target,
                 load_id,
             } => {
+                if !self.tab(tab_id).is_some_and(|tab| tab.browse.target_generation == target_generation) {
+                    return;
+                }
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id {
                         this.browse.target = Some(target);
@@ -1158,11 +1169,15 @@ impl RepositoryView {
                 });
             }
             UiEvent::BrowseTreeLoaded {
+                target_generation,
                 tab_id,
                 dir_path,
                 entries,
                 load_id,
             } => {
+                if !self.tab(tab_id).is_some_and(|tab| tab.browse.target_generation == target_generation) {
+                    return;
+                }
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id {
                         this.browse.loading_tree = false;
@@ -1222,11 +1237,15 @@ impl RepositoryView {
                 });
             }
             UiEvent::BrowseFileContentLoaded {
+                target_generation,
                 tab_id,
                 path,
                 content,
                 load_id,
             } => {
+                if !self.tab(tab_id).is_some_and(|tab| tab.browse.target_generation == target_generation) {
+                    return;
+                }
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id
                         && this.browse.selected_file.as_deref() == Some(std::path::Path::new(&path))
@@ -1237,6 +1256,22 @@ impl RepositoryView {
                         this.browse.content = Some(Arc::new(content));
                         this.status = encode(messages::FILE_LOADED, &[]).to_string();
                         this.schedule_syntax_highlight(SyntaxSlot::BrowseContent);
+                        // 若本次加载由 Wiki 源码跳转发起，落位目标行高亮并居中滚动。
+                        let pending_matches = this
+                            .browse
+                            .pending_file
+                            .as_deref()
+                            .is_some_and(|p| p == std::path::Path::new(&path));
+                        if pending_matches {
+                            this.browse.pending_file = None;
+                            let highlight = this.browse.pending_highlight_lines.take();
+                            this.browse.highlight_lines = highlight.clone();
+                            if let Some(range) = highlight {
+                                let row = (*range.start()).saturating_sub(1);
+                                this.uniform_scroll_handle("browse-content-scroll")
+                                    .scroll_to_item(row, gpui::ScrollStrategy::Center);
+                            }
+                        }
                         if this.browse.code_search.open {
                             this.refresh_browse_code_search(false);
                         }
@@ -1248,11 +1283,15 @@ impl RepositoryView {
                 }
             }
             UiEvent::BrowseFileDiffLoaded {
+                target_generation,
                 tab_id,
                 path,
                 diff,
                 load_id,
             } => {
+                if !self.tab(tab_id).is_some_and(|tab| tab.browse.target_generation == target_generation) {
+                    return;
+                }
                 self.with_tab_context(tab_id, |this| {
                     if load_id == this.repository_load_id
                         && this.browse.selected_file.as_deref() == Some(std::path::Path::new(&path))
@@ -1961,6 +2000,7 @@ impl RepositoryView {
                     tab.loading = RepositoryLoading::default();
                     tab.history_loading = HistoryLoading::default();
                 }
+                // Wiki 有独立的任务身份和异常收尾，不应取消其他仓库正在运行的生成。
                 self.active_repository_loads = 0;
                 // 全局一次性标志同样复位：AI 生成（commit/冲突合并）、思考
                 // 弹窗、全局 busy 槽位、更新下载与工作流编辑器的 AI 生成
@@ -2010,6 +2050,434 @@ impl RepositoryView {
                         this.commit_message.caret = 0;
                     }
                 });
+            }
+            UiEvent::WikiLoadProgress {
+                tab_id,
+                repo_key,
+                generation,
+                message,
+                done,
+                total,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if key_matches && this.wiki.accepts_load(generation) {
+                        this.wiki.loading_phase = message;
+                        this.wiki.loading_done = done;
+                        this.wiki.loading_total = total;
+                    }
+                });
+            }
+            UiEvent::WikiLoaded {
+                tab_id,
+                repo_key,
+                generation,
+                payload,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !key_matches || !this.wiki.accepts_load(generation) {
+                        return;
+                    }
+                    let data = *payload;
+                    this.wiki.loading = false;
+                    this.wiki.loaded = true;
+                    this.wiki.loading_phase.clear();
+                    this.wiki.loading_done = 0;
+                    this.wiki.loading_total = 0;
+                    this.wiki.error = None;
+                    this.wiki.head_commit_oid = data.revision.head.oid.clone();
+                    this.wiki.current_branch = data.revision.head.branch.clone();
+                    this.wiki.paused_for_git_op = data.revision.head.paused;
+                    this.wiki.last_checked = Some(data.revision.clone());
+                    this.wiki.revision = Some(data.revision);
+                    this.wiki.snapshot = data.snapshot;
+                    this.wiki.invalidate_symbol_rows();
+                    this.wiki.state = data.state;
+                    this.wiki.cluster_graph = Some(data.cluster_graph);
+                    this.wiki.catalog_pages = data
+                        .pages
+                        .iter()
+                        .map(|p| khaslana::wiki::store::WikiPageSearchHit {
+                            slug: p.slug.clone(),
+                            title: p.title.clone(),
+                            summary: p.summary.clone(),
+                            status: p.status,
+                        })
+                        .collect();
+                    this.wiki.pages = data.pages;
+                    if this.wiki.collapsed_symbol_files.is_empty() && data.symbol_tree.len() > 25 {
+                        this.wiki.collapsed_symbol_files = data
+                            .symbol_tree
+                            .iter()
+                            .skip(5)
+                            .map(|g| g.file_path.clone())
+                            .collect();
+                    }
+                    this.wiki.has_symbol_notes = data.has_symbol_notes;
+                    this.wiki.symbol_tree = data.symbol_tree;
+                    this.wiki.staleness = data.report.pages;
+                    this.wiki.staleness_generation =
+                        this.wiki.staleness_generation.wrapping_add(1);
+                    this.wiki.branch_mismatch = data.report.branch_mismatch;
+                    this.wiki.outline_drift = data.report.outline_drift;
+                    this.wiki.markdown_cache = None;
+                    if let wiki_view::WikiActiveView::Module(ref slug) = this.wiki.active_view
+                        && !this.wiki.pages.is_empty()
+                        && !this.wiki.pages.iter().any(|p| &p.slug == slug)
+                    {
+                        this.wiki.active_view =
+                            wiki_view::WikiActiveView::Module(this.wiki.pages[0].slug.clone());
+                    }
+                    if this.wiki.find_open {
+                        this.refresh_wiki_find(false);
+                    }
+                    if let Some((file, line)) = this.wiki.pending_reverse_lookup.take() {
+                        this.apply_wiki_reverse_lookup(file, line);
+                    } else if let wiki_view::WikiActiveView::Symbol(qn) = this.wiki.active_view.clone() {
+                        this.wiki.symbol_lens = None;
+                        this.wiki_open_symbol_lens(qn, false);
+                    }
+                    if this.wiki.omni_open {
+                        this.on_wiki_search_changed();
+                    }
+                });
+            }
+            UiEvent::WikiLoadFailed {
+                tab_id,
+                repo_key,
+                generation,
+                error,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if key_matches && this.wiki.accepts_load(generation) {
+                        this.wiki.loading = false;
+                        this.wiki.error = Some(error);
+                    }
+                });
+            }
+            UiEvent::WikiOutlinePlanned {
+                repo_key,
+                job_id,
+                state,
+                cluster_graph,
+                pages,
+            } => {
+                let job_matches = self
+                    .active_wiki_jobs
+                    .get(&repo_key)
+                    .is_some_and(|j| j.job_id == job_id);
+                if !job_matches {
+                    return;
+                }
+                let st = *state;
+                let cg = *cluster_graph;
+                for tab in self.tabs.iter_mut() {
+                    let tab_matches = tab.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !tab_matches {
+                        continue;
+                    }
+                    tab.wiki.state = Some(st.clone());
+                    tab.wiki.cluster_graph = Some(cg.clone());
+                    tab.wiki.pages = pages.clone();
+                    tab.wiki.invalidate_reads();
+                    tab.wiki.staleness.clear();
+                    tab.wiki.staleness_generation =
+                        tab.wiki.staleness_generation.wrapping_add(1);
+                    tab.wiki.branch_mismatch = None;
+                    tab.wiki.outline_drift = None;
+                    tab.wiki.markdown_cache = None;
+                    tab.wiki.loaded = true;
+                    tab.wiki.error = None;
+                    tab.wiki.active_view = wiki_view::WikiActiveView::Module(
+                        pages
+                            .first()
+                            .map(|p| p.slug.clone())
+                            .unwrap_or_else(|| "overview".into()),
+                    );
+                    tab.wiki.nav_history.clear();
+                }
+            }
+            UiEvent::WikiJobProgress {
+                repo_key,
+                job_id,
+                current_target,
+                done,
+                total,
+                phase_message,
+                delta_content,
+                reset_preview,
+            } => {
+                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
+                    && job.job_id == job_id
+                {
+                    if job.current_target != current_target || reset_preview {
+                        job.current_target = current_target;
+                        job.streaming_preview.clear();
+                    }
+                    job.done = done;
+                    job.total = total;
+                    if !phase_message.is_empty() {
+                        job.phase_message = phase_message;
+                    }
+                    if let Some(delta) = delta_content {
+                        const MAX_PREVIEW_BYTES: usize = 24 * 1024;
+                        if job.streaming_preview.len() < MAX_PREVIEW_BYTES {
+                            job.streaming_preview.push_str(&delta);
+                        }
+                    }
+                }
+            }
+            UiEvent::WikiPageFinished {
+                repo_key,
+                job_id,
+                page,
+                glossary,
+            } => {
+                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
+                    && job.job_id == job_id
+                {
+                    job.streaming_preview.clear();
+                } else {
+                    return;
+                }
+                let finished = *page;
+                for tab in self.tabs.iter_mut() {
+                    let tab_matches = tab.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !tab_matches {
+                        continue;
+                    }
+                    tab.wiki.invalidate_workspace_load();
+                    if let Some(existing) =
+                        tab.wiki.pages.iter_mut().find(|p| p.slug == finished.slug)
+                    {
+                        *existing = finished.clone();
+                    } else {
+                        tab.wiki.pages.push(finished.clone());
+                    }
+                    if finished.status == khaslana::wiki::WikiPageStatus::Ready {
+                        tab.wiki
+                            .staleness
+                            .insert(finished.slug.clone(), khaslana::wiki::PageStaleness::Fresh);
+                    }
+                    if let Some(ref g) = glossary
+                        && let Some(ref mut st) = tab.wiki.state
+                    {
+                        st.glossary_summary = g.clone();
+                    }
+                    tab.wiki.markdown_cache = None;
+                }
+            }
+            UiEvent::WikiSymbolNoteFinished {
+                repo_key,
+                job_id,
+                note,
+            } => {
+                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
+                    && job.job_id == job_id
+                {
+                    job.streaming_preview.clear();
+                } else {
+                    return;
+                }
+                let finished = *note;
+                for tab in self.tabs.iter_mut() {
+                    let tab_matches = tab.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !tab_matches {
+                        continue;
+                    }
+                    tab.wiki.invalidate_workspace_load();
+                    tab.wiki.has_symbol_notes = true;
+                    tab.wiki.invalidate_symbol_rows();
+                    if let Some(ref mut lens) = tab.wiki.symbol_lens
+                        && lens.qualified_name == finished.qualified_name
+                    {
+                        if lens.commit_oid == finished.base_commit_oid {
+                            lens.ai_note_staleness = khaslana::wiki::PageStaleness::Fresh;
+                        }
+                        lens.ai_note = Some(finished.clone());
+                        tab.wiki.markdown_cache = None;
+                    }
+                    for group in &mut tab.wiki.symbol_tree {
+                        for sym in &mut group.symbols {
+                            if sym.qualified_name == finished.qualified_name {
+                                sym.has_ai_note = true;
+                            }
+                        }
+                    }
+                }
+            }
+            UiEvent::WikiJobCompleted { repo_key, job_id, summary, error, cleared } => {
+                if !self.active_wiki_jobs.get(&repo_key).is_some_and(|job| job.job_id == job_id) {
+                    return;
+                }
+                self.active_wiki_jobs.remove(&repo_key);
+                let tabs: Vec<_> = self.tabs.iter().filter(|tab| tab.repo_path.as_ref().is_some_and(|p| {
+                    khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                })).map(|t| t.id).collect();
+                for tid in tabs {
+                    self.with_tab_context(tid, |this| {
+                        let reload = this.main_mode == MainMode::Wiki || this.wiki.loaded || this.wiki.loading;
+                        if cleared.is_some() {
+                            this.wiki.reset_after_clear();
+                            this.wiki_find.clear();
+                            this.wiki_search.clear();
+                        } else {
+                            this.wiki.invalidate_reads();
+                            this.wiki.recover_stuck_generating_in_memory();
+                            this.wiki.revision = None;
+                        }
+                        if reload {
+                            this.ensure_wiki_loaded();
+                        } else {
+                            this.schedule_wiki_staleness_refresh_if_exists(tid);
+                        }
+                    });
+                }
+                if let Some(err) = error {
+                    self.notify_error(err, cx);
+                } else if let Some(pruned) = cleared {
+                    self.notify_toast(AppToastKind::Info, encode(
+                        wiki_view::wiki_cleared_toast_message(), &[("pruned", &pruned.to_string())],
+                    ), cx);
+                } else if let Some(msg) = summary {
+                    self.notify_toast(AppToastKind::Info, msg, cx);
+                }
+            }
+            UiEvent::WikiSymbolLensLoaded {
+                tab_id,
+                repo_key,
+                request_id,
+                qualified_name,
+                result,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    let view_matches = matches!(
+                        &this.wiki.active_view,
+                        wiki_view::WikiActiveView::Symbol(qn) if qn == &qualified_name
+                    );
+                    if !key_matches || !view_matches || this.wiki.symbol_lens_request_id != request_id {
+                        return;
+                    }
+                    this.wiki.symbol_lens_loading = false;
+                    match result {
+                        Ok(lens) => {
+                            this.wiki.symbol_lens = Some(*lens);
+                            this.wiki.error = None;
+                            if this.wiki.find_open {
+                                this.refresh_wiki_find(false);
+                            }
+                        }
+                        Err(err) => {
+                            this.wiki.symbol_lens = None;
+                            this.wiki.error = Some(err);
+                        }
+                    }
+                });
+            }
+            UiEvent::WikiOmniSearchLoaded {
+                tab_id,
+                repo_key,
+                request_id,
+                results,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !key_matches
+                        || this.wiki.omni_request_id != request_id
+                        || !this.wiki.omni_open
+                        || this.wiki_search.value.trim().is_empty()
+                    {
+                        return;
+                    }
+                    this.wiki.omni_loading = false;
+                    this.wiki.omni_selected_index = 0;
+                    this.wiki.omni_results = *results;
+                });
+            }
+            UiEvent::WikiStalenessUpdated {
+                tab_id,
+                repo_key,
+                generation,
+                report,
+                revision,
+                catalog_pages,
+            } => {
+                self.with_tab_context(tab_id, |this| {
+                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
+                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                    });
+                    if !key_matches || this.wiki.staleness_generation != generation {
+                        return;
+                    }
+                    let r = *report;
+                    let changed = this.wiki.revision.as_ref() != Some(&revision);
+                    this.wiki.last_checked = Some(revision);
+                    if changed && (this.wiki.loaded || this.wiki.loading) {
+                        this.wiki.invalidate_reads();
+                        this.wiki.revision = None;
+                        if this.main_mode == MainMode::Wiki && this.active_wiki_job().is_none() {
+                            this.ensure_wiki_loaded();
+                        }
+                    }
+                    this.wiki.staleness = r.pages;
+                    this.wiki.branch_mismatch = r.branch_mismatch;
+                    this.wiki.outline_drift = r.outline_drift;
+                    this.wiki.paused_for_git_op = r.paused_for_git_op;
+                    this.wiki.catalog_pages = catalog_pages;
+                });
+            }
+            UiEvent::WikiExported {
+                tab_id,
+                repo_key,
+                result,
+            } => {
+                let matches_tab = self.tabs.iter().any(|t| {
+                    t.id == tab_id
+                        && t.repo_path.as_ref().is_some_and(|p| {
+                            khaslana::wiki::normalize_repo_path_key(p) == repo_key
+                        })
+                });
+                if !matches_tab {
+                    return;
+                }
+                match result {
+                    Ok(summary) => {
+                        self.notify_toast(
+                            AppToastKind::Info,
+                            encode(
+                                wiki_view::wiki_export_success_toast_message(),
+                                &[
+                                    ("pages", &summary.page_count.to_string()),
+                                    ("symbols", &summary.symbol_note_count.to_string()),
+                                    ("dir", &summary.output_dir.to_string_lossy()),
+                                ],
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.notify_error(err, cx);
+                    }
+                }
             }
         }
         cx.notify();

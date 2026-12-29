@@ -170,6 +170,33 @@ impl RepositoryView {
                         )
                         .child(khaslana::ui_i18n::format(messages::ENCODING_ENCODING_LABEL, &[("encoding_label", &(encoding_label).to_string())])),
                 )
+                .when_some(self.blame.path.clone(), |this, wiki_path| {
+                    this.child(
+                        div()
+                            .id("blame-explain-wiki-wrap")
+                            .flex_none()
+                            .tooltip(|_window, cx| {
+                                tooltip_text(
+                                    khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI_TOOLTIP),
+                                    cx,
+                                )
+                            })
+                            .child(self.button(
+                                khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI),
+                                !self.busy,
+                                move |this, _, _| {
+                                    // 若追溯代码区存在光标位置，携带 1-based 行号直达包围符号聚焦视图。
+                                    let focus_line = (this.code_selection.active_viewer
+                                        == Some(CodeViewerId::Blame))
+                                    .then_some(this.code_selection.cursor)
+                                    .flatten()
+                                    .map(|pos| (pos.row + 1) as u32);
+                                    this.open_wiki_from_file(wiki_path.clone(), focus_line);
+                                },
+                                cx,
+                            )),
+                    )
+                })
                 .child(self.button(khaslana::ui_i18n::text(messages::CLOSE), !self.busy, |this, _, _| this.close_blame(), cx)),
         )
     }

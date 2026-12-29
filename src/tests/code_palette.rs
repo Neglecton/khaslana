@@ -167,3 +167,47 @@ fn search_scope_defaults_to_current_and_scans_all_only_with_a_query() {
     assert!(scope.scans_saved_repositories("main"));
     assert!(!scope.scans_saved_repositories(" \t "));
 }
+
+fn wiki_group(path: &str, count: usize) -> FileSymbolGroup {
+    FileSymbolGroup {
+        file_path: path.into(),
+        module_slug: None,
+        symbols: (0..count)
+            .map(|i| khaslana::wiki::symbol_lens::FileSymbolLeaf {
+                qualified_name: format!("网络::Client::send{i}"),
+                name: format!("send{i}"),
+                label: "fn".into(),
+                start_line: i as u32 + 1,
+                end_line: i as u32 + 1,
+                has_ai_note: false,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn wiki_symbol_search_reuses_positive_and_negative_results_until_key_changes() {
+    let mut cache = WikiSymbolCache::default();
+    let tab = RepoTabId(1);
+    let tree = [wiki_group("src/网络.rs", 2)];
+    assert_eq!(cache.matches(tab, 1, " send1 ", &tree), &[(0, 1)]);
+    // 同一代际传入空树作为探针，若重绘重新遍历就会丢掉上次的命中。
+    assert_eq!(cache.matches(tab, 1, "SEND1", &[]), &[(0, 1)]);
+    assert!(cache.matches(tab, 2, "send1", &[]).is_empty());
+    assert!(cache.matches(tab, 2, "send1", &tree).is_empty());
+    assert_eq!(cache.matches(RepoTabId(2), 2, "send1", &tree), &[(0, 1)]);
+    assert_eq!(cache.matches(RepoTabId(2), 2, "send0", &tree), &[(0, 0)]);
+}
+
+#[test]
+fn wiki_symbol_search_limits_hits_across_groups_and_scans_past_unmatched_files() {
+    let mut cache = WikiSymbolCache::default();
+    let tab = RepoTabId(1);
+    let tree = [wiki_group("src/first.rs", 23), wiki_group("src/第二.rs", 3)];
+    assert!(cache.matches(tab, 1, "  ", &tree).is_empty());
+    assert_eq!(cache.matches(tab, 1, "第二.RS", &tree), &[(1, 0), (1, 1), (1, 2)]);
+    let hits = cache.matches(tab, 1, "网络::CLIENT", &tree);
+    assert_eq!(hits.len(), 24);
+    assert_eq!(hits[0], (0, 0));
+    assert_eq!(hits[23], (1, 0));
+}

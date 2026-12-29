@@ -1322,6 +1322,18 @@ impl RepositoryView {
                 },
                 cx,
             ))
+            .child(context_menu_item(
+                self,
+                "file-path-menu",
+                "explain-in-wiki",
+                khaslana::ui_i18n::text(messages::EXPLAIN_IN_WIKI),
+                true,
+                {
+                    let path = menu.path.clone();
+                    move |this| this.open_wiki_from_file(path.clone(), None)
+                },
+                cx,
+            ))
             .into_any_element()
     }
 

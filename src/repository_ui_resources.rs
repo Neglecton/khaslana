@@ -25,6 +25,7 @@ pub const COPY_ABSOLUTE_PATH: UiMessage = UiMessage::new("repository_ui.copy_abs
 pub const OPEN_CONTAINING_FOLDER: UiMessage = UiMessage::new("repository_ui.open_containing_folder", "打开文件所在目录", "Open containing folder");
 pub const VIEW_FILE_HISTORY: UiMessage = UiMessage::new("repository_ui.view_file_history", "查看文件历史", "View file history");
 pub const VIEW_FILE_ATTRIBUTION: UiMessage = UiMessage::new("repository_ui.view_file_attribution", "追溯此文件", "View file attribution");
+pub const EXPLAIN_IN_WIKI: UiMessage = UiMessage::new("repository_ui.explain_in_wiki", "在 Wiki 中解读", "Explain in Wiki");
 pub const UNSTAGE_SELECTED_FILES: UiMessage = UiMessage::new("repository_ui.unstage_selected_files", "取消暂存选定文件", "Unstage selected files");
 pub const UNSTAGE_ALL_FILES: UiMessage = UiMessage::new("repository_ui.unstage_all_files", "取消暂存所有文件", "Unstage all files");
 pub const DISCARD_CHANGES: UiMessage = UiMessage::new("repository_ui.discard_changes", "回滚更改...", "Discard changes...");

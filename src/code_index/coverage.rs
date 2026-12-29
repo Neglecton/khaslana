@@ -179,6 +179,32 @@ pub fn check_coverage(
     offset: usize,
     limit: usize,
 ) -> Result<Value> {
+    check_coverage_where(db_path, repo_root, paths, scopes, offset, limit, |_| true)
+}
+
+impl super::store::CodeIndexStore {
+    /// 快照工具按自身的路径策略筛选，普通覆盖率查询仍可查看完整记录。
+    pub(crate) fn check_snapshot_coverage(
+        db_path: &Path,
+        paths: &[String],
+        scopes: &[String],
+        offset: usize,
+        limit: usize,
+        visible: impl Fn(&str) -> bool,
+    ) -> Result<Value> {
+        check_coverage_where(db_path, None, paths, scopes, offset, limit, visible)
+    }
+}
+
+fn check_coverage_where(
+    db_path: &Path,
+    repo_root: Option<&Path>,
+    paths: &[String],
+    scopes: &[String],
+    offset: usize,
+    limit: usize,
+    visible: impl Fn(&str) -> bool,
+) -> Result<Value> {
     if paths.is_empty() && scopes.is_empty() {
         return Err(crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::PROVIDE_AT_LEAST_PATHS_OR_SCOPES, &[])));
     }
@@ -211,6 +237,9 @@ pub fn check_coverage(
         .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_COVERAGE_INFORMATION, &[("e", &format!("{}", e))])))?
     {
         let path: String = row.get(0).map_err(|e| err(e.to_string()))?;
+        if !visible(&path) {
+            continue;
+        }
         let coverage: Option<String> = row.get(1).map_err(|e| err(e.to_string()))?;
         let coverage = coverage
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -219,7 +248,10 @@ pub fn check_coverage(
                     "path": path, "status": "unknown", "reason": "legacy_coverage_missing"
                 })
             });
-        records.insert(path, coverage);
+        // 兼容旧快照时也核对内嵌路径，避免与节点路径不一致的记录混入结果。
+        if coverage["path"].as_str().is_none_or(&visible) {
+            records.insert(path, coverage);
+        }
     }
     drop(rows);
     drop(select);
@@ -233,14 +265,14 @@ pub fn check_coverage(
     if let Ok(properties) = serde_json::from_str::<Value>(&project_properties) {
         if let Some(issues) = properties["discovery_issues"].as_array() {
             for issue in issues {
-                if let Some(path) = issue["path"].as_str() {
+                if let Some(path) = issue["path"].as_str() && visible(path) {
                     records.insert(path.to_string(), issue.clone());
                 }
             }
         }
     }
     for path in &paths {
-        if !records.contains_key(path) {
+        if visible(path) && !records.contains_key(path) {
             let excluded = records
                 .iter()
                 .find(|(prefix, record)| {

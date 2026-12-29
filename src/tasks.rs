@@ -12,6 +12,7 @@ pub(crate) struct TaskExecutor {
     short_pool: Arc<ThreadPool>,
     long_pool: Arc<ThreadPool>,
     ai_pool: Arc<ThreadPool>,
+    wiki_pool: Arc<ThreadPool>,
     index_pool: Arc<ThreadPool>,
     external_pool: Arc<ThreadPool>,
     event_tx: async_channel::Sender<UiEvent>,
@@ -35,6 +36,8 @@ impl TaskExecutor {
             short_pool: Arc::new(build_pool("khaslana-short", short_threads)),
             long_pool: Arc::new(build_pool("khaslana-long", long_threads)),
             ai_pool: Arc::new(build_pool("khaslana-ai", ai_threads)),
+            // Code Wiki 使用独立 1 线程池：绝不与 AI 评审抢占并发槽位，同时天然串行限流。
+            wiki_pool: Arc::new(build_pool("khaslana-wiki", 1)),
             index_pool: khaslana::code_index::index_task_pool(),
             external_pool: Arc::new(build_pool("khaslana-external", 2)),
             event_tx,
@@ -63,6 +66,7 @@ impl TaskExecutor {
             TaskKind::Short => self.short_pool.spawn(wrapped),
             TaskKind::Long => self.long_pool.spawn(wrapped),
             TaskKind::Ai => self.ai_pool.spawn(wrapped),
+            TaskKind::Wiki => self.wiki_pool.spawn(wrapped),
             TaskKind::Index => self.index_pool.spawn(wrapped),
             TaskKind::External => self.external_pool.spawn(wrapped),
         }
@@ -87,6 +91,8 @@ pub(crate) enum TaskKind {
     Long,
     /// 分钟级 AI agent 任务（评审循环），独占 ai 池，不与网络 Git 操作抢线程。
     Ai,
+    /// Code Wiki 后台生成队列：独立单线程串行执行，不与 AI 评审争抢线程池。
+    Wiki,
     /// 代码索引构建：CPU 密集可达分钟级，独占单线程串行化
     /// （同仓库互斥由 UI 层守卫；提取阶段内部 scoped threads 并行）。
     Index,

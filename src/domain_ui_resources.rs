@@ -1211,6 +1211,24 @@ pub const ALL: &[UiMessage] = &[
     AUTO,
     CURRENT_BRANCH,
     ALL_BRANCHES,
+    WIKI_EMPTY_REPOSITORY,
+    WIKI_DATA_DIR_UNAVAILABLE,
+    WIKI_DIR_CREATE_FAILED,
+    WIKI_DB_OPEN_FAILED,
+    WIKI_DB_QUERY_FAILED,
+    WIKI_DB_REPO_MISMATCH,
+    WIKI_LOCK_OPEN_FAILED,
+    WIKI_LOCK_BUSY,
+    WIKI_SNAPSHOT_UNAVAILABLE,
+    WIKI_SENSITIVE_FILE_BLOCKED,
+    WIKI_BASE_COMMIT_UNAVAILABLE,
+    WIKI_SYMBOL_NOT_FOUND,
+    WIKI_CANCELLED,
+    WIKI_WORKSPACE_CHANGED,
+    WIKI_OUTLINE_PARSE_FAILED,
+    WIKI_AI_NOT_CONFIGURED,
+    WIKI_EXPORT_EMPTY,
+    WIKI_EXPORT_IO_FAILED,
 ];
 
 #[cfg(test)]
@@ -1630,13 +1648,13 @@ pub const FAILED_TO_DELETE_THE_OLD_FULL_TEXT_INDEX: UiMessage = UiMessage::new("
 
 pub const THE_CODE_INDEX_DOES_NOT_EXIST_OR_HAS_NOT_BEEN_BUILT_CALL_REFRESH_INDEX_FIRST: UiMessage = UiMessage::new("domain.the_code_index_does_not_exist_or_has_not_been_built_call_refresh_index_first", "代码索引不存在或尚未建立，请先调用 refresh_index", "The code index does not exist or has not been built; call refresh_index first");
 
-pub const INVALID_REVIEW_COMMIT: UiMessage = UiMessage::new("domain.invalid_review_commit", "评审提交无效：{error}", "Invalid review commit: {error}");
+pub const INVALID_REVIEW_COMMIT: UiMessage = UiMessage::new("domain.invalid_review_commit", "提交快照无效：{error}", "Invalid snapshot commit: {error}");
 
-pub const FAILED_TO_CREATE_THE_REVIEW_INDEX_DIRECTORY: UiMessage = UiMessage::new("domain.failed_to_create_the_review_index_directory", "创建评审索引目录失败：{error}", "Failed to create the review index directory: {error}");
+pub const FAILED_TO_CREATE_THE_REVIEW_INDEX_DIRECTORY: UiMessage = UiMessage::new("domain.failed_to_create_the_review_index_directory", "创建提交快照索引目录失败：{error}", "Failed to create the commit snapshot index directory: {error}");
 
-pub const THE_REVIEW_INDEX_EXCEEDS_THE_LIMIT_OF_FILES: UiMessage = UiMessage::new("domain.the_review_index_exceeds_the_limit_of_files", "评审索引文件数超过 {MAX_INDEX_FILES} 个", "The review index exceeds the limit of {MAX_INDEX_FILES} files");
+pub const THE_REVIEW_INDEX_EXCEEDS_THE_LIMIT_OF_FILES: UiMessage = UiMessage::new("domain.the_review_index_exceeds_the_limit_of_files", "提交快照索引文件数超过 {MAX_INDEX_FILES} 个", "The commit snapshot index exceeds the limit of {MAX_INDEX_FILES} files");
 
-pub const THE_REVIEW_INDEX_FOR_THIS_COMMIT_IS_BEING_BUILT_RETRY_LATER: UiMessage = UiMessage::new("domain.the_review_index_for_this_commit_is_being_built_retry_later", "该提交的评审索引正在构建，请稍后重试", "The review index for this commit is being built; retry later");
+pub const THE_REVIEW_INDEX_FOR_THIS_COMMIT_IS_BEING_BUILT_RETRY_LATER: UiMessage = UiMessage::new("domain.the_review_index_for_this_commit_is_being_built_retry_later", "该提交的快照索引正在构建，请稍后重试", "The snapshot index for this commit is being built; retry later");
 
 pub const FAILED_TO_START_THE_INDEX_QUERY: UiMessage = UiMessage::new("domain.failed_to_start_the_index_query", "开启索引查询失败：{error}", "Failed to start the index query: {error}");
 
@@ -1788,3 +1806,22 @@ pub const FAILED_TO_CREATE_THE_INDEX_DATABASE: UiMessage = UiMessage::new("domai
 
 pub const COVERAGE_NON_UTF8_PATH: UiMessage = UiMessage::new("domain.coverage_non_utf8_path", "非 UTF-8 路径", "Non-UTF-8 path");
 pub const COVERAGE_FILTERED_SNAPSHOT_ENTRY: UiMessage = UiMessage::new("domain.coverage_filtered_snapshot_entry", "目录或产物过滤、符号链接、子模块", "Filtered directory or artifact, symbolic link, or submodule");
+
+pub const WIKI_EMPTY_REPOSITORY: UiMessage = UiMessage::new("domain.wiki.empty_repository", "当前仓库尚无提交，无法生成 Code Wiki", "This repository has no commits yet; cannot generate Code Wiki");
+pub const WIKI_DATA_DIR_UNAVAILABLE: UiMessage = UiMessage::new("domain.wiki.data_dir_unavailable", "应用数据目录不可用，无法存取 Code Wiki 数据", "Application data directory is unavailable; cannot access Code Wiki data");
+pub const WIKI_DIR_CREATE_FAILED: UiMessage = UiMessage::new("domain.wiki.dir_create_failed", "创建 Code Wiki 数据目录失败：{error}", "Failed to create the Code Wiki data directory: {error}");
+pub const WIKI_DB_OPEN_FAILED: UiMessage = UiMessage::new("domain.wiki.db_open_failed", "打开 Code Wiki 数据库失败：{error}", "Failed to open the Code Wiki database: {error}");
+pub const WIKI_DB_QUERY_FAILED: UiMessage = UiMessage::new("domain.wiki.db_query_failed", "读写 Code Wiki 数据库失败：{error}", "Failed to read or write the Code Wiki database: {error}");
+pub const WIKI_DB_REPO_MISMATCH: UiMessage = UiMessage::new("domain.wiki.db_repo_mismatch", "Code Wiki 数据库记录的仓库路径与当前仓库不匹配（已阻止跨仓库误读）", "Code Wiki database repository path does not match the current repository (blocked to prevent hash collision)");
+pub const WIKI_LOCK_OPEN_FAILED: UiMessage = UiMessage::new("domain.wiki.lock_open_failed", "无法打开 Code Wiki 进程锁：{error}", "Failed to open the Code Wiki process lock: {error}");
+pub const WIKI_LOCK_BUSY: UiMessage = UiMessage::new("domain.wiki.lock_busy", "该仓库的 Code Wiki 正在由另一任务或实例写入，请稍后重试", "Code Wiki for this repository is currently being updated by another task or instance; retry later");
+pub const WIKI_SNAPSHOT_UNAVAILABLE: UiMessage = UiMessage::new("domain.wiki.snapshot_unavailable", "当前提交的代码快照索引尚不可用：{error}", "Commit snapshot index is unavailable: {error}");
+pub const WIKI_SENSITIVE_FILE_BLOCKED: UiMessage = UiMessage::new("domain.wiki.sensitive_file_blocked", "已拒绝读取敏感路径 {path}", "Blocked reading sensitive path {path}");
+pub const WIKI_BASE_COMMIT_UNAVAILABLE: UiMessage = UiMessage::new("domain.wiki.base_commit_unavailable", "文档基准提交 {commit} 已不可达，请完全重写", "Baseline commit {commit} is no longer reachable; please perform a full rewrite");
+pub const WIKI_SYMBOL_NOT_FOUND: UiMessage = UiMessage::new("domain.wiki.symbol_not_found", "在当前代码快照中未找到符号 {name}", "Symbol {name} was not found in the current code snapshot");
+pub const WIKI_WORKSPACE_CHANGED: UiMessage = UiMessage::new("domain.wiki.workspace_changed", "分支、提交或 Wiki 数据已发生变化，请刷新后重试。", "The branch, commit, or Wiki data has changed. Refresh and try again.");
+pub const WIKI_CANCELLED: UiMessage = UiMessage::new("domain.wiki.cancelled", "Code Wiki 任务已取消", "Code Wiki task was cancelled");
+pub const WIKI_OUTLINE_PARSE_FAILED: UiMessage = UiMessage::new("domain.wiki.outline_parse_failed", "解析 Wiki 目录大纲失败：{error}", "Failed to parse Wiki outline: {error}");
+pub const WIKI_AI_NOT_CONFIGURED: UiMessage = UiMessage::new("domain.wiki.ai_not_configured", "尚未配置可用的 AI 连接，请先前往「设置 → AI 设置」完成配置", "AI connection is not configured; configure it under Settings → AI Settings first");
+pub const WIKI_EXPORT_EMPTY: UiMessage = UiMessage::new("domain.wiki.export_empty", "当前尚无已生成的 Wiki 页面可供导出", "No generated Wiki pages are available to export yet");
+pub const WIKI_EXPORT_IO_FAILED: UiMessage = UiMessage::new("domain.wiki.export_io_failed", "导出离线 Markdown 目录失败：{error}", "Failed to export offline Markdown directory: {error}");

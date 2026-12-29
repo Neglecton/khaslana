@@ -6,6 +6,10 @@ pub const REPOSITORIES: UiMessage = UiMessage::new("views.code_palette_view.repo
 pub const PROJECT_REPOSITORY_REPO: UiMessage = UiMessage::new("views.code_palette_view.project_repository_repo", "项目 repository repo", "Project repository repo");
 pub const WORKFLOWS: UiMessage = UiMessage::new("views.code_palette_view.workflows", "工作流", "Workflows");
 pub const TEMPLATE_WORKFLOW_TEMPLATE: UiMessage = UiMessage::new("views.code_palette_view.template_workflow_template", "模板 workflow template", "Template workflow template");
+pub const WIKI_PAGES: UiMessage = UiMessage::new("views.code_palette_view.wiki_pages", "Wiki 文档", "Wiki docs");
+pub const WIKI_PAGE_KEYWORDS: UiMessage = UiMessage::new("views.code_palette_view.wiki_page_keywords", "wiki 文档 模块 架构 docs module", "wiki docs module architecture");
+pub const WIKI_SYMBOLS: UiMessage = UiMessage::new("views.code_palette_view.wiki_symbols", "代码符号", "Code symbols");
+pub const WIKI_SYMBOL_KEYWORDS: UiMessage = UiMessage::new("views.code_palette_view.wiki_symbol_keywords", "类 方法 函数 符号 struct fn class method symbol", "class method function struct trait symbol");
 pub const AN_OPERATION_IS_IN_PROGRESS_CANNOT_SWITCH_REPOSITORIES: UiMessage = UiMessage::new("views.code_palette_view.an_operation_is_in_progress_cannot_switch_repositories", "当前操作进行中，暂不可切换仓库", "An operation is in progress. Cannot switch repositories.");
 pub const AN_OPERATION_IS_IN_PROGRESS_CANNOT_OPEN_ANOTHER_REPOSITORY: UiMessage = UiMessage::new("views.code_palette_view.an_operation_is_in_progress_cannot_open_another_repository", "当前操作进行中，暂不可打开其他仓库", "An operation is in progress. Cannot open another repository.");
 pub const CURRENT_HEAD: UiMessage = UiMessage::new("views.code_palette_view.current_head", "当前 HEAD", "Current HEAD");
@@ -24,6 +28,10 @@ const ALL_MESSAGES: &[UiMessage] = &[
     PROJECT_REPOSITORY_REPO,
     WORKFLOWS,
     TEMPLATE_WORKFLOW_TEMPLATE,
+    WIKI_PAGES,
+    WIKI_PAGE_KEYWORDS,
+    WIKI_SYMBOLS,
+    WIKI_SYMBOL_KEYWORDS,
     AN_OPERATION_IS_IN_PROGRESS_CANNOT_SWITCH_REPOSITORIES,
     AN_OPERATION_IS_IN_PROGRESS_CANNOT_OPEN_ANOTHER_REPOSITORY,
     CURRENT_HEAD,

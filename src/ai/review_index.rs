@@ -21,26 +21,26 @@ pub(super) struct ReviewIndex {
     commit: String,
     db_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    // 工具调用之间可能有多轮网络等待，直到整个评审结束才交还快照。
+    snapshot_guard: Option<code_index::CommitSnapshotGuard>,
 }
 
 impl ReviewIndex {
     pub fn new(root: PathBuf, commit: String) -> Self {
-        Self {
-            root,
-            commit,
-            db_path: None,
-            data_dir: None,
-        }
+        Self::with_data_dir(root, commit, crate::storage::active_data_dir())
+    }
+
+    fn with_data_dir(root: PathBuf, commit: String, data_dir: Option<PathBuf>) -> Self {
+        let existing = data_dir.as_deref().and_then(|data| {
+            code_index::existing_commit_snapshot(data, &root, &commit)
+        });
+        let (db_path, snapshot_guard) = existing.unzip();
+        Self { root, commit, db_path, data_dir, snapshot_guard }
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(root: PathBuf, commit: String, data_dir: PathBuf) -> Self {
-        Self {
-            root,
-            commit,
-            db_path: None,
-            data_dir: Some(data_dir),
-        }
+        Self::with_data_dir(root, commit, Some(data_dir))
     }
 
     fn ensure(&mut self, cancelled: &AtomicBool, language: Language) -> Result<PathBuf> {
@@ -60,6 +60,9 @@ impl ReviewIndex {
                 path
             }
         };
+        if self.snapshot_guard.is_none() {
+            self.snapshot_guard = Some(code_index::guard_commit_snapshot(&path)?);
+        }
         if !code_index::ensure_commit_index(&self.root, &self.commit, &path, cancelled)? {
             return Err(GitError::Message(localized(language, "评审已取消", "Review cancelled").into()));
         }

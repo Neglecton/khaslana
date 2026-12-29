@@ -30,6 +30,7 @@ pub(crate) struct CodeSearchPaletteState {
     query: String,
     scope: SearchScope,
     repositories: Option<repositories::RepositorySearchCatalog>,
+    wiki_symbols: catalog::WikiSymbolCache,
     catalog_changed: bool,
     /// 最近仓库缓存：开关关闭时生成仓库级切换条目（打开与输入/范围变化时刷新）。
     recent: Vec<(PathBuf, i64)>,
@@ -56,6 +57,7 @@ impl RepositoryView {
             query: self.code_palette_search.value.clone(),
             scope: SearchScope::default(),
             repositories: None,
+            wiki_symbols: catalog::WikiSymbolCache::default(),
             catalog_changed: false,
             recent: self.storage.load_recent_repos().unwrap_or_default(),
         });
@@ -86,7 +88,7 @@ impl RepositoryView {
         }
     }
 
-    fn app_search_entries(&self) -> Vec<SearchEntry> {
+    fn app_search_entries(&mut self) -> Vec<SearchEntry> {
         let mut entries = function_entries(
             self.active_tab_id(),
             self.busy,
@@ -138,6 +140,58 @@ impl RepositoryView {
                     khaslana::ui_i18n::text(messages::TEMPLATE_WORKFLOW_TEMPLATE),
                     SearchTarget::Workflow(tab_id, template.path.clone()),
                 ));
+            }
+            // 当前仓库 Code Wiki 章节（已加载正文优先；尚未切入 Wiki Tab 时回退轻量预载目录，0 Token 瞬时检索）。
+            if !self.wiki.pages.is_empty() {
+                for page in &self.wiki.pages {
+                    entries.push(SearchEntry::new(
+                        page.title.clone(),
+                        if page.summary.trim().is_empty() {
+                            page.slug.clone()
+                        } else {
+                            page.summary.clone()
+                        },
+                        khaslana::ui_i18n::text(messages::WIKI_PAGES),
+                        khaslana::ui_i18n::text(messages::WIKI_PAGE_KEYWORDS),
+                        SearchTarget::WikiPage(tab_id, page.slug.clone()),
+                    ));
+                }
+            } else {
+                for page in &self.wiki.catalog_pages {
+                    entries.push(SearchEntry::new(
+                        page.title.clone(),
+                        if page.summary.trim().is_empty() {
+                            page.slug.clone()
+                        } else {
+                            page.summary.clone()
+                        },
+                        khaslana::ui_i18n::text(messages::WIKI_PAGES),
+                        khaslana::ui_i18n::text(messages::WIKI_PAGE_KEYWORDS),
+                        SearchTarget::WikiPage(tab_id, page.slug.clone()),
+                    ));
+                }
+            }
+            if let Some(palette) = self.code_search_palette.as_mut()
+                && let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id)
+            {
+                let tree = &tab.wiki.symbol_tree;
+                let hits = palette.wiki_symbols.matches(
+                    tab_id,
+                    tab.wiki.symbol_tree_generation,
+                    &self.code_palette_search.value,
+                    tree,
+                );
+                for &(group_index, symbol_index) in hits {
+                    let group = &tree[group_index];
+                    let sym = &group.symbols[symbol_index];
+                    entries.push(SearchEntry::new(
+                        sym.name.clone(),
+                        format!("{} · {}:{}", sym.label, group.file_path, sym.start_line),
+                        khaslana::ui_i18n::text(messages::WIKI_SYMBOLS),
+                        khaslana::ui_i18n::text(messages::WIKI_SYMBOL_KEYWORDS),
+                        SearchTarget::WikiSymbol(tab_id, sym.qualified_name.clone()),
+                    ));
+                }
             }
         }
         // 关闭态：最近未打开仓库只生成仓库级切换条目，不扫描分支、不深入；
@@ -283,6 +337,19 @@ impl RepositoryView {
                         self.activate_tab(tab_id);
                         self.set_main_mode(MainMode::Workflow);
                         self.load_workflow_file(path, cx);
+                    }
+                    SearchTarget::WikiPage(tab_id, slug) => {
+                        self.activate_tab(tab_id);
+                        self.set_main_mode(MainMode::Wiki);
+                        self.wiki_open_module_page(slug, true);
+                        if !self.wiki.loaded {
+                            self.ensure_wiki_loaded();
+                        }
+                    }
+                    SearchTarget::WikiSymbol(tab_id, qualified_name) => {
+                        self.activate_tab(tab_id);
+                        self.set_main_mode(MainMode::Wiki);
+                        self.wiki_open_symbol_lens(qualified_name, true);
                     }
                     SearchTarget::OpenRepository => self.browse_open(),
                     SearchTarget::CloneRepository => self.open_clone_dialog(window, cx),
