@@ -8,8 +8,8 @@ fn current_version_is_valid_semver() {
     let v = current_version();
     assert_eq!(v.major, 3);
     assert_eq!(v.minor, 0);
-    assert_eq!(v.patch, 2);
-    assert!(v.pre.is_empty());
+    assert_eq!(v.patch, 3);
+    assert_eq!(v.pre.as_str(), "beta.1");
 }
 
 #[test]
