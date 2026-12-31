@@ -254,6 +254,20 @@ theme_tokens! {
     141: CODE_SEARCH_MATCH_BG => 0xF59E0B44, 0xF59E0B55;
     142: CODE_SEARCH_CURRENT_BG => 0xF59E0B99, 0xF59E0BA8;
     143: CODE_SEARCH_CURRENT_BORDER => 0xD97706, 0xFBBF24;
+
+    // ── Code Wiki 组合方案语义色（Nuxt 导轨/键帽 + Cursor AI 阶段胶囊）──
+    // 全为 6 位无 alpha 值，由 rgb() 解析；浅/深配对保证文字对比度 >= 4.5:1。
+    150: WIKI_KBD_BG => 0xF1F3F6, 0x222630;
+    151: WIKI_KBD_BORDER => 0xD5DAE2, 0x393E4B;
+    152: WIKI_TOC_RAIL => 0xE2E6EE, 0x2C313C;
+    153: WIKI_STAGE_THINKING_BG => 0xFDEEE6, 0x3A271E;
+    154: WIKI_STAGE_THINKING_FG => 0x9A3E15, 0xF4B598;
+    155: WIKI_STAGE_READ_BG => 0xE9F2FD, 0x1D2E42;
+    156: WIKI_STAGE_READ_FG => 0x1D4ED8, 0x93C5FD;
+    157: WIKI_STAGE_GREP_BG => 0xE6F6EE, 0x183427;
+    158: WIKI_STAGE_GREP_FG => 0x116B4A, 0x7CE3B4;
+    159: WIKI_STAGE_EDIT_BG => 0xF1ECFD, 0x2C2343;
+    160: WIKI_STAGE_EDIT_FG => 0x6D28D9, 0xC4B5FD;
 }
 
 // ── 主色族 token（受 accent 预设动态控制）─────────────────
@@ -983,5 +997,35 @@ mod tests {
             }
         }
         set_active_accent(0);
+    }
+
+    /// Code Wiki 组合方案新增的键帽、导轨与 4 组 AI 阶段胶囊色必须为 6 位无 alpha 值，
+    /// 且每组阶段胶囊在浅/深主题下均满足 WCAG AA (>= 4.5:1) 可读性对比度。
+    #[test]
+    fn wiki_design_tokens_meet_contrast_and_rgb_bounds() {
+        for token in [WIKI_KBD_BG, WIKI_KBD_BORDER, WIKI_TOC_RAIL] {
+            let light = resolve_color_for_variant(token, ThemeVariant::Light);
+            let dark = resolve_color_for_variant(token, ThemeVariant::Dark);
+            assert_ne!(light, dark);
+            assert!(light <= 0xFFFFFF && dark <= 0xFFFFFF);
+        }
+        let stage_pairs = [
+            ("thinking", WIKI_STAGE_THINKING_BG, WIKI_STAGE_THINKING_FG),
+            ("read", WIKI_STAGE_READ_BG, WIKI_STAGE_READ_FG),
+            ("grep", WIKI_STAGE_GREP_BG, WIKI_STAGE_GREP_FG),
+            ("edit", WIKI_STAGE_EDIT_BG, WIKI_STAGE_EDIT_FG),
+        ];
+        for (name, bg_token, fg_token) in stage_pairs {
+            for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
+                let bg = resolve_color_for_variant(bg_token, variant);
+                let fg = resolve_color_for_variant(fg_token, variant);
+                assert!(bg <= 0xFFFFFF && fg <= 0xFFFFFF);
+                let ratio = contrast_ratio(bg, fg);
+                assert!(
+                    ratio >= 4.5,
+                    "Wiki stage {name} ({variant:?}) 对比度不足：{ratio:.2}:1 (bg={bg:#06x}, fg={fg:#06x})"
+                );
+            }
+        }
     }
 }

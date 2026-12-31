@@ -1,6 +1,7 @@
 //! Code Wiki 视图独立的双语语义消息资源；用户数据仅通过具名参数传入。
 use khaslana::ui_i18n::UiMessage;
 
+pub const RECHECK_INDEX: UiMessage = UiMessage::new("views.wiki_view.recheck_index", "重新检查代码索引", "Check the code index again");
 pub const TITLE: UiMessage = UiMessage::new("views.wiki_view.title", "Code Wiki", "Code Wiki");
 pub const OPEN_REPO_FIRST: UiMessage = UiMessage::new(
     "views.wiki_view.open_repo_first",
@@ -12,12 +13,9 @@ pub const SEARCH_PLACEHOLDER: UiMessage = UiMessage::new(
     "搜 Wiki 章节、类名、方法或文件…",
     "Search Wiki pages, classes, methods, or files…",
 );
-pub const TAB_OUTLINE: UiMessage = UiMessage::new("views.wiki_view.tab_outline", "架构目录", "Outline");
-pub const TAB_SYMBOLS: UiMessage = UiMessage::new("views.wiki_view.tab_symbols", "类与方法", "Symbols");
-pub const NARROW_TAB_NAV: UiMessage = UiMessage::new("views.wiki_view.narrow_tab_nav", "目录 / 符号", "Nav");
+pub const NARROW_TAB_NAV: UiMessage = UiMessage::new("views.wiki_view.narrow_tab_nav", "导航", "Navigation");
 pub const NARROW_TAB_DOC: UiMessage = UiMessage::new("views.wiki_view.narrow_tab_doc", "文档", "Doc");
 pub const FILTER_ALL: UiMessage = UiMessage::new("views.wiki_view.filter_all", "全部", "All");
-pub const FILTER_STALE: UiMessage = UiMessage::new("views.wiki_view.filter_stale", "仅看过期 ({count})", "Stale ({count})");
 
 pub const LOADING_INDEX_AND_CLUSTER: UiMessage = UiMessage::new(
     "views.wiki_view.loading_index_and_cluster",
@@ -29,16 +27,42 @@ pub const LOADING_SYMBOL_LENS: UiMessage = UiMessage::new(
     "正在加载符号聚焦视图…",
     "Loading symbol focus view…",
 );
-pub const QUEUED_FOR_INDEX: UiMessage = UiMessage::new(
-    "views.wiki_view.queued_for_index",
-    "正在排队等待代码索引完成…",
-    "Queued while code indexing finishes…",
-);
 pub const QUEUED_FOR_WIKI_POOL: UiMessage = UiMessage::new(
     "views.wiki_view.queued_for_wiki_pool",
-    "正在等待其他仓库的 Wiki 任务完成…",
-    "Waiting for another repository's Wiki task to finish…",
+    "已排队，等待 Wiki 任务开始…",
+    "Queued, waiting for the Wiki task to start…",
 );
+pub const PLAN_RUNNING: UiMessage = UiMessage::new("views.wiki_view.plan_running", "正在核实项目资料并规划知识目录", "Checking project sources and planning the knowledge tree");
+pub const APPLY_RUNNING: UiMessage = UiMessage::new("views.wiki_view.apply_running", "正在校验并应用知识目录", "Validating and applying the knowledge tree");
+pub const SAVE_RUNNING: UiMessage = UiMessage::new("views.wiki_view.save_running", "正在保存目录设置", "Saving directory settings");
+pub const OVERVIEW_RUNNING: UiMessage = UiMessage::new("views.wiki_view.overview_running", "正在生成架构总览", "Generating the architecture overview");
+pub const PAGE_RUNNING: UiMessage = UiMessage::new("views.wiki_view.page_running", "正在生成页面「{title}」", "Generating page “{title}”");
+pub const SYMBOL_RUNNING: UiMessage = UiMessage::new("views.wiki_view.symbol_running", "正在解读符号 {name}", "Explaining symbol {name}");
+pub const FILE_RUNNING: UiMessage = UiMessage::new("views.wiki_view.file_running", "正在解读文件 {path}", "Explaining file {path}");
+pub const JOB_ELAPSED: UiMessage = UiMessage::new("views.wiki_view.job_elapsed", "已用时 {seconds} 秒", "Elapsed {seconds}s");
+pub const JOB_WAITING: UiMessage = UiMessage::new("views.wiki_view.job_waiting", "等待模型响应 · {seconds} 秒", "Waiting for the model · {seconds}s");
+pub const JOB_THINKING: UiMessage = UiMessage::new("views.wiki_view.job_thinking", "AI 正在思考 · 已接收 {chars} 字符 · {seconds} 秒", "AI thinking · {chars} characters · {seconds}s");
+pub const JOB_RECEIVING: UiMessage = UiMessage::new("views.wiki_view.job_receiving", "正在接收正文 · {chars} 字符 · 本次请求 {seconds} 秒", "Receiving text · {chars} characters · {seconds}s this request");
+pub const JOB_RECEIVING_PLAN: UiMessage = UiMessage::new("views.wiki_view.job_receiving_plan", "正在接收模型回复 · {chars} 字符 · {seconds} 秒", "Receiving model response · {chars} characters · {seconds}s");
+pub const JOB_STAGE_QUEUED: UiMessage = UiMessage::new("views.wiki_view.job_stage_queued", "排队中", "Queued");
+pub const JOB_STAGE_WORKING: UiMessage = UiMessage::new("views.wiki_view.job_stage_working", "分析中", "Working");
+pub const JOB_STAGE_WAITING: UiMessage = UiMessage::new("views.wiki_view.job_stage_waiting", "等待响应", "Waiting");
+pub const JOB_STAGE_THINKING: UiMessage = UiMessage::new("views.wiki_view.job_stage_thinking", "思考中", "Thinking");
+pub const JOB_STAGE_RECEIVING: UiMessage = UiMessage::new("views.wiki_view.job_stage_receiving", "接收中", "Receiving");
+pub const JOB_STAGE_CANCELLING: UiMessage = UiMessage::new("views.wiki_view.job_stage_cancelling", "取消中", "Cancelling");
+pub const JOB_OPEN_TARGET: UiMessage = UiMessage::new("views.wiki_view.job_open_target", "查看当前页", "View active page");
+pub const TOOL_QUERY: UiMessage = UiMessage::new("views.wiki_view.tool_query", "最近的工具查询 · {query}", "Latest tool query · {query}");
+pub const RECENT_ACTIVITY_TITLE: UiMessage = UiMessage::new("views.wiki_view.recent_activity_title", "最近查证轨迹", "Recent investigation steps");
+pub const LEFT_TREE_UNPLANNED_TITLE: UiMessage = UiMessage::new("views.wiki_view.left_tree_unplanned_title", "尚未规划知识目录", "Knowledge directory not planned yet");
+pub const LEFT_TREE_UNPLANNED_DESC: UiMessage = UiMessage::new("views.wiki_view.left_tree_unplanned_desc", "可先按目录策略生成预览，确认后再按需撰写各页文档。也可切换到「工程目录」免费浏览代码结构。", "Preview a knowledge directory by strategy first, then generate pages on demand. You can also switch to Project to browse code freely.");
+pub const LEFT_TREE_FILTER_EMPTY: UiMessage = UiMessage::new("views.wiki_view.left_tree_filter_empty", "当前筛选条件下没有匹配页面", "No pages match the current filter");
+pub const LEFT_TREE_CLEAR_FILTER: UiMessage = UiMessage::new("views.wiki_view.left_tree_clear_filter", "清除筛选", "Clear filter");
+pub const PENDING_CANDIDATE_FILES: UiMessage = UiMessage::new("views.wiki_view.pending_candidate_files", "规划关联的参考源码（生成时将逐一核实）：", "Planned candidate source files (verified during generation):");
+pub const PENDING_EMPTY_ACTION_HINT: UiMessage = UiMessage::new("views.wiki_view.pending_empty_action_hint", "此页尚未生成正文，点击下方按钮立即由 AI 查证源码并撰写。", "This page has not been generated yet. Click below to investigate source code and write it with AI.");
+pub const FINALIZING: UiMessage = UiMessage::new("views.wiki_view.finalizing", "正在整理生成结果", "Finalizing results");
+pub const WAITING_FOR_BODY: UiMessage = UiMessage::new("views.wiki_view.waiting_for_body", "正在收集证据或等待模型返回正文。", "Gathering evidence or waiting for the model to return text.");
+pub const SHOWING_PREVIOUS: UiMessage = UiMessage::new("views.wiki_view.showing_previous", "正在收集证据或等待新正文，当前显示上一版。", "Gathering evidence or waiting for new text. The previous version is shown below.");
+pub const STREAMING_TAIL_NOTE: UiMessage = UiMessage::new("views.wiki_view.streaming_tail_note", "仅预览最近收到的正文，保存并校验后可查看全文和跳转。", "Previewing the latest text only. Full text and links will be available after verification and saving.");
 pub const CANCELLING_JOB: UiMessage = UiMessage::new(
     "views.wiki_view.cancelling_job",
     "正在取消当前生成轮次…",
@@ -56,18 +80,18 @@ pub const ONBOARDING_TITLE: UiMessage = UiMessage::new(
 );
 pub const ONBOARDING_WITH_NOTES: UiMessage = UiMessage::new(
     "views.wiki_view.onboarding_with_notes",
-    "确认后将向配置的 AI 服务发送项目摘要和相关源码，生成目录大纲和项目总览。已有的符号解读会保留。",
-    "Confirm to send the project summary and relevant code to your AI service for an outline and overview. Existing symbol notes will be kept.",
+    "已有解读会保留。预览目录后可以按需生成页面。",
+    "Existing notes are preserved. Preview the tree and generate pages as needed.",
 );
 pub const ONBOARDING_DESC: UiMessage = UiMessage::new(
     "views.wiki_view.onboarding_desc",
-    "当前仓库尚未向外部 AI 发送源码。点击确认后将规划 Wiki 目录大纲并自动生成「项目总览」页；其余章节按需点击或手动批量生成。已启用敏感文件拒读（.env* / *.pem / *.key / credentials* 自动跳过）。",
-    "No source code has been sent to external AI yet. Confirm once to plan the Wiki outline and generate the Overview page; remaining pages are generated on demand. Sensitive files (.env* / *.pem / *.key / credentials*) are automatically blocked.",
+    "选择目录策略和分析范围，点击「AI 规划预览」即可使用已配置的模型生成目录草稿。",
+    "Choose a strategy and scope, then select “Preview with AI” to draft a directory using the configured model.",
 );
 pub const ONBOARDING_CTA: UiMessage = UiMessage::new(
     "views.wiki_view.onboarding_cta",
-    "开始生成目录大纲与总览",
-    "Generate Outline & Overview",
+    "规划知识目录",
+    "Plan knowledge tree",
 );
 pub const AI_NOT_CONFIGURED_HINT: UiMessage = UiMessage::new(
     "views.wiki_view.ai_not_configured_hint",
@@ -123,8 +147,8 @@ pub const OUTLINE_DRIFT_BANNER: UiMessage = UiMessage::new(
 );
 pub const LANGUAGE_MISMATCH_BANNER: UiMessage = UiMessage::new(
     "views.wiki_view.language_mismatch_banner",
-    "当前 Wiki 输出语言锁定为 {doc_lang}（与界面语言不同，避免中英混排）；如需切换可重新规划大纲。",
-    "This Wiki is locked to {doc_lang} to avoid mixed languages; replan the outline to switch language.",
+    "此仓库的 Wiki 文档使用 {doc_lang}，切换界面语言不会改写已有文档。",
+    "Wiki documents use {doc_lang}. Changing the interface language keeps existing documents intact.",
 );
 pub const WORKTREE_DIRTY_NOTE: UiMessage = UiMessage::new(
     "views.wiki_view.worktree_dirty_note",
@@ -172,7 +196,6 @@ pub const VERIFIED_SOURCES_TITLE: UiMessage = UiMessage::new(
     "本页源码证据（Verified Sources · 支持键盘跳转）",
     "Verified Sources (Keyboard Accessible)",
 );
-pub const OPEN_SOURCE_BTN: UiMessage = UiMessage::new("views.wiki_view.open_source_btn", "跳至源码", "Open Source");
 pub const TOC_TITLE: UiMessage = UiMessage::new("views.wiki_view.toc_title", "本页目录", "On This Page");
 pub const KEY_SYMBOLS_TITLE: UiMessage = UiMessage::new("views.wiki_view.key_symbols_title", "本页核心符号", "Key Symbols");
 pub const PENDING_SKELETON_HINT: UiMessage = UiMessage::new(
@@ -185,11 +208,15 @@ pub const SYMBOL_OPEN_SOURCE: UiMessage = UiMessage::new("views.wiki_view.symbol
 pub const SYMBOL_AI_DEEP_DIVE: UiMessage = UiMessage::new("views.wiki_view.symbol_ai_deep_dive", "AI 深度解读此符号", "AI Deep Dive");
 pub const SYMBOL_AI_REFRESH: UiMessage = UiMessage::new("views.wiki_view.symbol_ai_refresh", "刷新 AI 解读", "Refresh AI Dive");
 pub const SYMBOL_ZERO_TOKEN_BADGE: UiMessage = UiMessage::new("views.wiki_view.symbol_zero_token_badge", "0 Token 图谱实时视图", "0-Token Graph View");
-pub const SYMBOL_AI_CARD_TITLE: UiMessage = UiMessage::new("views.wiki_view.symbol_ai_card_title", "AI 深度设计解读（本地缓存 · 4 轮紧预算）", "AI Deep Design Note (Cached · 4-Round Budget)");
+pub const SYMBOL_AI_CARD_TITLE: UiMessage = UiMessage::new(
+    "views.wiki_view.symbol_ai_card_title",
+    "AI 深度设计解读（本地缓存 · 下游全链分析）",
+    "AI Deep Design Note (Cached · Full Downstream Dive)",
+);
 pub const SYMBOL_AI_PROMPT_HINT: UiMessage = UiMessage::new(
     "views.wiki_view.symbol_ai_prompt_hint",
-    "想看更深的设计意图与边界约束？按需为此符号生成轻量解读（最多 4 轮工具 / 24K 上下文，结果缓存复用）。",
-    "Need deeper design rationale and invariants? Generate an on-demand micro-note (max 4 tool rounds / 24K context, cached locally).",
+    "可按需解读符号及下游调用，结果缓存在本机。当前上限为 {rounds} 轮、{calls} 次调用、累计 {chars} 个工具结果字符。",
+    "Explore this symbol and its downstream calls. Results are cached locally. Current limits are {rounds} rounds, {calls} calls and {chars} total tool-result characters.",
 );
 pub const SYMBOL_CALL_GRAPH_TITLE: UiMessage = UiMessage::new(
     "views.wiki_view.symbol_call_graph_title",
@@ -206,8 +233,6 @@ pub const SYMBOL_READ_FULL_MODULE: UiMessage = UiMessage::new("views.wiki_view.s
 pub const SYMBOL_NAV_BACK: UiMessage = UiMessage::new("views.wiki_view.symbol_nav_back", "后退", "Back");
 pub const SYMBOL_TREE_EMPTY: UiMessage = UiMessage::new("views.wiki_view.symbol_tree_empty", "当前快照暂无可浏览的 AST 符号", "No AST symbols available in current snapshot");
 
-pub const OMNI_GROUP_SYMBOLS: UiMessage = UiMessage::new("views.wiki_view.omni_group_symbols", "代码类与方法（直达符号聚焦）", "Classes & Methods (Symbol Lens)");
-pub const OMNI_GROUP_PAGES: UiMessage = UiMessage::new("views.wiki_view.omni_group_pages", "Wiki 章节", "Wiki Pages");
 pub const OMNI_GROUP_FILES: UiMessage = UiMessage::new("views.wiki_view.omni_group_files", "源码文件", "Source Files");
 pub const OMNI_SEARCHING: UiMessage = UiMessage::new("views.wiki_view.omni_searching", "正在搜索…", "Searching…");
 pub const OMNI_NO_RESULTS: UiMessage = UiMessage::new("views.wiki_view.omni_no_results", "未找到匹配的符号、章节或文件", "No matching symbols, pages, or files");
@@ -215,16 +240,10 @@ pub const OMNI_NO_RESULTS: UiMessage = UiMessage::new("views.wiki_view.omni_no_r
 pub const DIALOG_BATCH_TITLE: UiMessage = UiMessage::new("views.wiki_view.dialog_batch_title", "确认批量生成 Wiki 页面", "Confirm Batch Wiki Generation");
 pub const DIALOG_BATCH_DESC: UiMessage = UiMessage::new(
     "views.wiki_view.dialog_batch_desc",
-    "将在独立单线程队列中串行生成 {count} 个页面（每页上限 12 轮 / 80K 工具字符）。每完成一页自动落盘，途中取消会保留已完成页面。",
-    "Will serially generate {count} pages on the dedicated Wiki pool (max 12 rounds / 80K tool chars per page). Each page saves on completion; cancelling preserves finished pages.",
+    "将依次生成 {count} 个页面。每页最多 {rounds} 轮、{calls} 次调用、累计 {chars} 个工具结果字符。每完成一页自动保存，取消后保留已完成的页面。",
+    "Generate {count} pages in sequence. Each page allows up to {rounds} rounds, {calls} calls and {chars} total tool-result characters. Completed pages are saved even if you cancel.",
 );
 pub const DIALOG_BATCH_CONFIRM: UiMessage = UiMessage::new("views.wiki_view.dialog_batch_confirm", "开始串行生成", "Start Serial Queue");
-pub const DIALOG_REPLAN_TITLE: UiMessage = UiMessage::new("views.wiki_view.dialog_replan_title", "确认重新规划目录大纲", "Confirm Outline Replanning");
-pub const DIALOG_REPLAN_DESC: UiMessage = UiMessage::new(
-    "views.wiki_view.dialog_replan_desc",
-    "重新规划将基于当前分支最新提交重新聚类，并重置现有目录与已生成页面，确定继续吗？",
-    "Replanning will re-cluster from the current branch HEAD and replace the existing outline and generated pages. Continue?",
-);
 pub const DIALOG_CLEAR_TITLE: UiMessage = UiMessage::new("views.wiki_view.dialog_clear_title", "确认清除本仓库 Wiki 数据", "Confirm Clearing Wiki Data");
 pub const DIALOG_CLEAR_DESC: UiMessage = UiMessage::new(
     "views.wiki_view.dialog_clear_desc",
@@ -236,24 +255,8 @@ pub const DIALOG_CLEAR_CONFIRM: UiMessage = UiMessage::new(
     "确认清除",
     "Clear Data",
 );
-pub const DIALOG_AUTHORIZE_SYMBOL_TITLE: UiMessage = UiMessage::new(
-    "views.wiki_view.dialog_authorize_symbol_title",
-    "确认向外部 AI 发送符号源码",
-    "Confirm Sending Symbol Source to AI",
-);
-pub const DIALOG_AUTHORIZE_SYMBOL_DESC: UiMessage = UiMessage::new(
-    "views.wiki_view.dialog_authorize_symbol_desc",
-    "将为符号 {symbol} 生成轻量深度设计解读（上限 4 轮工具 / 24K 上下文），敏感文件已自动拦截。确认继续吗？",
-    "Will generate a micro design note for {symbol} (max 4 tool rounds / 24K context); sensitive files are automatically blocked. Continue?",
-);
-pub const DIALOG_CONFIRM: UiMessage = UiMessage::new("views.wiki_view.dialog_confirm", "确认", "Confirm");
 pub const DIALOG_CANCEL: UiMessage = UiMessage::new("views.wiki_view.dialog_cancel", "取消", "Cancel");
 
-pub const CLUSTER_FILE_SYM_SHORT: UiMessage = UiMessage::new(
-    "views.wiki_view.cluster_file_sym_short",
-    "{files} 文件 · {symbols} 符号",
-    "{files} files · {symbols} sym",
-);
 pub const CLUSTER_FILE_SYM_FULL: UiMessage = UiMessage::new(
     "views.wiki_view.cluster_file_sym_full",
     "{files} 个文件 · {symbols} 个符号",
@@ -265,11 +268,6 @@ pub const FILE_SYMBOL_COUNT: UiMessage = UiMessage::new(
     "{count} sym",
 );
 
-pub const BATCH_FINISHED_SUMMARY: UiMessage = UiMessage::new(
-    "views.wiki_view.batch_finished_summary",
-    "Wiki 批量任务结束：完成 {done} 页，失败 {failed} 页",
-    "Wiki batch finished: {done} completed, {failed} failed",
-);
 pub const BATCH_PAUSED_FAILURES: UiMessage = UiMessage::new(
     "views.wiki_view.batch_paused_failures",
     "连续失败 {count} 页，已自动暂停剩余队列，请检查模型配额或网络后重试",
@@ -358,22 +356,115 @@ pub const READER_MAXIMIZED_BANNER: UiMessage = UiMessage::new(
     "聚焦阅读模式",
     "Focus reading mode",
 );
+pub const MORE_ACTIONS: UiMessage = UiMessage::new(
+    "views.wiki_view.more_actions",
+    "更多操作",
+    "More actions",
+);
+pub const PAGER_PREV: UiMessage = UiMessage::new(
+    "views.wiki_view.pager_prev",
+    "上一页",
+    "Previous",
+);
+pub const PAGER_NEXT: UiMessage = UiMessage::new(
+    "views.wiki_view.pager_next",
+    "下一页",
+    "Next",
+);
+pub const TRACE_TOGGLE_SHOW: UiMessage = UiMessage::new(
+    "views.wiki_view.trace_toggle_show",
+    "展开查证轨迹 ({count})",
+    "Show trace ({count})",
+);
+pub const TRACE_TOGGLE_HIDE: UiMessage = UiMessage::new(
+    "views.wiki_view.trace_toggle_hide",
+    "收起查证轨迹",
+    "Hide trace",
+);
+pub const STAGE_ACTION_READ: UiMessage = UiMessage::new(
+    "views.wiki_view.stage_action_read",
+    "读取",
+    "READ",
+);
+pub const STAGE_ACTION_GREP: UiMessage = UiMessage::new(
+    "views.wiki_view.stage_action_grep",
+    "检索",
+    "GREP",
+);
+pub const STAGE_ACTION_SYMBOL: UiMessage = UiMessage::new(
+    "views.wiki_view.stage_action_symbol",
+    "符号",
+    "SYM",
+);
+pub const STAGE_ACTION_TREE: UiMessage = UiMessage::new(
+    "views.wiki_view.stage_action_tree",
+    "结构",
+    "TREE",
+);
+pub const STAGE_ACTION_TOOL: UiMessage = UiMessage::new(
+    "views.wiki_view.stage_action_tool",
+    "查证",
+    "TOOL",
+);
+pub const BREADCRUMB_ROOT: UiMessage = UiMessage::new(
+    "views.wiki_view.breadcrumb_root",
+    "知识目录",
+    "Knowledge",
+);
+pub const SEARCH_SHORTCUT_HINT: UiMessage = UiMessage::new(
+    "views.wiki_view.search_shortcut_hint",
+    "支持全局快捷检索（Ctrl+P）",
+    "Quick search available via Ctrl+P",
+);
+pub const SOURCES_COUNT_BADGE: UiMessage = UiMessage::new(
+    "views.wiki_view.sources_count_badge",
+    "{count} 处引用",
+    "{count} sources",
+);
 
 #[cfg(test)]
 const ALL_MESSAGES: &[UiMessage] = &[
     TITLE,
+    RECHECK_INDEX,
     OPEN_REPO_FIRST,
     SEARCH_PLACEHOLDER,
-    TAB_OUTLINE,
-    TAB_SYMBOLS,
     NARROW_TAB_NAV,
     NARROW_TAB_DOC,
     FILTER_ALL,
-    FILTER_STALE,
     LOADING_INDEX_AND_CLUSTER,
     LOADING_SYMBOL_LENS,
-    QUEUED_FOR_INDEX,
     QUEUED_FOR_WIKI_POOL,
+    PLAN_RUNNING,
+    APPLY_RUNNING,
+    SAVE_RUNNING,
+    OVERVIEW_RUNNING,
+    PAGE_RUNNING,
+    SYMBOL_RUNNING,
+    FILE_RUNNING,
+    JOB_ELAPSED,
+    JOB_WAITING,
+    JOB_THINKING,
+    JOB_RECEIVING,
+    JOB_RECEIVING_PLAN,
+    JOB_STAGE_QUEUED,
+    JOB_STAGE_WORKING,
+    JOB_STAGE_WAITING,
+    JOB_STAGE_THINKING,
+    JOB_STAGE_RECEIVING,
+    JOB_STAGE_CANCELLING,
+    JOB_OPEN_TARGET,
+    TOOL_QUERY,
+    RECENT_ACTIVITY_TITLE,
+    LEFT_TREE_UNPLANNED_TITLE,
+    LEFT_TREE_UNPLANNED_DESC,
+    LEFT_TREE_FILTER_EMPTY,
+    LEFT_TREE_CLEAR_FILTER,
+    PENDING_CANDIDATE_FILES,
+    PENDING_EMPTY_ACTION_HINT,
+    FINALIZING,
+    WAITING_FOR_BODY,
+    SHOWING_PREVIOUS,
+    STREAMING_TAIL_NOTE,
     CANCELLING_JOB,
     ONBOARDING_BADGE,
     ONBOARDING_TITLE,
@@ -418,7 +509,6 @@ const ALL_MESSAGES: &[UiMessage] = &[
     DEPS_INBOUND,
     DEPS_OUTBOUND,
     VERIFIED_SOURCES_TITLE,
-    OPEN_SOURCE_BTN,
     TOC_TITLE,
     KEY_SYMBOLS_TITLE,
     PENDING_SKELETON_HINT,
@@ -438,27 +528,18 @@ const ALL_MESSAGES: &[UiMessage] = &[
     SYMBOL_READ_FULL_MODULE,
     SYMBOL_NAV_BACK,
     SYMBOL_TREE_EMPTY,
-    OMNI_GROUP_SYMBOLS,
-    OMNI_GROUP_PAGES,
     OMNI_GROUP_FILES,
     OMNI_SEARCHING,
     OMNI_NO_RESULTS,
     DIALOG_BATCH_TITLE,
     DIALOG_BATCH_DESC,
     DIALOG_BATCH_CONFIRM,
-    DIALOG_REPLAN_TITLE,
-    DIALOG_REPLAN_DESC,
     DIALOG_CLEAR_TITLE,
     DIALOG_CLEAR_DESC,
     DIALOG_CLEAR_CONFIRM,
-    DIALOG_AUTHORIZE_SYMBOL_TITLE,
-    DIALOG_AUTHORIZE_SYMBOL_DESC,
-    DIALOG_CONFIRM,
     DIALOG_CANCEL,
-    CLUSTER_FILE_SYM_SHORT,
     CLUSTER_FILE_SYM_FULL,
     FILE_SYMBOL_COUNT,
-    BATCH_FINISHED_SUMMARY,
     BATCH_PAUSED_FAILURES,
     WIKI_CLEARED_TOAST,
     QUEUE_PROGRESS_TEXT,
@@ -477,6 +558,19 @@ const ALL_MESSAGES: &[UiMessage] = &[
     READER_MAXIMIZE,
     READER_RESTORE,
     READER_MAXIMIZED_BANNER,
+    MORE_ACTIONS,
+    PAGER_PREV,
+    PAGER_NEXT,
+    TRACE_TOGGLE_SHOW,
+    TRACE_TOGGLE_HIDE,
+    STAGE_ACTION_READ,
+    STAGE_ACTION_GREP,
+    STAGE_ACTION_SYMBOL,
+    STAGE_ACTION_TREE,
+    STAGE_ACTION_TOOL,
+    BREADCRUMB_ROOT,
+    SEARCH_SHORTCUT_HINT,
+    SOURCES_COUNT_BADGE,
 ];
 
 #[cfg(test)]

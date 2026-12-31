@@ -208,14 +208,25 @@ fn all_protocols_plain_http_nonstream_and_stream() {
                 + &event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}))
                 + &event("message_stop", json!({"type":"message_stop"})),
         };
-        fixture(vec![(200, json_response.to_string(), false), (200, stream, true)], |base| {
-            let client = ChatClient::new(AiProviderSettings { base_url: base, ..settings(api) }, None);
+        let requests = fixture(vec![(200, json_response.to_string(), false), (200, stream, true)], |base| {
+            let client = ChatClient::new(AiProviderSettings {
+                api_type: api, base_url: base, model: "fixture-model".into(), api_key: "fixture-key".into(),
+                ..Default::default()
+            }, None);
             let messages = vec![ChatMessage { role: crate::ai::prompt::ChatRole::User, content: "输入".into() }];
             assert_eq!(client.request(&messages).unwrap().content, "正文");
             let mut deltas = vec![];
             assert_eq!(client.request_stream(&messages, &mut |d| deltas.push(d)).unwrap().content, "正文");
             assert!(deltas.iter().any(|d| matches!(d, StreamDelta::Content(s) if s == "正文")));
         });
+        let (key, other) = match api {
+            AiApiType::Responses => ("max_output_tokens", "max_tokens"),
+            AiApiType::ChatCompletions | AiApiType::AnthropicMessages => ("max_tokens", "max_output_tokens"),
+        };
+        for (_, body) in requests {
+            assert_eq!(body[key], 1_000_000, "{api:?}");
+            assert!(body.get(other).is_none(), "{api:?}");
+        }
     }
 }
 

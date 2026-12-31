@@ -189,8 +189,53 @@ fn localized_field_needs_rebind(
 }
 
 impl KitField {
-    fn value(&self, cx: &App) -> SharedString {
+    pub(crate) fn value(&self, cx: &App) -> SharedString {
         self.input.value(cx)
+    }
+
+    /// 局部表单按业务键持有宿主。恢复默认或放弃草稿时连同真值一起丢弃订阅，
+    /// 切换任务或语言则复用实体，不把未上屏的 IME 内容回填成旧值。
+    pub(crate) fn for_settings(
+        field: &mut crate::TextFieldState,
+        multiline: bool,
+        window: &mut Window,
+        cx: &mut Context<RepositoryView>,
+        on_event: impl Fn(&mut RepositoryView, &InputEvent, &mut Window, &mut Context<RepositoryView>) + 'static,
+    ) -> Self {
+        let (input, subscription) = if multiline {
+            let state = cx.new(|cx| TextareaState::new(window, cx));
+            let sub = cx.subscribe_in(&state, window, move |view, _, event, window, cx| {
+                on_event(view, event, window, cx);
+            });
+            (KitFieldInput::Multi(state), sub)
+        } else {
+            let state = cx.new(|cx| InputState::new(window, cx));
+            let sub = cx.subscribe_in(&state, window, move |view, _, event, window, cx| {
+                on_event(view, event, window, cx);
+            });
+            (KitFieldInput::Single(state), sub)
+        };
+        field.focus = input.focus_handle(cx);
+        let host = Self {
+            input,
+            identity: KitFieldIdentity { uid: field.uid, placeholder: field.displayed_placeholder() },
+            _subscriptions: vec![subscription],
+        };
+        host.set_value(field.value.clone(), field.caret, window, cx);
+        host
+    }
+
+    pub(crate) fn composing(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.input.has_ime_composition(window, cx)
+    }
+
+    pub(crate) fn render_settings(&self, label: &'static str, blocked: bool) -> AnyElement {
+        match &self.input {
+            KitFieldInput::Single(state) => Input::new(state).aria_label(label).disabled(blocked)
+                .h(px(KIT_INPUT_HEIGHT)).text_size(px(ui_theme::TYPE_BODY)).into_any_element(),
+            KitFieldInput::Multi(state) => Textarea::new(state).aria_label(label).disabled(blocked)
+                .h(px(144.0)).text_size(px(ui_theme::TYPE_BODY)).into_any_element(),
+        }
     }
 
     /// 程序回填。Kit 侧不会因此发 `Change`，不会回流到表单真值。
@@ -295,6 +340,7 @@ impl RepositoryView {
         }
         self.reconcile_dynamic_kit_fields(window, cx);
         self.ensure_ai_api_type_select(window, cx);
+        self.ensure_wiki_settings_fields(window, cx);
         self.ensure_language_selects(window, cx);
         self.ensure_git_config_selects(window, cx);
     }
@@ -538,7 +584,8 @@ impl RepositoryView {
 
     /// 当前输入是否由组件独占键盘（普通 Kit 字段或冲突专用编辑器）。
     pub(crate) fn kit_field_focused(&self, window: &Window, cx: &App) -> bool {
-        self.focused_kit_field(window, cx).is_some()
+        self.focused_kit_field(window, cx).is_some() || self.wiki_settings_field_focused(window)
+            || self.wiki_knowledge_field_focused(window)
     }
 
     /// 返回组件输入的业务字段，供跨字段提交复用；冲突编辑器不走普通字段写回。
@@ -622,7 +669,7 @@ where
         entity,
         window,
         move |this, _entity, event: &InputEvent, window, cx| {
-            let InputEvent::PressEnter { .. } = event else {
+            let InputEvent::PressEnter { shift, .. } = event else {
                 return;
             };
             if !kit_press_enter_submits(multiline) {
@@ -658,7 +705,12 @@ where
             {
                 return;
             }
-            if !this.submit_workflow_document_field(id, cx) {
+            // Wiki 反向查找和普通回车都由同一次 Kit 提交分发，避免两个方向各跳一次。
+            if id == FieldId::WikiFind && *shift {
+                if this.main_mode == crate::MainMode::Wiki && this.active_dialog.is_none() {
+                    this.navigate_wiki_find(false);
+                }
+            } else if !this.submit_workflow_document_field(id, cx) {
                 this.submit_focused_field(id, cx);
             }
             cx.notify();

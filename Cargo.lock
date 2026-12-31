@@ -4155,6 +4155,7 @@ dependencies = [
  "percent-encoding",
  "pollster 0.4.0",
  "pulldown-cmark",
+ "quick-xml",
  "rand_core 0.6.4",
  "raw-window-handle",
  "rayon",

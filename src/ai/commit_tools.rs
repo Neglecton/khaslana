@@ -1,6 +1,6 @@
 //! 面向固定 Commit 的共享只读代码与快照索引工具集（Code Wiki 与 AI 评审共用）。
 //!
-//! 仅包含严格绑定目标 `commit_oid` 的 7 个只读工具：
+//! 默认包含严格绑定目标 `commit_oid` 的 7 个只读工具。Wiki 注入授权策略后使用受控查询：
 //! `read_lines`、`get_file_tree`、`search_code`、
 //! `search_symbols`、`get_symbol_detail`、`trace_path`、`check_index_coverage`。
 //! 明确排除依赖工作区/比较模式的 `get_blame`、`get_file_history`、`read_diff`。
@@ -21,10 +21,13 @@ use crate::language::Language;
 use crate::types::{DiffEncodingChoice, GitError, Result};
 use crate::wiki::is_sensitive_path;
 
-const READ_LINES_MAX_LINES: usize = 400;
+const READ_LINES_MAX_LINES: usize = 800;
 const READ_LINES_MAX_BYTES: u64 = 1024 * 1024;
-const FILE_TREE_MAX_ENTRIES: usize = 300;
-const SEARCH_MAX_HITS: usize = 50;
+const FILE_TREE_MAX_ENTRIES: usize = 500;
+const SEARCH_MAX_HITS: usize = 100;
+const SYMBOL_DETAIL_MAX_SOURCE_LINES: usize = 400;
+const SYMBOL_DETAIL_MAX_CALLERS: usize = 20;
+const SYMBOL_DETAIL_MAX_CALLEES: usize = 40;
 
 /// Commit 只读工具集配置。
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +47,10 @@ pub struct CommitReadOnlyTools {
     config: CommitToolsConfig,
     index_disabled: bool,
     snapshot_guard: Option<code_index::CommitSnapshotGuard>,
+    wiki_generation: Option<String>,
+    wiki_policy: Option<crate::wiki::access::WikiAccessPolicy>,
+    wiki_language: Language,
+    planning: Option<crate::wiki::access::Planning>,
 }
 
 #[derive(Deserialize)]
@@ -81,15 +88,45 @@ impl CommitReadOnlyTools {
             config,
             index_disabled: false,
             snapshot_guard: None,
+            wiki_generation: None,
+            wiki_policy: None,
+            wiki_language: Language::default(),
+            planning: None,
         }
+    }
+
+    pub(crate) fn set_wiki_result_limit(&mut self, limit: usize) {
+        self.config.max_result_chars = limit;
+    }
+
+    pub fn set_wiki_policy(&mut self, policy: crate::wiki::access::WikiAccessPolicy) {
+        self.wiki_policy = Some(policy);
+        if self.planning.is_some() {
+            self.planning = Some(Default::default());
+        }
+        self.wiki_generation = None;
+        self.snapshot_guard = None;
+        self.index_disabled |= self.db_path.is_none();
+    }
+
+    /// 规划沿用 Wiki 的授权和语言，返回与实际分发白名单一致的专用声明。
+    pub(crate) fn configure_planning(&mut self) -> Vec<ToolSchema> {
+        self.planning.get_or_insert_with(Default::default);
+        self.index_disabled |= self.db_path.is_none();
+        crate::wiki::access::Planning::schemas(self.wiki_language, !self.index_disabled)
     }
 
     /// Wiki 已在任务开始时决定是否降级。未提供快照时，即使模型自行构造索引调用也不能重新建库。
     pub(crate) fn configure_wiki_tools(&mut self, language: Language) -> Vec<ToolSchema> {
+        self.wiki_language = language;
+        if self.planning.is_some() { return self.configure_planning(); }
         self.index_disabled |= self.db_path.is_none();
         let mut tools = Self::tool_schemas(language);
         if self.index_disabled {
             tools.retain(|tool| matches!(tool.name, "read_lines" | "get_file_tree" | "search_code"));
+        }
+        if self.wiki_policy.is_some() {
+            crate::wiki::access::schemas(&mut tools, language);
         }
         tools
     }
@@ -101,15 +138,15 @@ impl CommitReadOnlyTools {
                 name: "read_lines",
                 description: localized(
                     language,
-                    "读取目标提交上某文件的指定行范围（1 基闭区间，最多 400 行），返回带行号的文本。",
-                    "Read an inclusive 1-based line range (max 400 lines) of a file at the target commit, with line numbers.",
+                    "读取目标提交上某文件的指定行范围（1 基闭区间，最多 800 行），返回带行号的文本。",
+                    "Read an inclusive 1-based line range (max 800 lines) of a file at the target commit, with line numbers.",
                 ),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": localized(language, "仓库相对路径", "Repository-relative path") },
                         "start": { "type": "integer", "description": localized(language, "起始行（默认 1）", "Start line (default 1)") },
-                        "end": { "type": "integer", "description": localized(language, "结束行（默认起始行 + 400）", "End line (default start + 400)") }
+                        "end": { "type": "integer", "description": localized(language, "结束行（默认起始行 + 800）", "End line (default start + 800)") }
                     },
                     "required": ["path"]
                 }),
@@ -159,7 +196,7 @@ impl CommitReadOnlyTools {
                         "label": { "type": "string" },
                         "file_pattern": { "type": "string" },
                         "name_pattern": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
                         "offset": { "type": "integer", "minimum": 0 }
                     },
                     "required": ["query"]
@@ -169,8 +206,8 @@ impl CommitReadOnlyTools {
                 name: "get_symbol_detail",
                 description: localized(
                     language,
-                    "读取目标提交中某符号的定义位置、签名、文档与源码（最多 200 行）。name 优先传 search_symbols 返回的 qualified_name。",
-                    "Read definition location, signature, docs and source (max 200 lines) of a symbol at the target commit. Prefer qualified_name from search_symbols.",
+                    "读取目标提交中某符号的定义位置、签名、文档、1 跳上下游调用与源码（最多 400 行）。name 优先传 search_symbols 返回的 qualified_name。",
+                    "Read definition location, signature, docs, 1-hop callers/callees and source (max 400 lines) of a symbol at the target commit. Prefer qualified_name from search_symbols.",
                 ),
                 parameters: json!({
                     "type": "object",
@@ -191,7 +228,7 @@ impl CommitReadOnlyTools {
                         "function_name": { "type": "string" },
                         "direction": { "type": "string", "enum": ["inbound", "outbound", "both"] },
                         "depth": { "type": "integer", "minimum": 1, "maximum": 8 },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
                         "offset": { "type": "integer", "minimum": 0 }
                     },
                     "required": ["function_name"]
@@ -210,7 +247,7 @@ impl CommitReadOnlyTools {
                         "paths": { "type": "array", "items": { "type": "string" } },
                         "scopes": { "type": "array", "items": { "type": "string" } },
                         "offset": { "type": "integer", "minimum": 0 },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                     },
                     "anyOf": [{ "required": ["paths"] }, { "required": ["scopes"] }]
                 }),
@@ -272,6 +309,54 @@ impl CommitReadOnlyTools {
         cancelled: &AtomicBool,
         language: Language,
     ) -> Result<String> {
+        if self.planning.is_some() && self.wiki_policy.is_none() {
+            return Err(GitError::Message("denied".into()));
+        }
+        if let Some(policy) = self.wiki_policy.clone() {
+            policy.check()?;
+            if cancelled.load(Ordering::Acquire) || !GitService::open_repository(&self.root)
+                .is_ok_and(|bound| bound.path() == repo.path())
+            {
+                return Err(GitError::Message("cancelled_or_repository_changed".into()));
+            }
+            if self.planning.is_some() {
+                if policy.roots().is_some_and(|roots| roots.is_empty()) {
+                    return Err(GitError::Message("denied".into()));
+                }
+                let args = crate::wiki::access::Planning::parse(name, arguments)?;
+                let db = match name {
+                    "search_symbols" | "get_symbol_detail" | "trace_path" => {
+                        // 首次快照校验会比对整个提交。缺失或失效后本次规划只允许继续查 Git。
+                        let path = self.ensure_snapshot(cancelled, language).map_err(|_| {
+                            self.index_disabled = true;
+                            GitError::Message("snapshot_unavailable".into())
+                        })?;
+                        Some(path)
+                    }
+                    "read_lines" | "get_file_tree" | "search_files" | "search_text" => None,
+                    _ => return Err(GitError::Message("unknown_tool".into())),
+                };
+                let snapshot = db.as_deref().zip(self.wiki_generation.as_deref());
+                return self.planning.as_mut().unwrap().dispatch(
+                    repo, &self.commit, policy, cancelled, snapshot, name, args, self.config.max_result_chars,
+                );
+            }
+            let db = match name {
+                "search_symbols" | "get_symbol_detail" | "trace_path" | "check_index_coverage" => {
+                    Some(self.ensure_snapshot(cancelled, language)?)
+                }
+                "find_references" if !self.index_disabled => self.ensure_snapshot(cancelled, language).ok(),
+                _ => None,
+            };
+            let response = crate::wiki::access::dispatch(
+                repo, &self.commit, &policy, cancelled, db.as_deref(), name, arguments, self.config.max_result_chars,
+            )?;
+            policy.check()?;
+            if let Some(path) = db && code_index::index_generation(&path)? != self.wiki_generation {
+                return Err(GitError::Message("snapshot_changed".into()));
+            }
+            return Ok(response);
+        }
         let parse_err = |err: serde_json::Error| {
             GitError::Message(match language {
                 Language::ZhCn => format!("参数解析失败：{err}"),
@@ -323,6 +408,25 @@ impl CommitReadOnlyTools {
                 "快照索引不可用，请使用 read_lines、get_file_tree 或 search_code。",
                 "Snapshot index unavailable. Use read_lines, get_file_tree or search_code.",
             ).into()));
+        }
+        if let Some(policy) = &self.wiki_policy {
+            // Wiki 的进入确认已决定快照身份，缺失或过期时禁止由工具隐式创建索引。
+            policy.check()?;
+            // 快照的结构与提交树只在首次查询时匹配，后续查询在同一使用锁下核对代际。
+            if let (Some(_), Some(path), Some(version)) = (&self.snapshot_guard, &self.db_path, &self.wiki_generation) {
+                if code_index::index_generation(path)?.as_ref() != Some(version) {
+                    return Err(GitError::Message("snapshot_changed".into()));
+                }
+                return Ok(path.clone());
+            }
+            let (path, guard) = self.data_dir.clone().or_else(crate::storage::active_data_dir)
+                .and_then(|data| code_index::existing_commit_snapshot(&data, &self.root, &self.commit))
+                .filter(|(path, _)| Some(path) == self.db_path.as_ref())
+                .ok_or_else(|| GitError::Message("snapshot_unavailable".into()))?;
+            let version = code_index::index_generation(&path)?.ok_or_else(|| GitError::Message("snapshot_unavailable".into()))?;
+            self.wiki_generation = Some(version);
+            self.snapshot_guard = Some(guard);
+            return Ok(path);
         }
         let path = match &self.db_path {
             Some(p) => p.clone(),
@@ -524,7 +628,7 @@ impl CommitReadOnlyTools {
         })?;
         let db = self.ensure_snapshot(cancelled, language)?;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-        let limit = (args["limit"].as_u64().unwrap_or(15) as usize).clamp(1, 50);
+        let limit = (args["limit"].as_u64().unwrap_or(30) as usize).clamp(1, 100);
         let required = |key: &str| {
             args[key]
                 .as_str()
@@ -580,14 +684,29 @@ impl CommitReadOnlyTools {
                 }
             }
             "get_symbol_detail" => match code_index::symbol_detail(&db, None, required("name")?)? {
-                DetailOutcome::Found(detail) => {
+                DetailOutcome::Found(mut detail) => {
                     if self.config.block_sensitive_paths && is_sensitive_path(&detail.file_path) {
                         return Err(blocked_symbol(language));
                     }
+                    // 保留 1 跳上下游调用减少额外 trace_path 轮次；开启敏感路径守卫时必须按边与调用点双过滤。
+                    if self.config.block_sensitive_paths {
+                        detail.callers.retain(visible_trace_hop);
+                        detail.callees.retain(visible_trace_hop);
+                    }
+                    let callers_total = detail.callers.len();
+                    let callees_total = detail.callees.len();
+                    let callers_truncated = callers_total > SYMBOL_DETAIL_MAX_CALLERS;
+                    let callees_truncated = callees_total > SYMBOL_DETAIL_MAX_CALLEES;
+                    detail.callers.truncate(SYMBOL_DETAIL_MAX_CALLERS);
+                    detail.callees.truncate(SYMBOL_DETAIL_MAX_CALLEES);
+
                     let mut val = serde_json::to_value(&*detail)
                         .map_err(|e| GitError::Message(e.to_string()))?;
-                    val.as_object_mut().unwrap().remove("callers");
-                    val.as_object_mut().unwrap().remove("callees");
+                    val["callers_total"] = json!(callers_total);
+                    val["callees_total"] = json!(callees_total);
+                    if callers_truncated || callees_truncated {
+                        val["has_more"] = json!(true);
+                    }
                     let tree = service.find_commit_by_oid(repo, &self.commit)?.tree()?;
                     let rel_path = Path::new(&detail.file_path);
                     let entry = tree.get_path(rel_path)?;
@@ -610,9 +729,9 @@ impl CommitReadOnlyTools {
                             .lines
                             .into_iter()
                             .skip(detail.start_line.saturating_sub(1) as usize)
-                            .take(span.min(200))
+                            .take(span.min(SYMBOL_DETAIL_MAX_SOURCE_LINES))
                             .collect();
-                        (lines, span > 200)
+                        (lines, span > SYMBOL_DETAIL_MAX_SOURCE_LINES)
                     } else {
                         (Vec::new(), false)
                     };
@@ -756,7 +875,7 @@ fn truncate_chars(text: &str, limit: usize, language: Language) -> String {
 fn bounded_json_result(mut value: Value, limit: usize, language: Language) -> Result<String> {
     for key in ["signature", "docstring"] {
         if let Some(text) = value[key].as_str() {
-            value[key] = json!(text.chars().take(500).collect::<String>());
+            value[key] = json!(text.chars().take(1_200).collect::<String>());
         }
     }
     loop {

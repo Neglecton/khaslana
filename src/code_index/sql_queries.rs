@@ -128,13 +128,16 @@ pub(super) fn definition_detail(path: &Path, root: Option<&Path>, name: &str, re
         if candidates.len() > 1 { return Ok(DetailOutcome::Ambiguous(candidates.into_iter().map(|node| node.candidate).collect())); }
         let node = candidates.pop().unwrap();
         let candidate = node.candidate;
-        let hash: Option<(u64, u64)> = store.conn.query_row("SELECT mtime_ns,size FROM file_hashes WHERE rel_path=?1", params![candidate.file_path],
-            |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))).optional()
+        let hash: Option<((u64, u64), String)> = store.conn.query_row("SELECT mtime_ns,size,sha256 FROM file_hashes WHERE rel_path=?1
+            AND (SELECT value FROM meta WHERE key='mode') <> 'commit_snapshot'", params![candidate.file_path],
+            |row| Ok(((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64), row.get(2)?))).optional()
             .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_SOURCE_FILE_METADATA, &[("error", &format!("{}", error))])))?;
-        let freshness = root.map(|root| super::coverage::source_freshness(hash.as_ref(), root, &candidate.file_path)).unwrap_or("snapshot_or_unknown");
+        let metadata = hash.as_ref().map(|(attributes, _)| attributes);
+        let mut freshness = root.map(|root| super::coverage::source_freshness(metadata, root, &candidate.file_path)).unwrap_or("snapshot_or_unknown");
         let source = if freshness == "metadata_matches" { root.and_then(|root| {
-            let snippet = read_source_snippet(root, &candidate);
-            (super::coverage::source_freshness(hash.as_ref(), root, &candidate.file_path) == "metadata_matches").then_some(snippet).flatten()
+            let snippet = read_source_snippet(root, &candidate, &hash.as_ref()?.1);
+            if snippet.is_none() { freshness = "content_changed"; }
+            snippet
         }) } else { None };
         let properties: serde_json::Value = serde_json::from_str(&node.properties).unwrap_or_default();
         Ok(DetailOutcome::Found(Box::new(SymbolDetail { name: candidate.name, label: candidate.label,

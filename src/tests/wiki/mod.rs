@@ -26,6 +26,7 @@ mod export_safety;
 mod snapshot_safety;
 mod engine_safety;
 mod workspace;
+mod catalog_store;
 
 fn commit_all(repo: &git2::Repository, message: &str) -> String {
     let mut index = repo.index().unwrap();
@@ -1194,6 +1195,7 @@ fn vendor_filter_hub_dampening_prompt_skeleton_and_all_files_normalization() {
         &graph,
         "",
         &[("README.md".into(), "# Demo Project".into())],
+        Some("DEEP_GRAPH_MARKER"),
         None,
         langs,
     );
@@ -1203,6 +1205,7 @@ fn vendor_filter_hub_dampening_prompt_skeleton_and_all_files_normalization() {
         &graph,
         "",
         &[],
+        Some("- demo.src.mod_a.file_00.f_0 (src/mod_a/file_00.rs:L1-L1)\n  -> demo.src.core.dispatch (src/core.rs:L10-L30)"),
         None,
         langs,
     );
@@ -1215,9 +1218,236 @@ fn vendor_filter_hub_dampening_prompt_skeleton_and_all_files_normalization() {
     }
     assert_ne!(msg_text(&overview_msgs[0]), msg_text(&module_msgs[0]), "Overview 与 Module 应使用差异化 System Prompt");
     assert!(msg_text(&overview_msgs[1]).contains("# Demo Project"), "Overview 应预喂 README 元信息");
+    for excluded in ["DEEP_GRAPH_MARKER", "Multi-Hop Downstream", "via: dispatch", "klado-wiki://", "Wiki Directory"] {
+        assert!(!msg_text(&overview_msgs[1]).contains(excluded), "{excluded}");
+    }
     let mod_user = msg_text(&module_msgs[1]);
     assert!(mod_user.contains("src/mod_a/file_00.rs:L1-L1"), "模块骨架应包含符号行号定位");
     assert!(mod_user.contains("via: dispatch, execute"), "模块骨架应包含依赖样本符号");
+    assert!(mod_user.contains("下游调用图线索") && mod_user.contains("demo.src.core.dispatch"));
+    assert!(!mod_user.contains("Wiki Directory") && !mod_user.contains("klado-wiki://"));
+    assert!(!mod_user.contains("trace_path"));
+}
+
+#[test]
+fn chapter_roles_share_the_preview_and_override_writing_preferences_in_both_languages() {
+    use crate::ai::client::AgentChatMessage;
+    use crate::language::{Language, TaskLanguages};
+    use super::preferences::WikiPrompt;
+    use super::prompt::{page_generation_messages_with_options, wiki_system_prompt};
+
+    let page = sample_page("wiki", WikiPageKind::Module, "base", &["src/wiki.rs"]);
+    let mut options = super::agent::WikiGenerationOptions { template: "api".into(), ..Default::default() };
+    options.preferences.page.max_rounds = 37;
+    options.preferences.prompts.insert("module".into(), WikiPrompt::Replace("CUSTOM_MODULE".into()));
+    options.preferences.prompts.insert("incremental".into(), WikiPrompt::Append("CUSTOM_UPDATE".into()));
+    for (system, output, parent, leaf, template, budget) in [
+        (Language::ZhCn, Language::En, "父页只写整体机制", "叶子页深入解释本功能", "路由", "37 轮"),
+        (Language::En, Language::ZhCn, "Parent chapter", "Leaf chapter", "routes", "37 rounds"),
+    ] {
+        let languages = TaskLanguages { system, output };
+        let preview = wiki_system_prompt(&options.preferences, "incremental", languages, "api", false);
+        assert!(preview.contains(parent) && preview.contains(leaf));
+        for is_parent in [true, false] {
+            options.chapter.is_parent = is_parent;
+            let messages = page_generation_messages_with_options(&options, &page, true, &Default::default(), "", &[],
+                None, Some(("OLD_BODY", "RECENT_CHANGE")), languages);
+            let AgentChatMessage::System(rules) = &messages[0] else { panic!() };
+            let (role, other) = if is_parent { (parent, leaf) } else { (leaf, parent) };
+            assert!(!rules.contains(other));
+            for expected in [role, "CUSTOM_MODULE", "CUSTOM_UPDATE", template, budget, "400000", "klado-src://",
+                "klado-wiki://", "has_more", languages.output_instruction()]
+            {
+                assert!(rules.contains(expected) && preview.contains(expected), "{expected}");
+            }
+            assert!(rules.find(role).unwrap() > rules.find("CUSTOM_UPDATE").unwrap());
+            let AgentChatMessage::User(identity) = &messages[1] else { panic!() };
+            assert!(!identity.contains("OLD_BODY") && !identity.contains("RECENT_CHANGE"));
+        }
+        for slot in ["symbol", "overview"] {
+            let other = wiki_system_prompt(&options.preferences, slot, languages, "api", false);
+            assert!(!other.contains(parent) && !other.contains(leaf) && !other.contains("CUSTOM_MODULE"));
+        }
+    }
+}
+
+#[test]
+fn chapter_context_bounds_large_inputs_and_only_links_to_the_relevant_tree_neighbors() {
+    use crate::ai::client::AgentChatMessage;
+    use super::prompt::{join_wiki_context, page_generation_messages_with_options};
+
+    let mut page = sample_page("wiki", WikiPageKind::Module, "base", &["src/wiki.rs"]);
+    page.summary = format!("{}SUMMARY_END", "实".repeat(5_000));
+    page.focus_symbols = vec!["entry".into(), "x".repeat(10_000)];
+    let mut options = super::agent::WikiGenerationOptions::default();
+    options.chapter.parent = Some(("root".into(), "Parent title".into()));
+    options.chapter.siblings = vec![("next".into(), "Next title".into()), ("wiki".into(), "SELF".into()),
+        ("bad/slug".into(), "INVALID".into()), ("next".into(), "DUPLICATE".into())];
+    options.chapter.children = (0..500).map(|n| (format!("child-{n}"), format!("Topic {}TITLE_END", "字".repeat(200)))).collect();
+    let old = format!("OLD_BODY {}OLD_END", "旧".repeat(80_000));
+    let diff = format!("RECENT_CHANGE {}DIFF_END", "改".repeat(40_000));
+    let downstream = format!("LOCAL_EXECUTION {}GRAPH_END", "x".repeat(40_000));
+    for parent in [true, false] {
+        options.chapter.is_parent = parent;
+        let messages = join_wiki_context(page_generation_messages_with_options(&options, &page, true,
+            &Default::default(), "GLOSSARY", &[], Some(&downstream), Some((&old, &diff)), Default::default()));
+        let AgentChatMessage::System(rules) = &messages[0] else { panic!() };
+        let AgentChatMessage::User(input) = &messages[1] else { panic!() };
+        assert!(!rules.contains("覆盖完整下游调用链") && !rules.contains("full downstream call-chain"));
+        assert!(input.contains("src/wiki.rs") && input.contains("entry") && input.contains("RECENT_CHANGE"));
+        for forbidden in ["SUMMARY_END", "TITLE_END", "child-499", "OLD_END", "DIFF_END", "GRAPH_END",
+            "Wiki Directory", "SELF", "INVALID", "DUPLICATE", "trace_path"]
+        {
+            assert!(!input.contains(forbidden), "{forbidden}");
+        }
+        if parent {
+            assert!(input.contains("klado-wiki://child-0") && input.contains("Topic"));
+            assert!(input.chars().count() < 8_000);
+            for forbidden in ["Parent title", "Next title", "LOCAL_EXECUTION", "GLOSSARY", "OLD_BODY"] {
+                assert!(!input.contains(forbidden), "{forbidden}");
+            }
+        } else {
+            assert!(input.contains("klado-wiki://root") && input.contains("klado-wiki://next"));
+            assert_eq!(input.matches("klado-wiki://").count(), 2);
+            assert!(input.contains("LOCAL_EXECUTION") && input.contains("GLOSSARY") && input.contains("OLD_BODY"));
+        }
+    }
+}
+
+#[test]
+fn large_overview_does_not_replay_the_directory_or_full_previous_document() {
+    let overview = sample_page("overview", WikiPageKind::Overview, "base", &[]);
+    let chapters = (0..500).map(|n| sample_page(&format!("large-catalog-{n}"), WikiPageKind::Module, "base", &[]))
+        .collect::<Vec<_>>();
+    let existing = format!("Intro {}OLD_END", "段".repeat(10_000));
+    let diff = format!("Changes {}DIFF_END", "x".repeat(24_000));
+    let langs = crate::language::TaskLanguages::default();
+    let messages = super::prompt::page_generation_messages(&overview, &chapters, &Default::default(), "OLD_GLOSSARY",
+        &[], Some("DEEP_GRAPH"), Some((&existing, &diff)), langs);
+    let crate::ai::client::AgentChatMessage::User(input) = &messages[1] else { panic!() };
+    assert!(input.contains("Intro") && input.contains("Changes") && input.chars().count() < 6_000);
+    for marker in ["large-catalog-", "OLD_END", "DIFF_END", "DEEP_GRAPH", "OLD_GLOSSARY"] {
+        assert!(!input.contains(marker));
+    }
+    let glossary = super::prompt::glossary_summary_prompts("Brief", &chapters, langs);
+    assert!(glossary[1].content.len() < 4_200 && !glossary[1].content.contains("large-catalog-499"));
+}
+
+#[test]
+fn wiki_ai_budget_aligned_with_review_and_downstream_tree_handles_multihop_cycles_and_secrets() {
+    // 1. 页面与单符号预算统一对齐 AI 评审高上限。
+    assert_eq!(super::agent::WIKI_PAGE_MAX_TOOL_ROUNDS, 120);
+    assert_eq!(super::agent::WIKI_PAGE_MAX_TOOL_CALLS, 120);
+    assert_eq!(super::agent::WIKI_PAGE_MAX_TOTAL_TOOL_CHARS, 400_000);
+    assert_eq!(super::agent::SYMBOL_NOTE_MAX_TOOL_ROUNDS, 120);
+    assert_eq!(super::agent::SYMBOL_NOTE_MAX_TOOL_CALLS, 120);
+    assert_eq!(super::agent::SYMBOL_NOTE_MAX_TOTAL_TOOL_CHARS, 400_000);
+
+    // 2. 构造多跳调用图（含跨模块 3 跳、菱形共享节点、递归环、敏感目标与敏感调用点）。
+    let (repo_dir, repo, _service) = init_repo();
+    let data = tempfile::tempdir().unwrap();
+    write_file(
+        repo_dir.path(),
+        "src/entry.rs",
+        "pub fn top_entry() {}\npub fn branch_a() {}\npub fn branch_b() {}\n",
+    );
+    write_file(
+        repo_dir.path(),
+        "src/worker.rs",
+        "pub fn shared_step() {}\npub fn leaf_store() {}\npub fn cycle_x() {}\npub fn cycle_y() {}\n",
+    );
+    write_file(
+        repo_dir.path(),
+        "src/.env.secret.rs",
+        "pub fn secret_callee() {}\n",
+    );
+    let oid = commit_all(&repo, "downstream topology");
+    let db = commit_index_path(data.path(), repo_dir.path(), &oid).unwrap();
+    let cancelled = AtomicBool::new(false);
+    assert!(ensure_commit_index(repo_dir.path(), &oid, &db, &cancelled).unwrap());
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (from, to, site_path) in [
+        ("top_entry", "branch_a", "src/entry.rs"),
+        ("top_entry", "branch_b", "src/entry.rs"),
+        ("top_entry", "secret_callee", "src/entry.rs"),
+        ("branch_a", "shared_step", "src/entry.rs"),
+        ("branch_b", "shared_step", "src/entry.rs"),
+        ("shared_step", "leaf_store", "src/worker.rs"),
+        ("branch_a", "cycle_x", "src/entry.rs"),
+        ("cycle_x", "cycle_y", "src/worker.rs"),
+        ("cycle_y", "cycle_x", "src/worker.rs"),
+        // 通过敏感调用点指向普通符号的边同样必须过滤。
+        ("branch_b", "cycle_y", "keys/id_rsa"),
+    ] {
+        let props = serde_json::json!({
+            "call_sites": {"file_path": site_path, "count": 1, "lines": [1], "truncated": false}
+        });
+        assert_eq!(
+            conn.execute(
+                "INSERT INTO edges(source_id, target_id, type, properties)
+                 SELECT a.id, b.id, 'CALLS', ?3 FROM nodes a, nodes b WHERE a.name = ?1 AND b.name = ?2",
+                rusqlite::params![from, to, props.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    drop(conn);
+
+    // 3. 单符号多跳下游展开：完整到达 leaf_store（3 跳），折叠 shared_step，破环 cycle_x，拦截敏感路径。
+    let lens = build_symbol_lens(repo_dir.path(), &oid, &db, None, "top_entry").unwrap();
+    let sym_tree = super::downstream::build_symbol_downstream_summary(&db, &lens);
+    assert_eq!(sym_tree.root_count, 1);
+    assert!(sym_tree.max_depth_reached >= 3, "应追踪至少 3 跳下游: {sym_tree:?}");
+    assert!(!sym_tree.truncated);
+    assert!(sym_tree.formatted_markdown.contains("leaf_store"), "应展开至叶子函数: {}", sym_tree.formatted_markdown);
+    assert!(sym_tree.formatted_markdown.contains("[see above]"), "菱形共享子树应折叠防膨胀: {}", sym_tree.formatted_markdown);
+    assert!(sym_tree.formatted_markdown.contains("[recursive cycle]"), "互调环应标注破环: {}", sym_tree.formatted_markdown);
+    assert!(!sym_tree.formatted_markdown.contains("secret_callee"), "敏感目标绝不能进入下游调用树");
+    assert!(!sym_tree.formatted_markdown.contains(".env.secret"), "敏感路径绝不能泄露");
+    assert!(sym_tree.involved_files.iter().all(|f| !f.contains(".env.secret")));
+
+    // 4. 节点上限截断保护：max_nodes = 3 时正确截断并标出 truncated = true。
+    let bounded = super::downstream::build_downstream_tree(
+        &db,
+        &[lens.qualified_name.clone()],
+        false,
+        8,
+        3,
+        10_000,
+    );
+    assert!(bounded.truncated, "触及节点上限应标记 truncated");
+    assert_eq!(bounded.total_nodes, 3);
+    assert!(!bounded.formatted_markdown.contains("trace_path"), "索引截断不能要求章节补齐其他分支");
+
+    // 5. 模块页即使 focus_symbols 为空，也能从 owned_files 自动选出高出度入口并展开跨文件下游链路。
+    let module_page = sample_page("entry-mod", WikiPageKind::Module, &oid, &["src/entry.rs"]);
+    let page_tree = super::downstream::build_page_downstream_summary(
+        &db,
+        &module_page,
+        &super::RepoClusterGraph::default(),
+    );
+    assert!(page_tree.total_nodes >= 4);
+    assert!(page_tree.formatted_markdown.contains("leaf_store"));
+    assert!(page_tree.involved_files.contains(&"src/worker.rs".to_string()));
+
+    // 6. 单符号 Prompt 正确嵌入多跳下游拓扑。
+    let sym_msgs = super::prompt::symbol_note_messages(
+        &lens,
+        "",
+        Some(&sym_tree.formatted_markdown),
+        crate::language::TaskLanguages {
+            system: crate::language::Language::ZhCn,
+            output: crate::language::Language::ZhCn,
+        },
+    );
+    let sym_user = match &sym_msgs[1] {
+        crate::ai::client::AgentChatMessage::User(s) => s.as_str(),
+        _ => "",
+    };
+    assert!(sym_user.contains("Multi-Hop Downstream Call Topology"));
+    assert!(sym_user.contains("leaf_store"));
 }
 
 #[test]

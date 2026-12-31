@@ -16,6 +16,7 @@ use crate::credentials::{
 use crate::external_merge::ExternalMergeSettings;
 use crate::proxy::{CustomProxySettings, NetworkProxyMode, NetworkProxySettings};
 use crate::types::{DiffEncodingChoice, GitError, Result};
+use crate::wiki::preferences::{WikiAiPreferences, WikiBudgetGroup, WikiLimit, WikiPrompt, WikiToolLimit};
 
 const DB_FILE_NAME: &str = "klado.sqlite3";
 const SCHEMA_VERSION: i64 = 12;
@@ -193,6 +194,11 @@ impl AppStorage {
         })
     }
 
+    /// 使用当前已打开的主库所在目录，避免一次任务中重新选取不同的便携库。
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.clone().or_else(active_data_dir)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(storage_error)?;
         initialize_schema(&conn)?;
@@ -219,6 +225,29 @@ impl AppStorage {
     pub fn set_meta_value(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         set_meta_value_on_conn(&conn, key, value)
+    }
+
+    pub fn load_wiki_ai_preferences(&self) -> Result<WikiAiPreferences> {
+        self.get_meta_value(WIKI_AI_KEY)?.as_deref().map(decode_wiki_ai_preferences)
+            .transpose().map(Option::unwrap_or_default)
+    }
+
+    pub fn save_wiki_ai_preferences(&self, prefs: &WikiAiPreferences) -> Result<()> {
+        if !prefs.is_valid() { return Err(invalid_wiki_preferences()); }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(storage_error)?;
+        // 保存和恢复都先检查旧记录，禁止旧客户端无意间覆盖未来版本或损坏的配置。
+        if let Some(raw) = get_meta_value_from_conn(&tx, WIKI_AI_KEY)? {
+            decode_wiki_ai_preferences(&raw)?;
+        }
+        if prefs == &WikiAiPreferences::default() {
+            tx.execute("DELETE FROM schema_meta WHERE key = ?1", [WIKI_AI_KEY]).map_err(storage_error)?;
+        } else {
+            let value = serde_json::to_string(&WikiAiOverrides::from(prefs))
+                .map_err(|_| invalid_wiki_preferences())?;
+            set_meta_value_on_conn(&tx, WIKI_AI_KEY, &value)?;
+        }
+        tx.commit().map_err(storage_error)
     }
 
     /// 是否已永久忽略「迁移到便携目录」提示。
@@ -1920,6 +1949,89 @@ fn now_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default()
+}
+
+const WIKI_AI_KEY: &str = "wiki_ai_preferences_v1";
+const WIKI_AI_VERSION: u32 = 1;
+const WIKI_AI_INVALID: crate::ui_i18n::UiMessage = crate::ui_i18n::UiMessage::new(
+    "storage.wiki_ai.invalid", "Wiki 生成设置格式或内容无效。", "The Wiki generation settings are invalid.",
+);
+const WIKI_AI_UNSUPPORTED: crate::ui_i18n::UiMessage = crate::ui_i18n::UiMessage::new(
+    "storage.wiki_ai.unsupported", "当前应用不支持此版本的 Wiki 生成设置。", "This version of the Wiki generation settings is unsupported.",
+);
+
+// 只持久化差异。文档和符号分别从各自的内置值补齐，避免以后两组默认值分化时串用。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WikiAiOverrides {
+    version: u32,
+    #[serde(default, skip_serializing_if = "default_split_settings")]
+    split: crate::wiki::preferences::WikiSplitPreferences,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prompts: BTreeMap<String, WikiPrompt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    page: BTreeMap<WikiToolLimit, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    symbol: BTreeMap<WikiToolLimit, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "wiki_integer")]
+    outline_retries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "wiki_integer")]
+    consecutive_failures: Option<usize>,
+}
+
+fn default_split_settings(split: &crate::wiki::preferences::WikiSplitPreferences) -> bool {
+    *split == Default::default()
+}
+
+// 仅缺失字段可继承默认值，显式 null 不能作为合法整数静默丢弃。
+fn wiki_integer<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
+
+impl From<&WikiAiPreferences> for WikiAiOverrides {
+    fn from(prefs: &WikiAiPreferences) -> Self {
+        let defaults = WikiAiPreferences::default();
+        let changed = |limit: WikiLimit| {
+            let value = limit.value(prefs);
+            (value != limit.value(&defaults)).then_some(value)
+        };
+        let budget = |group| WikiLimit::for_group(group).into_iter().filter_map(|limit| {
+            let WikiLimit::Tool(_, kind) = limit else { return None };
+            changed(limit).map(|value| (kind, value))
+        }).collect();
+        Self {
+            version: WIKI_AI_VERSION,
+            split: prefs.split,
+            prompts: prefs.prompts.clone(),
+            page: budget(WikiBudgetGroup::Page),
+            symbol: budget(WikiBudgetGroup::Symbol),
+            outline_retries: changed(WikiLimit::OutlineRetries),
+            consecutive_failures: changed(WikiLimit::ConsecutiveFailures),
+        }
+    }
+}
+
+fn invalid_wiki_preferences() -> GitError {
+    GitError::Localized(crate::ui_i18n::LocalizedMessage::new(WIKI_AI_INVALID, &[]))
+}
+
+fn decode_wiki_ai_preferences(raw: &str) -> Result<WikiAiPreferences> {
+    // serde 的解析诊断可能包含用户文本，不写入日志或回显到通知。
+    #[derive(Deserialize)]
+    struct Header { version: u32 }
+    let header: Header = serde_json::from_str(raw).map_err(|_| invalid_wiki_preferences())?;
+    if header.version != WIKI_AI_VERSION {
+        return Err(GitError::Localized(crate::ui_i18n::LocalizedMessage::new(WIKI_AI_UNSUPPORTED, &[])));
+    }
+    let overrides: WikiAiOverrides = serde_json::from_str(raw).map_err(|_| invalid_wiki_preferences())?;
+    let mut prefs = WikiAiPreferences { split: overrides.split, prompts: overrides.prompts, ..Default::default() };
+    for (group, values) in [(WikiBudgetGroup::Page, overrides.page), (WikiBudgetGroup::Symbol, overrides.symbol)] {
+        for (kind, value) in values { WikiLimit::Tool(group, kind).set(&mut prefs, value); }
+    }
+    if let Some(value) = overrides.outline_retries { prefs.outline_retries = value; }
+    if let Some(value) = overrides.consecutive_failures { prefs.consecutive_failures = value; }
+    if !prefs.is_valid() { return Err(invalid_wiki_preferences()); }
+    Ok(prefs)
 }
 
 fn storage_error(err: rusqlite::Error) -> GitError {

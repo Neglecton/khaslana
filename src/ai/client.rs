@@ -143,6 +143,12 @@ pub struct AgentStreamError {
 pub const AGENT_STREAM_MAX_RETRIES: usize = 3;
 
 impl AgentStreamError {
+    pub(crate) const OUTPUT_LIMIT_KEY: &'static str = "ai.protocols.aa9008bcefe0";
+
+    pub(crate) fn output_limited(&self) -> bool {
+        self.localized.as_ref().is_some_and(|error| error.is_message(Self::OUTPUT_LIMIT_KEY))
+    }
+
     fn transient_error(error: GitError) -> Self { Self::from_error(error, true, AGENT_STREAM_MAX_RETRIES) }
     fn transient_once_error(error: GitError) -> Self { Self::from_error(error, true, 1) }
     fn fatal_error(error: GitError) -> Self { Self::from_error(error, false, 0) }
@@ -368,13 +374,17 @@ impl ChatClient {
         self.request_protocol_plain(messages, true, on_delta)
     }
 
+    fn agent_builder(&self, target: &str) -> KhaslanaResult<http::AgentBuilder> {
+        match &self.proxy {
+            AiProxy::Settings(settings) => http::builder_for_target(settings, target),
+            AiProxy::Fixed(url) => http::agent_builder(url.as_deref()),
+        }
+    }
+
     fn build_agent(&self, target: &str, stream: bool, started: std::time::Instant)
         -> Result<ureq::Agent, http::RequestError> {
         use std::time::Duration;
-        let builder = match &self.proxy {
-            AiProxy::Settings(settings) => http::builder_for_target(settings, target)?,
-            AiProxy::Fixed(url) => http::agent_builder(url.as_deref())?,
-        };
+        let builder = self.agent_builder(target)?;
         let timeout = Duration::from_secs(self.settings.request_timeout_secs.max(1));
         Ok(if stream {
             // 流式只限制读空闲时间，长输出只要持续有数据就不算超时。

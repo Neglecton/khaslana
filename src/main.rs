@@ -582,6 +582,7 @@ enum FieldId {
     BrowseCodeSearch,
     /// Code Wiki 顶部全维搜索输入框。
     WikiSearch,
+    WikiProjectFilter,
     /// Code Wiki 文档阅读区页内查找输入框（Ctrl+F）。
     WikiFind,
     StashMessage,
@@ -743,6 +744,7 @@ const DEDICATED_FIELDS: &[(FieldId, DedicatedFieldAccessor)] = &[
         &view.browse_code_search
     }),
     (FieldId::WikiSearch, |view: &RepositoryView| &view.wiki_search),
+    (FieldId::WikiProjectFilter, |view: &RepositoryView| &view.wiki_project_filter),
     (FieldId::WikiFind, |view: &RepositoryView| &view.wiki_find),
 ];
 
@@ -812,6 +814,7 @@ pub(crate) const ALL_FIELD_IDS: &[FieldId] = &[
     FieldId::BrowseFileSearch,
     FieldId::BrowseCodeSearch,
     FieldId::WikiSearch,
+    FieldId::WikiProjectFilter,
     FieldId::WikiFind,
     FieldId::StashMessage,
 ];
@@ -870,6 +873,7 @@ pub(crate) enum SettingsCategory {
     GitConfig,
     Proxy,
     Ai,
+    Wiki,
     ExternalMerge,
     /// 代码索引：per-仓库开关、索引状态与重建/删除入口。
     CodeIndex,
@@ -1067,15 +1071,13 @@ pub(crate) enum DialogState {
     // ── 程序位置风险搬迁提示（exe 位于临时/聊天软件接收/下载目录） ──
     ExeRelocationPrompt,
     // ── Code Wiki 确认弹窗 ──
+    WikiIndexPrompt,
     ConfirmWikiBatchGenerate {
-        count: usize,
-        stale_only: bool,
+        tab: RepoTabId,
+        revision: khaslana::wiki::workspace::WikiRevision,
+        targets: Vec<(String, bool)>,
     },
-    ConfirmWikiReplan,
     ConfirmWikiClear,
-    ConfirmWikiSymbolAiDive {
-        symbol_name: String,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -2150,6 +2152,7 @@ struct RepoTabState {
     pub(crate) wiki: wiki_view::WikiTabState,
     // Code Wiki 顶部全维搜索输入框（每仓库隔离）
     pub(crate) wiki_search: TextFieldState,
+    pub(crate) wiki_project_filter: TextFieldState,
     // Code Wiki 文档阅读区页内查找输入框（Ctrl+F，每仓库隔离）
     pub(crate) wiki_find: TextFieldState,
     // 文件追溯视图状态
@@ -2175,6 +2178,8 @@ impl RepoTabState {
         let mut worktree_change_filter = commit_message.empty_sibling();
         worktree_change_filter
             .set_placeholder_message(worktree_view::worktree_filter_placeholder_message());
+        let mut wiki_project_filter = commit_message.empty_sibling();
+        wiki_project_filter.set_placeholder_message(wiki_view::entry_filter_message());
         let mut wiki_search = commit_message.empty_sibling();
         wiki_search.set_placeholder_message(wiki_view::wiki_search_placeholder_message());
         let mut wiki_find = commit_message.empty_sibling();
@@ -2229,6 +2234,7 @@ impl RepoTabState {
             browse: BrowseState::default(),
             wiki: wiki_view::WikiTabState::default(),
             wiki_search,
+            wiki_project_filter,
             wiki_find,
             blame: BlameState::default(),
             busy: false,
@@ -3142,14 +3148,8 @@ pub(crate) enum UiEvent {
         message: String,
     },
     // ── Code Wiki 后台加载、搜索、标脏与生成事件 ──
-    WikiLoadProgress {
-        tab_id: RepoTabId,
-        repo_key: String,
-        generation: u64,
-        message: String,
-        done: usize,
-        total: usize,
-    },
+    WikiEntry(Box<wiki_view::WikiEntryEvent>),
+    WikiGeneration(Box<wiki_view::WikiGenerationEvent>),
     WikiLoaded {
         tab_id: RepoTabId,
         repo_key: String,
@@ -3162,13 +3162,6 @@ pub(crate) enum UiEvent {
         generation: u64,
         error: String,
     },
-    WikiOutlinePlanned {
-        repo_key: String,
-        job_id: u64,
-        state: Box<khaslana::wiki::WikiStateRecord>,
-        cluster_graph: Box<khaslana::wiki::RepoClusterGraph>,
-        pages: Vec<khaslana::wiki::WikiPageRecord>,
-    },
     WikiJobProgress {
         repo_key: String,
         job_id: u64,
@@ -3178,6 +3171,10 @@ pub(crate) enum UiEvent {
         phase_message: String,
         delta_content: Option<String>,
         reset_preview: bool,
+        /// 目录规划阶段编号（0=准备范围，1=探索，2=组织目录，3=校验）。
+        plan_step: Option<u8>,
+        /// 安全流式字符增量 `(content_chars, reasoning_chars)`，仅用于进度显示，不含原文。
+        stream_chars: Option<(usize, usize)>,
     },
     WikiPageFinished {
         repo_key: String,
@@ -4086,6 +4083,8 @@ pub(crate) struct RepositoryView {
     /// 已迁移到 Kit 输入的字段宿主（`ui::fields`，按 `DEDICATED_FIELDS` 惰性创建）。
     kit_fields: Vec<(FieldId, ui::fields::KitField)>,
     pub(crate) ai_settings: AiProviderSettings,
+    pub(crate) wiki_ai_preferences: khaslana::wiki::preferences::WikiAiPreferences,
+    pub(crate) wiki_ai_form: ai_settings_page::wiki::WikiSettingsForm,
     pub(crate) external_merge_settings: ExternalMergeSettings,
     pub(crate) external_merge_enabled_form: bool,
     pub(crate) external_merge_auto_open_form: bool,
@@ -4197,6 +4196,7 @@ pub(crate) struct RepositoryView {
     // ── Code Wiki 进程级活跃任务注册表（按 repo_key 隔离互斥） ──
     pub(crate) active_wiki_jobs: HashMap<String, wiki_view::ActiveWikiJob>,
     pub(crate) wiki_job_seq: u64,
+    pub(crate) wiki_entry: wiki_view::WikiEntryState,
 }
 
 /// 主模式继承判定（纯函数）：切换/打开/克隆仓库时，仅主模式

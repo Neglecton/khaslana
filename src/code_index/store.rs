@@ -19,8 +19,8 @@ use crate::types::Result;
 /// v4 增加独立调用记录表；旧库保持可查询，下一次刷新补建调用暂存。
 pub const CODE_INDEX_SCHEMA_VERSION: u32 = 4;
 
-// 内容版本独立于 schema；v8 补齐 Java 返回类型、导入身份、字段/注解与递归调用证据。
-const INDEX_CONTENT_VERSION: &str = "8";
+// v9 按文件保留原始提取结果和实际字节身份，旧库可检索，不能作为共享基准。
+const INDEX_CONTENT_VERSION: &str = "9";
 
 /// 建库路径：`<数据目录>/code-index/<repo哈希8>/index.db`。
 /// 目录不存在时创建。
@@ -30,7 +30,7 @@ pub fn open_index_db_path(data_dir: &Path, repo_hash8: &str) -> Result<PathBuf> 
     Ok(dir.join("index.db"))
 }
 
-/// file_hashes 行（mtime+size 双键，sha256 预留未启用——对齐参考项目实际行为）。
+/// 供旧查询使用的文件属性。共享索引另用 sha256 列保存实际字节的 Git Blob OID。
 #[derive(Clone, Debug)]
 pub struct FileHashRow {
     pub rel_path: String,
@@ -108,19 +108,9 @@ const SYMBOL_LABELS: &[&str] = &[
 ];
 
 impl CodeIndexStore {
-    /// 打开（必要时创建）索引库。已知旧版本原位迁移，其余不兼容版本重建。
+    /// 未知版本和损坏的数据库不能当成空库覆盖。
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(store) = Self::try_open(path)? {
-            return Ok(store);
-        }
-        // 版本不符 / 库损坏：删掉主文件与 WAL 伴生文件后重建。
-        for suffix in ["", "-wal", "-shm"] {
-            let p = PathBuf::from(format!("{}{suffix}", path.display()));
-            if p.exists() {
-                std::fs::remove_file(&p).map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_RESET_THE_INDEX_DATABASE, &[("e", &format!("{}", e))])))?;
-            }
-        }
-        Self::try_open(path)?.ok_or_else(|| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_CREATE_THE_INDEX_DATABASE, &[])))
+        Self::try_open(path)?.ok_or_else(|| super::reuse::failure(super::reuse::INVALID))
     }
 
     fn try_open(path: &Path) -> Result<Option<Self>> {
@@ -246,13 +236,6 @@ impl CodeIndexStore {
             |row| row.get::<_, String>(0)).is_ok_and(|version| version == INDEX_CONTENT_VERSION)
     }
 
-    pub(super) fn branch_matches(&self, branch: &str) -> Result<bool> {
-        use rusqlite::OptionalExtension;
-        self.conn.query_row("SELECT value FROM meta WHERE key='branch'", [], |row| row.get::<_, String>(0))
-            .optional().map(|stored| stored.as_deref() == Some(branch))
-            .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_THE_INDEXED_BRANCH, &[("error", &format!("{}", error))])))
-    }
-
     pub(super) fn retry_files(&self) -> Result<std::collections::HashSet<String>> {
         let mut select = self.conn.prepare("SELECT file_path FROM nodes WHERE label='File' AND json_extract(properties, '$.coverage.status') IN ('read_failed', 'parse_failed')")
             .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_INDEX_RETRY_INFORMATION, &[("e", &format!("{}", e))])))?;
@@ -292,35 +275,25 @@ impl CodeIndexStore {
         &mut self, graph: &GraphBuffer, hashes: &[FileHashRow], meta: &CodeIndexMeta,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool> {
-        self.replace_all_inner(graph, hashes, None, meta, cancel)
+        self.replace_all_inner(graph, hashes, None, meta, cancel, &|| false)
     }
 
-    /// 供提交快照使用：在单事务内原子写入全图、`call_records` 与带 Git `blob_oid`（存于 `sha256` 列）的文件清单，
-    /// 以便后续相邻提交快照按 `blob_oid` 增量复用未变动文件的 AST 节点与边。
-    pub(super) fn replace_snapshot_cancellable(
-        &mut self,
-        graph: &GraphBuffer,
-        blob_hashes: &[(String, String, u64)],
-        meta: &CodeIndexMeta,
-        reused_files: usize,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+    pub(super) fn publish(
+        &mut self, graph: &GraphBuffer, records: &super::reuse::Records, meta: &CodeIndexMeta,
+        reused: usize, cancel: &std::sync::atomic::AtomicBool, abandoned: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        let written = self.replace_all_inner(graph, &[], Some(blob_hashes), meta, cancel)?;
-        if written {
-            self.set_meta("reused_files", &reused_files.to_string())?;
-        }
-        Ok(written)
+        self.replace_all_inner(graph, &[], Some((records, reused)), meta, Some(cancel), abandoned)
     }
 
     fn replace_all_inner(
         &mut self,
         graph: &GraphBuffer,
         hashes: &[FileHashRow],
-        blob_hashes: Option<&[(String, String, u64)]>,
+        records: Option<(&super::reuse::Records, usize)>,
         meta: &CodeIndexMeta,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&std::sync::atomic::AtomicBool>, abandoned: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) || abandoned();
         if cancelled() { return Ok(false); }
         let tx = self
             .conn
@@ -379,14 +352,9 @@ impl CodeIndexStore {
         super::search::fill_search_index(&tx, graph, cancel)?;
         tx.execute("DELETE FROM call_records", []).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_CLEAR_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
         write_calls(&tx, graph, None, cancel)?;
-        if let Some(blobs) = blob_hashes {
-            let mut stmt = tx
-                .prepare("INSERT INTO file_hashes (rel_path, sha256, mtime_ns, size) VALUES (?1, ?2, 0, ?3)")
-                .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PREPARE_FILE_HASH_WRITES, &[("e", &format!("{}", e))])))?;
-            for (rel_path, blob_oid, size) in blobs {
-                stmt.execute(params![rel_path, blob_oid, *size as i64])
-                    .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_FILE_HASHES, &[("e", &format!("{}", e))])))?;
-            }
+        tx.execute("DELETE FROM meta WHERE key IN ('parse_format','repo_identity','reused_files')", []).map_err(super::reuse::database_error)?;
+        if let Some((records, reused)) = records {
+            super::reuse::write(&tx, Path::new(&meta.repo_path), records, None, reused, cancel.unwrap())?;
         } else {
             let mut stmt = tx
                 .prepare("INSERT INTO file_hashes (rel_path, mtime_ns, size) VALUES (?1, ?2, ?3)")
@@ -398,87 +366,19 @@ impl CodeIndexStore {
         }
 
         write_meta(&tx, graph, meta)?;
-
         if cancelled() { return Ok(false); }
         tx.commit()
             .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_COMMIT_THE_INDEX_TRANSACTION, &[("e", &format!("{}", e))])))?;
         Ok(true)
     }
 
-    pub(super) fn callers_for_names(&self, names: &std::collections::HashSet<String>) -> Result<std::collections::HashSet<String>> {
-        let names: Vec<_> = names.iter().collect();
-        let mut paths = std::collections::HashSet::new();
-        for batch in names.chunks(256) {
-            let sql = format!("SELECT DISTINCT file_path FROM call_names WHERE name IN ({})", vec!["?"; batch.len()].join(","));
-            let mut stmt = self.conn.prepare(&sql).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_LOCATE_AFFECTED_CALLS, &[("error", &format!("{}", error))])))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter().copied()), |row| row.get::<_, String>(0))
-                .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_LOCATE_AFFECTED_CALLS, &[("error", &format!("{}", error))])))?;
-            for row in rows { paths.insert(row.map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_FILES, &[("error", &format!("{}", error))])))?); }
-        }
-        Ok(paths)
-    }
-
-    pub(super) fn load_call_records(&self, graph: &mut GraphBuffer, paths: &std::collections::HashSet<String>) -> Result<()> {
-        let mut stmt = self.conn.prepare("SELECT data FROM call_records WHERE file_path=?1").map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
-        for path in paths {
-            if graph.call_records.contains_key(path.as_str()) { continue; }
-            use rusqlite::OptionalExtension;
-            let bytes: Option<Vec<u8>> = stmt.query_row(params![path], |row| row.get(0)).optional()
-                .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_DATA, &[("error", &format!("{}", error))])))?;
-            if let Some(bytes) = bytes { graph.call_records.insert(path.as_str().into(), super::calls::FileCalls::decode(&bytes)?); }
-        }
-        Ok(())
-    }
-
-    /// 一次性载入旧快照中所有未被清除文件的调用记录，供新快照增量复用并持久化以维持链式增量能力。
-    pub(super) fn load_surviving_call_records(
-        &self,
-        graph: &mut GraphBuffer,
-        excluded_paths: &std::collections::HashSet<String>,
-    ) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT file_path, data FROM call_records")
-            .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
-            .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_RECORDS, &[("error", &format!("{}", error))])))?;
-        for row in rows {
-            let (path, bytes) = row.map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_CALL_DATA, &[("error", &format!("{}", error))])))?;
-            if excluded_paths.contains(&path) || graph.call_records.contains_key(path.as_str()) {
-                continue;
-            }
-            graph
-                .call_records
-                .insert(path.into(), super::calls::FileCalls::decode(&bytes)?);
-        }
-        Ok(())
-    }
-
-    /// 读取提交快照存储的 `rel_path -> git blob_oid`（复用 `file_hashes.sha256` 列）。
-    pub(super) fn load_file_blob_oids(&self) -> Result<HashMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT rel_path, sha256 FROM file_hashes WHERE sha256 != ''")
-            .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_FILE_HASHES, &[("e", &format!("{}", e))])))?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_QUERY_FILE_HASHES, &[("e", &format!("{}", e))])))?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (path, oid) = row.map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_FILE_HASHES_2, &[("error", &format!("{}", e))])))?;
-            out.insert(path, oid);
-        }
-        Ok(out)
-    }
-
     /// 保留未修改行与辅助索引；节点编号通过 QN 映射，不能使用内存紧凑下标作为旧库主键。
     pub(super) fn update_files_cancellable(
-        &mut self, graph: &GraphBuffer, hashes: &[FileHashRow], meta: &CodeIndexMeta,
-        changed: &std::collections::HashSet<String>, affected: &std::collections::HashSet<String>,
-        cancel: &std::sync::atomic::AtomicBool,
+        &mut self, graph: &GraphBuffer, records: &super::reuse::Records, meta: &CodeIndexMeta,
+        changed: &std::collections::HashSet<String>, reused: usize,
+        cancel: &std::sync::atomic::AtomicBool, abandoned: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed) || abandoned();
         if cancelled() { return Ok(false); }
         let tx = self.conn.transaction().map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_START_THE_INCREMENTAL_TRANSACTION, &[("error", &format!("{}", error))])))?;
         for path in changed {
@@ -508,12 +408,11 @@ impl CodeIndexStore {
             for row in rows { let (qn, id) = row.map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_NODE_IDS, &[("error", &format!("{}", error))])))?; ids.insert(qn, id); }
         }
         let mut node_ids = Vec::with_capacity(graph.nodes.len());
-        let mut fresh = std::collections::HashSet::new();
         for node in &graph.nodes {
             if node.id % 512 == 0 && cancelled() { return Ok(false); }
             let id = if let Some(&id) = ids.get(node.qualified_name.as_ref()) {
                 if node.label == super::graph::NodeLabel::Project || node.label == super::graph::NodeLabel::Branch
-                    || (node.label == super::graph::NodeLabel::File && affected.contains(node.file_path.as_ref())) {
+                    || node.label == super::graph::NodeLabel::File {
                     tx.execute("UPDATE nodes SET properties=?1 WHERE id=?2 AND properties<>?1", params![node.properties.as_ref(), id])
                         .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_UPDATE_NODE_COVERAGE, &[("error", &format!("{}", error))])))?;
                 }
@@ -523,49 +422,39 @@ impl CodeIndexStore {
                     params![node.label.as_str(), node.name, node.qualified_name.as_ref(), node.file_path.as_ref(), node.start_line, node.end_line, node.properties.as_ref()])
                     .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_INCREMENTAL_NODES, &[("error", &format!("{}", error))])))?;
                 let id = tx.last_insert_rowid();
-                fresh.insert(node.id);
                 super::search::insert_search_node(&tx, node, id)?;
                 id
             };
             node_ids.push(id);
         }
-        // 重解析的调用文件可能仍指向未修改节点，必须先精确删除其旧 CALLS。
-        for path in affected {
-            tx.execute("DELETE FROM edges WHERE type='CALLS' AND source_id IN (SELECT id FROM nodes WHERE file_path=?1)", params![path])
-                .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_CLEAR_AFFECTED_CALLS, &[("error", &format!("{}", error))])))?;
-        }
+        // 在目标图重算后逐边比较，撤销已歧义的调用、继承和实现，未变化的行不写入。
+        tx.execute_batch("CREATE TEMP TABLE next_edges(source INTEGER,target INTEGER,kind TEXT,
+            properties TEXT,PRIMARY KEY(source,target,kind)) WITHOUT ROWID").map_err(super::reuse::database_error)?;
         {
-            let mut stmt = tx.prepare("INSERT OR IGNORE INTO edges(source_id,target_id,type,properties) VALUES(?1,?2,?3,?4)")
-                .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PREPARE_INCREMENTAL_RELATIONSHIPS, &[("error", &format!("{}", error))])))?;
+            let mut stmt = tx.prepare("INSERT INTO next_edges VALUES(?1,?2,?3,?4)").map_err(super::reuse::database_error)?;
             for (index, edge) in graph.edges.iter().enumerate() {
                 if index % 512 == 0 && cancelled() { return Ok(false); }
-                let relevant = fresh.contains(&edge.source) || fresh.contains(&edge.target)
-                    || (edge.etype == EdgeType::Calls && affected.contains(graph.get(edge.source).file_path.as_ref()));
-                if relevant { stmt.execute(params![node_ids[edge.source as usize], node_ids[edge.target as usize], edge.etype.as_str(), edge.properties.as_ref()])
-                    .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_INCREMENTAL_RELATIONSHIPS, &[("error", &format!("{}", error))])))?; }
+                stmt.execute(params![node_ids[edge.source as usize], node_ids[edge.target as usize],
+                    edge.etype.as_str(), edge.properties.as_ref()]).map_err(super::reuse::database_error)?;
             }
         }
+        tx.execute_batch("DELETE FROM edges WHERE NOT EXISTS(SELECT 1 FROM next_edges
+            WHERE source=edges.source_id AND target=edges.target_id AND kind=edges.type);
+            INSERT INTO edges(source_id,target_id,type,properties)
+            SELECT source,target,kind,properties FROM next_edges WHERE true
+            ON CONFLICT(source_id,target_id,type) DO UPDATE SET properties=excluded.properties
+            WHERE edges.properties<>excluded.properties;
+            DROP TABLE next_edges").map_err(super::reuse::database_error)?;
         write_calls(&tx, graph, Some(changed), Some(cancel))?;
-        {
-            let mut stmt = tx.prepare("INSERT INTO file_hashes(rel_path,mtime_ns,size) VALUES(?1,?2,?3)")
-                .map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_PREPARE_INCREMENTAL_FILE_METADATA, &[("error", &format!("{}", error))])))?;
-            for hash in hashes.iter().filter(|hash| changed.contains(&hash.rel_path)) {
-                stmt.execute(params![hash.rel_path, hash.mtime_ns as i64, hash.size as i64]).map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_WRITE_INCREMENTAL_FILE_METADATA, &[("error", &format!("{}", error))])))?;
-            }
-        }
+        super::reuse::write(&tx, Path::new(&meta.repo_path), records, Some(changed), reused, cancel)?;
         write_meta(&tx, graph, meta)?;
         if cancelled() { return Ok(false); }
         tx.commit().map_err(|error| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_COMMIT_THE_INCREMENTAL_TRANSACTION, &[("error", &format!("{}", error))])))?;
         Ok(true)
     }
 
-    /// 从库载入完整图（增量路径）。数据库行 id 映射回紧凑下标。
-    pub fn load_graph(&self) -> Result<GraphBuffer> { self.load_graph_inner(true) }
-
-    /// 增量路径保留数据库中的无关 CALLS，仅加载结构和类型关系。
-    pub(super) fn load_graph_without_calls(&self) -> Result<GraphBuffer> { self.load_graph_inner(false) }
-
-    fn load_graph_inner(&self, calls: bool) -> Result<GraphBuffer> {
+    /// 从库载入完整图。数据库行 id 映射回紧凑下标。
+    pub fn load_graph(&self) -> Result<GraphBuffer> {
         let mut graph = GraphBuffer::new();
         let mut id_map: HashMap<i64, NodeId> = HashMap::new();
 
@@ -603,7 +492,7 @@ impl CodeIndexStore {
 
         let mut stmt = self
             .conn
-            .prepare(if calls { "SELECT source_id, target_id, type, properties FROM edges" } else { "SELECT source_id, target_id, type, properties FROM edges WHERE type<>'CALLS'" })
+            .prepare("SELECT source_id, target_id, type, properties FROM edges")
             .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_READ_EDGES, &[("e", &format!("{}", e))])))?;
         let rows = stmt
             .query_map([], |row| {
@@ -624,6 +513,15 @@ impl CodeIndexStore {
                 continue;
             };
             graph.add_edge(*src, *tgt, etype, props);
+        }
+        if self.has_search_metadata() {
+            let mut calls = self.conn.prepare("SELECT file_path,data FROM call_records").map_err(super::reuse::database_error)?;
+            let mut rows = calls.query([]).map_err(super::reuse::database_error)?;
+            while let Some(row) = rows.next().map_err(super::reuse::database_error)? {
+                let path: String = row.get(0).map_err(super::reuse::database_error)?;
+                let data: Vec<u8> = row.get(1).map_err(super::reuse::database_error)?;
+                graph.call_records.insert(path.into(), super::calls::FileCalls::decode(&data)?);
+            }
         }
         Ok(graph)
     }
@@ -846,7 +744,7 @@ pub fn camel_split(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn read_counts(conn: &Connection) -> Result<[usize; 5]> {
+pub(super) fn read_counts(conn: &Connection) -> Result<[usize; 5]> {
     let labels = SYMBOL_LABELS.iter().map(|label| format!("'{label}'")).collect::<Vec<_>>().join(",");
     let sql = format!("SELECT (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM nodes WHERE label IN ({labels})),
         (SELECT COUNT(*) FROM edges), (SELECT COUNT(*) FROM edges WHERE type='CALLS'), (SELECT COUNT(*) FROM file_hashes)");
@@ -856,7 +754,7 @@ fn read_counts(conn: &Connection) -> Result<[usize; 5]> {
 }
 
 fn write_meta(tx: &Connection, graph: &GraphBuffer, meta: &CodeIndexMeta) -> Result<()> {
-    tx.execute("DELETE FROM meta WHERE key != 'schema_version'", [])
+    tx.execute("DELETE FROM meta WHERE key NOT IN ('schema_version','parse_format','repo_identity','reused_files')", [])
         .map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_CLEAR_OLD_METADATA, &[("e", &format!("{}", e))])))?;
     let mut generation_bytes = [0u8; 16];
     getrandom::fill(&mut generation_bytes).map_err(|e| crate::types::GitError::Localized(crate::ui_i18n::LocalizedMessage::new(domain_ui_resources::FAILED_TO_GENERATE_AN_INDEX_GENERATION, &[("e", &format!("{}", e))])))?;

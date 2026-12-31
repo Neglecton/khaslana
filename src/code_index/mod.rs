@@ -12,8 +12,8 @@
 //    边属性记录 confidence/strategy（解析是概率性的，与参考项目一致）；
 // 5. [`store`] SQLite 存储：nodes/edges/file_hashes + FTS5 全文索引，schema 与
 //    参考项目同构（单仓库单库文件，去掉 project 列）；
-// 6. [`pipeline`] 编排全量与增量索引。增量 = mtime+size 对比 file_hashes 分类 +
-//    入边快照恢复 + 按文件清除重解析 + 按变更及受影响文件更新。
+// 6. [`pipeline`] 与 [`snapshot`] 通过 [`reuse`] 复用内容一致的文件级提取结果，
+//    每次按目标文件集合重新解析调用与类型关系。
 //
 //! Phase 1 明确不做（后续阶段的扩展点）：Embedding 向量、LSP 类型级解析、
 //! git 耦合边（FILE_CHANGES_WITH）、相似度边、USAGE 引用边（schema 已支持该
@@ -34,6 +34,8 @@ mod pipeline;
 mod queries;
 mod sql_queries;
 mod resolve;
+mod resource;
+mod reuse;
 mod search;
 mod snapshot;
 mod store;
@@ -58,13 +60,14 @@ pub use queries::{
     symbol_detail, trace_calls, trace_calls_page,
 };
 pub use resolve::Registry;
-pub use jobs::index_task_pool;
+pub use resource::{IndexResourceVersion, index_resource_version, index_resource_is_current, publish_index_resource_version};
+pub use jobs::{index_task_pool, remove_workspace_index};
 pub use search::{SearchOptions, search_symbols_with_options};
 pub use snapshot::{
     CommitSnapshotGuard, DEFAULT_MAX_COMMIT_SNAPSHOTS, commit_index_path, ensure_commit_index,
     ensure_commit_index_with_progress, guard_commit_snapshot, prune_commit_snapshots,
 };
-pub(crate) use snapshot::existing_commit_snapshot;
+pub use snapshot::{IndexAvailability, ensure_wiki_index, existing_commit_snapshot, probe_index};
 pub(crate) use store::open_read_only_if_exists;
 pub use store::{
     CODE_INDEX_SCHEMA_VERSION, CodeIndexMeta, CodeIndexStore, FileHashRow, IndexStats, SearchHit,
@@ -175,3 +178,7 @@ mod performance_tests;
 #[cfg(test)]
 #[path = "../tests/code_index_quality.rs"]
 mod quality_tests;
+
+#[cfg(test)]
+#[path = "../tests/code_index_shared.rs"]
+mod shared_tests;

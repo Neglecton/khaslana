@@ -40,14 +40,22 @@ use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
 
 use crate::{RepositoryView, SettingsCategory, ui::theme::{self as ui_theme, rgb}};
 
+// Kit 对自定义条目只检索关键词。两种语言和命令面板共用别名，不依赖当前界面语言。
+pub(crate) const WIKI_SETTINGS_KEYWORDS: &str = concat!(
+    "Code Wiki settings Wiki generation settings Wiki 生成设置 章节拆分 自动拆分 递归拆分 批量生成 子页 ",
+    "写作要求 提示词 预览 生成预算 工具预算 目录纠错 重试 Chapter splitting Batch generation Child pages ",
+    "Writing instructions Wiki prompts Preview Generation budget Tool budget Retries",
+);
+
 /// 设置中心分类的固定顺序：侧栏与 `Settings` 页码共用这一份，
 /// 增删分类必须同步 `page_index` 的映射语义（按位置查找）。
-pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 11 + cfg!(windows) as usize] = [
+pub(crate) const SETTINGS_CATEGORY_ORDER: [SettingsCategory; 12 + cfg!(windows) as usize] = [
     SettingsCategory::Credentials,
     SettingsCategory::Ssh,
     SettingsCategory::GitConfig,
     SettingsCategory::Proxy,
     SettingsCategory::Ai,
+    SettingsCategory::Wiki,
     SettingsCategory::ExternalMerge,
     SettingsCategory::CodeIndex,
     SettingsCategory::Theme,
@@ -66,6 +74,7 @@ pub(crate) fn category_icon(category: SettingsCategory) -> IconName {
         SettingsCategory::GitConfig => IconName::GitBranch,
         SettingsCategory::Proxy => IconName::Network,
         SettingsCategory::Ai => IconName::Sparkles,
+        SettingsCategory::Wiki => IconName::BookOpen,
         SettingsCategory::ExternalMerge => IconName::GitMerge,
         SettingsCategory::CodeIndex => IconName::SearchCode,
         SettingsCategory::Theme => IconName::Palette,
@@ -301,6 +310,10 @@ pub(crate) fn settings_pane_meta(category: SettingsCategory) -> SettingsPaneMeta
             title: khaslana::ui_i18n::text(crate::main_ui_resources::AI),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::AI_DESCRIPTION),
         },
+        SettingsCategory::Wiki => SettingsPaneMeta {
+            title: khaslana::ui_i18n::text(crate::ai_settings_page::messages::WIKI_TITLE),
+            description: khaslana::ui_i18n::text(crate::ai_settings_page::messages::WIKI_DESCRIPTION),
+        },
         SettingsCategory::ExternalMerge => SettingsPaneMeta {
             title: khaslana::ui_i18n::text(crate::main_ui_resources::MERGE),
             description: khaslana::ui_i18n::text(crate::main_ui_resources::MERGE_DESCRIPTION),
@@ -355,14 +368,14 @@ impl RepositoryView {
         // 侧栏默认 250px、可拖 160–360；Kit 内部换页保留拖拽宽度。
         .sidebar_width(px(250.0))
         .sidebar_size_range(px(160.0)..px(360.0))
-        // AI 用 Normal 避免 GroupBox 内层固定的边框和 p_4；其它分类保持 Outline。
-        .with_group_variant(if category == SettingsCategory::Ai {
+        // 固定保存栏的页面用 Normal 避免 GroupBox 内层固定的边框和 p_4。
+        .with_group_variant(if matches!(category, SettingsCategory::Ai | SettingsCategory::Wiki) {
             GroupBoxVariant::Normal
         } else { GroupBoxVariant::Outline })
         .pages(pages)
     }
 
-    /// 各分类共用同一个导航状态；AI 只定制右侧组内内容。
+    /// 各分类共用同一个导航状态；AI 和 Wiki 只定制右侧组内内容。
     fn settings_pane_pages(&self, window: &Window, cx: &mut Context<Self>) -> Vec<SettingPage> {
         SETTINGS_CATEGORY_ORDER
             .iter()
@@ -381,8 +394,8 @@ impl RepositoryView {
         let view = cx.entity();
         let generation = self.settings_center_generation;
         let mut header_style = settings_page_header_style();
-        if category == SettingsCategory::Ai {
-            // AI 自定义主体已经包含页头；原生隐藏页头仍构建 suffix 并同步选页。
+        if matches!(category, SettingsCategory::Ai | SettingsCategory::Wiki) {
+            // 自定义主体已经包含页头；原生隐藏页头仍构建 suffix 并同步选页。
             header_style.display = Some(gpui::Display::None);
         }
         SettingPage::new(meta.title)
@@ -418,7 +431,7 @@ impl RepositoryView {
 
     /// 当前分类的内容区分组。
     ///
-    /// Kit 页面按分组模型返回多个分组；AI 使用自定义无边框分组。
+    /// Kit 页面按分组模型返回多个分组；AI 和 Wiki 使用自定义无边框分组。
     /// 分组不设 Kit 标题（否则侧栏出现
     /// 两级手风琴子导航），标题由 [`settings_group_heading`] 在卡内渲染。
     pub(crate) fn settings_pane_groups(
@@ -432,15 +445,27 @@ impl RepositoryView {
             SettingsCategory::Ssh => self.settings_ssh_groups(cx),
             SettingsCategory::GitConfig => self.settings_git_config_groups(window, cx),
             SettingsCategory::Proxy => self.settings_proxy_groups(window, cx),
-            SettingsCategory::Ai => {
+            SettingsCategory::Ai | SettingsCategory::Wiki => {
                 let view = cx.entity();
-                vec![self.language_settings_group(true, cx), SettingGroup::new().p_0().border_0().rounded(px(0.0))
-                    .bg(rgb(ui_theme::WB_PANEL))
-                    .item(SettingItem::render(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
+                let mut groups = Vec::new();
+                let item = SettingItem::render(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if category == SettingsCategory::Wiki {
+                            this.render_wiki_settings_page(window, cx).into_any_element()
+                        } else {
                             this.render_ai_settings_page(window, cx).into_any_element()
-                        })
-                    }).keywords(["AI settings", "Connection", "Base URL", "API Key", "Model", "Skills", "MCP", "Runtime", "Node", "AI 设置", "连接配置", "接口地址", "模型", "运行环境"]))]
+                        }
+                    })
+                });
+                let item = if category == SettingsCategory::Wiki {
+                    item.keywords([WIKI_SETTINGS_KEYWORDS])
+                } else {
+                    groups.push(self.language_settings_group(true, cx));
+                    item.keywords(["AI settings", "Connection", "Base URL", "API Key", "Model", "Skills", "MCP", "Runtime", "Node", "AI 设置", "连接配置", "接口地址", "模型", "运行环境"])
+                };
+                groups.push(SettingGroup::new().p_0().border_0().rounded(px(0.0))
+                    .bg(rgb(ui_theme::WB_PANEL)).item(item));
+                groups
             },
             SettingsCategory::ExternalMerge => self.settings_external_merge_groups(window, cx),
             SettingsCategory::CodeIndex => self.settings_code_index_groups(window, cx),

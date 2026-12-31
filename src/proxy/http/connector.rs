@@ -16,18 +16,26 @@ use ureq::{Agent, Error};
 use crate::proxy::tunnel::{self, Proxy};
 use crate::types::{GitError, domain_ui_resources as messages};
 
+type StopCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// 应用请求只使用指定隧道与目标 TLS，环境代理和请求级配置均无法切换线路。
 pub(crate) fn proxied_agent(proxy: Arc<Proxy>, config: Config) -> Agent {
-    let connector = TunnelConnector { proxy: Some(proxy), cancel: None, idle: None }.chain(RustlsConnector::default());
-    Agent::with_parts(config, connector, NoDns)
+    tunnel_agent(Some(proxy), config, None, None, false)
 }
 
 pub(crate) fn git_agent(
     proxy: Option<Arc<Proxy>>, config: Config, cancel: Option<Arc<AtomicBool>>,
 ) -> Agent {
     // Git 的包传输可持续数小时。限制单次读写无进展的时间，不给整个响应体设固定期限。
-    let connector = TunnelConnector { proxy, cancel, idle: Some(Duration::from_secs(120)) }
-        .chain(RustlsConnector::default());
+    let stopped = cancel.map(|flag| Arc::new(move || flag.load(Ordering::Relaxed)) as StopCheck);
+    tunnel_agent(proxy, config, stopped, Some(Duration::from_secs(120)), false)
+}
+
+pub(super) fn tunnel_agent(
+    proxy: Option<Arc<Proxy>>, config: Config, stopped: Option<StopCheck>, idle: Option<Duration>, poll_read: bool,
+) -> Agent {
+    let read_stop = if cfg!(windows) && poll_read { stopped.clone() } else { None };
+    let connector = TunnelConnector { proxy, stopped, idle, read_stop }.chain(RustlsConnector::default());
     Agent::with_parts(config, connector, NoDns)
 }
 
@@ -88,7 +96,8 @@ pub(crate) fn into_tunnel_error(error: Error) -> Result<GitError, Error> {
 
 struct TunnelConnector {
     proxy: Option<Arc<Proxy>>,
-    cancel: Option<Arc<AtomicBool>>,
+    stopped: Option<StopCheck>,
+    read_stop: Option<StopCheck>,
     idle: Option<Duration>,
 }
 
@@ -114,7 +123,7 @@ impl Connector for TunnelConnector {
             None => (Duration::from_secs(30), ureq::Timeout::Connect),
         };
         let check = || {
-            if self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if self.stopped.as_ref().is_some_and(|stopped| stopped()) {
                 return Err(crate::proxy::error(messages::CANCELLED));
             }
             Ok(())
@@ -122,7 +131,7 @@ impl Connector for TunnelConnector {
         let stream = match &self.proxy {
             Some(proxy) => tunnel::open(proxy, host, port, limit, check)
                 .map_err(|error| tunnel_error(error, phase))?,
-            // 仅 Git 明确选择直连时进入此分支。DNS、首包等待和持续传输同样支持取消。
+            // 仅明确选择直连时进入此分支。DNS、首包等待和持续传输同样支持取消。
             None => tunnel::wait_checked(limit, check, async {
                 let socket = tokio::net::TcpStream::connect((host, port)).await?.into_std()?;
                 socket.set_nonblocking(false)?;
@@ -133,11 +142,11 @@ impl Connector for TunnelConnector {
                 error => tunnel_error(error, phase),
             })?,
         };
-        let watch = self.cancel.as_ref().map(|flag| tunnel::CancelWatch::start(&stream, flag))
+        let watch = self.stopped.clone().map(|stopped| tunnel::CancelWatch::start_when(&stream, move || stopped()))
             .transpose().map_err(|error| tunnel_error(error, phase))?;
         stream.set_nodelay(details.config.no_delay())?;
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(TunnelTransport { stream, buffers, idle: self.idle, _watch: watch }))
+        Ok(Some(TunnelTransport { stream, buffers, idle: self.idle, _watch: watch, read_stop: self.read_stop.clone() }))
     }
 }
 
@@ -159,9 +168,32 @@ struct TunnelTransport {
     buffers: LazyBuffers,
     idle: Option<Duration>,
     _watch: Option<tunnel::CancelWatch>,
+    read_stop: Option<StopCheck>,
 }
 
 impl TunnelTransport {
+    // Windows 上对副本调用 shutdown 不保证唤醒已阻塞的 recv。先等待可读事件，
+    // 让 Wiki 在对端不读 FIN 时也能取消；不缩短正常响应的空闲超时。
+    #[cfg(windows)]
+    fn wait_readable(&self, stopped: &StopCheck, limit: Duration, timeout: NextTimeout) -> Result<(), Error> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll};
+        let mut fd = WSAPOLLFD { fd: self.stream.as_raw_socket() as _, events: POLLRDNORM, revents: 0 };
+        let start = std::time::Instant::now();
+        loop {
+            if stopped() { return Err(Error::Timeout(timeout.reason)); }
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() { return Err(Error::Timeout(timeout.reason)); }
+            let ms = left.as_millis().clamp(1, 100) as i32;
+            // fd 的生命周期由本次借用保证；只轮询一个套接字，关闭和错误交由 read 判断。
+            match unsafe { WSAPoll(&mut fd, 1, ms) } {
+                0 => continue,
+                -1 => return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }).into()),
+                _ => return Ok(()),
+            }
+        }
+    }
+
     fn io_limit(&self, timeout: NextTimeout) -> Result<Option<Duration>, Error> {
         Ok(match (remaining(timeout)?, self.idle) {
             (Some(remaining), Some(idle)) => Some(remaining.min(idle)),
@@ -184,7 +216,13 @@ impl Transport for TunnelTransport {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        self.stream.set_read_timeout(self.io_limit(timeout)?)?;
+        let limit = self.io_limit(timeout)?;
+        if let Some(stopped) = &self.read_stop {
+            if stopped() { return Err(Error::Timeout(timeout.reason)); }
+            #[cfg(windows)]
+            if let Some(limit) = limit { self.wait_readable(stopped, limit, timeout)?; }
+        }
+        self.stream.set_read_timeout(limit)?;
         let n = self.stream.read(self.buffers.input_append_buf()).map_err(|e| io_error(e, timeout))?;
         self.buffers.input_appended(n);
         Ok(n > 0)

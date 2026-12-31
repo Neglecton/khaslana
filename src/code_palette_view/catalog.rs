@@ -71,9 +71,44 @@ impl SearchScope {
 pub(super) struct WikiSymbolCache {
     key: Option<(RepoTabId, u64, String)>,
     hits: Vec<(usize, usize)>,
+    files: Vec<String>,
+    show_extra: bool,
 }
 
 impl WikiSymbolCache {
+    pub(super) fn append_wiki(
+        &mut self, entries: &mut Vec<SearchEntry>, id: RepoTabId, repo: &str,
+        wiki: &crate::wiki_view::WikiTabState, query: &str,
+    ) {
+        let revision = wiki.symbol_tree_generation;
+        let project = &wiki.project.data;
+        let show_extra = wiki.project.show_extra;
+        let key = (id, revision, query.trim().to_lowercase());
+        if self.key.as_ref() != Some(&key) || self.show_extra != show_extra {
+            self.key = None;
+            self.show_extra = show_extra;
+            self.files = project.matching_files(query, show_extra, 24).into_iter().map(str::to_owned).collect();
+            self.matches(id, revision, query, &wiki.symbol_tree);
+        }
+        for path in &self.files {
+            entries.push(SearchEntry::new(
+                path.rsplit('/').next().unwrap_or(path), format!("{repo} · {path}"),
+                text(RepositoryView::wiki_project_files_message()), "wiki",
+                SearchTarget::WikiFile(id, path.clone()),
+            ).at_revision(revision));
+        }
+        for &(group, symbol) in &self.hits {
+            let Some(file) = wiki.symbol_tree.get(group) else { continue; };
+            let Some(sym) = file.symbols.get(symbol) else { continue; };
+            if !project.visible(&file.file_path, show_extra) { continue; }
+            entries.push(SearchEntry::new(
+                sym.name.clone(), format!("{repo} · {} · {}:{}", sym.qualified_name, file.file_path, sym.start_line),
+                text(super::messages::WIKI_SYMBOLS), text(super::messages::WIKI_SYMBOL_KEYWORDS),
+                SearchTarget::WikiSymbol(id, sym.qualified_name.clone()),
+            ).at_revision(revision));
+        }
+    }
+
     pub(super) fn matches(
         &mut self,
         tab_id: RepoTabId,
@@ -89,6 +124,7 @@ impl WikiSymbolCache {
         let query = &key.2;
         if !query.is_empty() {
             'groups: for (group_index, group) in tree.iter().enumerate() {
+                if !khaslana::wiki::project_tree::visible_path(&group.file_path, self.show_extra) { continue; }
                 let path_matches = group.file_path.to_lowercase().contains(query);
                 for (symbol_index, sym) in group.symbols.iter().enumerate() {
                     if path_matches
@@ -123,6 +159,7 @@ pub(super) enum SearchTarget {
     Stash(RepoTabId, String),
     Workflow(RepoTabId, PathBuf),
     WikiPage(RepoTabId, String),
+    WikiFile(RepoTabId, String),
     WikiSymbol(RepoTabId, String),
     OpenRepository,
     CloneRepository,
@@ -139,6 +176,17 @@ pub(super) enum SearchTarget {
 }
 
 impl SearchTarget {
+    pub(super) fn wiki_entry(&self) -> Option<(RepoTabId, crate::wiki_view::WikiEnterTarget)> {
+        use crate::wiki_view::WikiEnterTarget;
+        Some(match self {
+            Self::Mode(id, MainMode::Wiki) | Self::Feature(id, _, MainMode::Wiki) => (*id, WikiEnterTarget::Home),
+            Self::WikiFile(id, path) => (*id, WikiEnterTarget::File(path.clone())),
+            Self::WikiPage(id, slug) => (*id, WikiEnterTarget::Page(slug.clone())),
+            Self::WikiSymbol(id, qn) => (*id, WikiEnterTarget::Symbol(qn.clone())),
+            _ => return None,
+        })
+    }
+
     /// 这些条目从本机仓库和模板目录产生，执行前必须成功激活同一个本机 tab。
     pub(super) fn local_tab(&self) -> Option<RepoTabId> {
         match self {
@@ -148,6 +196,7 @@ impl SearchTarget {
             | Self::Remote(id, ..)
             | Self::Stash(id, ..)
             | Self::Workflow(id, ..)
+            | Self::WikiFile(id, ..)
             | Self::WikiPage(id, ..)
             | Self::WikiSymbol(id, ..) => Some(*id),
             _ => None,
@@ -235,7 +284,7 @@ impl RemoteCommands {
         use SearchTarget::*;
         match target {
             OpenRepository | CloneRepository | ConnectDevice => None,
-            Settings(SettingsCategory::GitConfig | SettingsCategory::Ai | SettingsCategory::CodeIndex)
+            Settings(SettingsCategory::GitConfig | SettingsCategory::Ai | SettingsCategory::Wiki | SettingsCategory::CodeIndex)
             | AiSettings(_) => Some(workspace::UNSUPPORTED),
             Settings(_) => None,
             Mode(_, MainMode::Worktree | MainMode::History) => self.navigation,
@@ -259,6 +308,7 @@ pub(super) struct SearchEntry {
     keywords: &'static str,
     pub target: SearchTarget,
     pub disabled_reason: Option<UiMessage>,
+    pub wiki_revision: Option<u64>,
 }
 
 impl SearchEntry {
@@ -276,7 +326,13 @@ impl SearchEntry {
             keywords,
             target,
             disabled_reason: None,
+            wiki_revision: None,
         }
+    }
+
+    pub(super) fn at_revision(mut self, generation: u64) -> Self {
+        self.wiki_revision = Some(generation);
+        self
     }
 
     fn disabled(mut self, reason: Option<UiMessage>) -> Self {
@@ -553,6 +609,7 @@ pub(super) fn function_entries(
             SettingsCategory::GitConfig => khaslana::ui_i18n::text(messages::SETTINGS_GIT_CONFIG_USER_NAME_EMAIL_IDENTITY),
             SettingsCategory::Proxy => khaslana::ui_i18n::text(messages::SETTINGS_PROXY_SOCKS_HTTP_HTTPS_PROXY),
             SettingsCategory::Ai => khaslana::ui_i18n::text(messages::SETTINGS_MODELS_PROVIDERS_APIS_SERVICES_PROVIDER_API_AI),
+            SettingsCategory::Wiki => crate::settings_center::WIKI_SETTINGS_KEYWORDS,
             SettingsCategory::ExternalMerge => khaslana::ui_i18n::text(messages::SETTINGS_EXTERNAL_MERGE_INTELLIJ_IDEA_MERGE_TOOL),
             SettingsCategory::CodeIndex => khaslana::ui_i18n::text(messages::SETTINGS_CODE_INDEX_KNOWLEDGE_GRAPH_REBUILD_CODE_INDEX),
             SettingsCategory::Theme => khaslana::ui_i18n::text(messages::SETTINGS_THEME_DARK_LIGHT_COLORS_FONTS_THEME_APPEARANCE),

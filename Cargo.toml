@@ -74,6 +74,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+quick-xml = "0.41"
 smallvec = "1"
 # 语法高亮：纯 Rust 后端（fancy-regex，免 oniguruma C 依赖），内置默认语法与主题 dump；
 # 用于追溯/浏览内容/冲突工作台/diff 全文视图的只读代码着色。
@@ -125,7 +126,7 @@ libgit2-sys = { version = "=0.18.9", features = ["vendored", "unstable-sha256"] 
 libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
 raw-window-handle = "0.6"
 tray-icon = { version = "0.24.2", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_Networking_WinHttp", "Win32_Networking_WinSock"] }
 # ITaskbarList3（任务栏按钮进度叠加）仅 windows crate 提供，windows-sys 无此 COM 接口；
 # 与 gpui 依赖的 0.62 同版本，feature 已被传递依赖统一，不产生重复编译。
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com"] }

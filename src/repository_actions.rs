@@ -616,6 +616,13 @@ impl RepositoryView {
     }
 
     pub(crate) fn set_main_mode(&mut self, mode: MainMode) {
+        self.cancel_wiki_entry();
+        if mode == MainMode::Wiki && !self.is_remote_workspace() {
+            if let Some(id) = self.active_tab_id() {
+                self.request_enter_wiki(id, crate::wiki_view::WikiEnterTarget::Home);
+            }
+            return;
+        }
         if self.is_remote_workspace() && !matches!(mode, MainMode::Worktree | MainMode::History) {
             self.remote_unsupported();
             return;
@@ -646,9 +653,6 @@ impl RepositoryView {
         }
         if self.main_mode == MainMode::History || self.main_mode == MainMode::CommitGraph {
             self.ensure_history_loaded();
-        }
-        if self.main_mode == MainMode::Wiki {
-            self.ensure_wiki_loaded();
         }
     }
 
@@ -1201,10 +1205,9 @@ impl RepositoryView {
 
     /// 方案 A：从 Wiki 快照源码浏览一键返回 Code Wiki（保留原阅读视图与滚动位置）。
     pub(crate) fn return_from_browse_to_wiki(&mut self) {
-        self.browse.return_mode = None;
-        self.main_mode = MainMode::Wiki;
-        self.code_selection.clear();
-        self.close_popups();
+        if let Some(id) = self.active_tab_id() {
+            self.request_enter_wiki(id, crate::wiki_view::WikiEnterTarget::Return);
+        }
     }
 
     /// 选中比较模式中的差异文件，并保留旧路径/状态供 diff 与全文视图判断。

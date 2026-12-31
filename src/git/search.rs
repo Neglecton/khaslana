@@ -239,6 +239,56 @@ fn search_blob(context: &mut SearchContext<'_>, path: &str, blob_id: git2::Oid) 
     }
 }
 
+impl GitService {
+    /// Wiki 查询与提交浏览使用相同的编码检测样本，不把替换字符当成可检索内容。
+    /// 普通读取严格限制在 1 MiB；仅字典允许分段定位，返回值标明是否只有完整行前缀。
+    pub(crate) fn wiki_blob_text(
+        repo: &Repository,
+        id: git2::Oid,
+        dictionary: bool,
+    ) -> std::result::Result<(String, &'static str, bool), &'static str> {
+        use std::io::Read;
+        const WINDOW: usize = 4 * 1024 * 1024;
+        let odb = repo.odb().map_err(|_| "read_failed")?;
+        let (size, kind) = odb.read_header(id).map_err(|_| "read_failed")?;
+        if kind != ObjectType::Blob {
+            return Err("unsupported");
+        }
+        let blob;
+        let mut segment = Vec::new();
+        let partial = size > WINDOW;
+        let bytes = if size as u64 > SEARCH_BLOB_MAX_BYTES && !dictionary {
+            return Err("file_too_large");
+        } else if size as u64 > SEARCH_BLOB_MAX_BYTES && let Ok((reader, _, _)) = odb.reader(id) {
+            reader.take(WINDOW as u64).read_to_end(&mut segment).map_err(|_| "read_failed")?;
+            if segment.len() != size.min(WINDOW) {
+                return Err("read_failed");
+            }
+            if partial {
+                let last = segment.iter().rposition(|b| *b == b'\n').ok_or("file_too_large")?;
+                segment.truncate(last + 1);
+            }
+            &segment[..]
+        } else {
+            // 部分打包对象没有流接口，只有对象头已经确认小于窗口时才允许整块展开。
+            if partial {
+                return Err("file_too_large");
+            }
+            blob = repo.find_blob(id).map_err(|_| "read_failed")?;
+            blob.content()
+        };
+        if bytes.contains(&0) {
+            return Err("binary");
+        }
+        let (_, encoding) = super::detect_diff_encoding(&bytes[..bytes.len().min(super::DIFF_ENCODING_SAMPLE_LIMIT)]);
+        let (text, used, lossy) = encoding.decode(bytes);
+        if lossy {
+            return Err("undecodable");
+        }
+        Ok((text.into_owned(), used.name(), partial))
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/git/search.rs"]
 mod tests;

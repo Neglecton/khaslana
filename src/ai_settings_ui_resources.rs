@@ -17,7 +17,7 @@ pub const CONNECTION: UiMessage = UiMessage::new("settings.ai.connection_tab", "
 pub const RUNTIME: UiMessage = UiMessage::new("settings.ai.runtime_tab", "运行环境", "Runtime");
 pub const TAB_LABEL: UiMessage = UiMessage::new("settings.ai.tab_label", "{label}页签", "{label} tab");
 pub const LOCKED: UiMessage = UiMessage::new("settings.ai.locked", "启用 AI 后配置扩展能力", "Enable AI to configure extensions");
-pub const LOCKED_DESCRIPTION: UiMessage = UiMessage::new("settings.ai.locked_description", "Skill、MCP 与 Node 运行环境均在 AI 设置中管理。", "Manage Skills, MCP, and the Node runtime in AI settings.");
+pub const LOCKED_DESCRIPTION: UiMessage = UiMessage::new("settings.ai.locked_description", "启用后可管理 Skill、MCP 和运行环境。关闭 AI 会保留已保存的设置。", "Enable AI to manage Skills, MCP and the runtime. Turning AI off keeps your saved settings.");
 pub const LOCKED_HINT: UiMessage = UiMessage::new("settings.ai.locked_hint", "打开上方开关即可进入各配置页面。", "Turn on the switch above to access these pages.");
 pub const TURN_ON: UiMessage = UiMessage::new("settings.ai.turn_on", "打开 AI 开关", "Turn on AI");
 pub const TEST_OLD: UiMessage = UiMessage::new("settings.ai.test_previous", "正在测试先前填写的配置…", "Testing the previous configuration…");
@@ -36,7 +36,7 @@ pub const TEMPERATURE: UiMessage = UiMessage::new("settings.ai.temperature", "�
 pub const TEMPERATURE_ONE: UiMessage = UiMessage::new("settings.ai.temperature_one", "0–1 之间的有限数值，默认 0.3", "A finite number from 0 to 1; default 0.3");
 pub const TEMPERATURE_TWO: UiMessage = UiMessage::new("settings.ai.temperature_two", "0–2 之间的有限数值，默认 0.3", "A finite number from 0 to 2; default 0.3");
 pub const MAX_OUTPUT: UiMessage = UiMessage::new("settings.ai.max_output", "最大输出", "Maximum output");
-pub const MAX_OUTPUT_HINT: UiMessage = UiMessage::new("settings.ai.max_output_hint", "默认 16384 tokens，所有场景每次请求／每轮共用；大文件合并可提高，过低会截断", "Default: 16384 tokens per request or turn in all scenarios. Increase for large merges; a low limit can truncate output.");
+pub const MAX_OUTPUT_HINT: UiMessage = UiMessage::new("settings.ai.max_output_hint", "每次请求或每轮默认 1000000 tokens。超过模型上限时，服务可能拒绝请求。", "Defaults to 1000000 tokens per request or turn. The service may reject values above the model’s limit.");
 pub const TIMEOUT: UiMessage = UiMessage::new("settings.ai.timeout", "请求超时", "Request timeout");
 pub const TIMEOUT_HINT: UiMessage = UiMessage::new("settings.ai.timeout_hint", "大于 0 的整数秒数，默认 60；流式读取空闲超时，非流式整体超时", "Positive integer seconds; default 60. Idle timeout for streaming, overall timeout otherwise.");
 pub const REASONING: UiMessage = UiMessage::new("settings.ai.reasoning", "思考强度（可选）", "Reasoning effort (optional)");
@@ -97,6 +97,116 @@ pub const RETRY_HINT: UiMessage = UiMessage::new("settings.ai.retry_hint", "下�
 pub const TEMPERATURE_PARSE_ERROR: UiMessage = UiMessage::new("settings.ai.temperature_parse_error", "温度必须是有限数值", "Temperature must be a finite number");
 pub const MAX_OUTPUT_PARSE_ERROR: UiMessage = UiMessage::new("settings.ai.max_output_parse_error", "最大输出必须是大于 0 的整数（不超过 4294967295）", "Maximum output must be a positive integer (at most 4294967295)");
 pub const TIMEOUT_PARSE_ERROR: UiMessage = UiMessage::new("settings.ai.timeout_parse_error", "请求超时必须是大于 0 的整数秒数", "Request timeout must be a positive integer number of seconds");
+
+// 声明和测试注册共用清单，防止新增表单错误或预览分区时漏掉一种语言。
+macro_rules! wiki_messages {
+    ($($name:ident, $key:literal, $zh:literal, $en:literal;)*) => {
+        $(pub const $name: UiMessage = UiMessage::new(concat!("settings.ai.wiki.", $key), $zh, $en);)*
+        #[cfg(test)]
+        #[test]
+        fn wiki_resources_have_unique_keys_and_matching_parameters() {
+            khaslana::ui_i18n::validate(&[$($name),*]).unwrap();
+        }
+    };
+}
+
+wiki_messages! {
+    WIKI_TITLE, "title", "Code Wiki", "Code Wiki";
+    WIKI_DESCRIPTION, "description", "为所有仓库设置章节拆分、写作要求和生成预算。", "Configure chapter splitting, writing instructions and generation budgets for all repositories.";
+    WIKI_LOCKED, "locked", "启用 AI 后即可配置 Wiki 生成方式", "Enable AI to configure Wiki generation";
+    WIKI_LOCKED_HINT, "locked_hint", "在 AI 设置中打开「启用 AI 功能」。关闭 AI 会保留 Wiki 设置。", "Turn on AI features in AI settings. Your Wiki settings are kept when AI is off.";
+    WIKI_OPEN_AI, "open_ai", "前往 AI 设置", "Open AI settings";
+    WIKI_SPLIT, "split", "章节拆分", "Chapter splitting";
+    WIKI_WRITING, "writing", "写作要求", "Writing instructions";
+    WIKI_BUDGET, "budget", "生成预算", "Generation budget";
+    WIKI_SPLIT_SHORT, "split_short", "章节拆分", "Splitting";
+    WIKI_WRITING_SHORT, "writing_short", "写作要求", "Writing";
+    WIKI_BUDGET_SHORT, "budget_short", "生成预算", "Budget";
+    WIKI_SPLIT_MODE, "split_mode", "生成章节时", "When generating a chapter";
+    WIKI_CONFIRM, "confirm", "先确认", "Ask first";
+    WIKI_AUTO, "auto", "自动拆分", "Split automatically";
+    WIKI_SINGLE, "single", "保持单页", "Keep as one page";
+    WIKI_CONFIRM_HINT, "confirm_hint", "先查看建议的子页再决定。选择保持单页后，相关文件或章节职责变化前不会重复询问。", "Review the suggested child pages first. If you keep one page, you won’t be asked again until its sources or scope change.";
+    WIKI_AUTO_HINT, "auto_hint", "AI 判断章节需要拆分时，自动创建子页。", "Create child pages automatically when AI recommends a split.";
+    WIKI_SINGLE_HINT, "single_hint", "跳过自动评估，批量生成时也保持单页。仍可手动拆分章节，目录最大深度由各仓库单独设置。", "Skip automatic assessment and keep each page intact, even in batches. You can still split chapters manually up to each repository’s maximum outline depth.";
+    WIKI_ASSESSMENT, "assessment", "默认只在新建页面、重写页面或生成依据变化时评估是否拆分。", "By default, AI only checks for a split on new pages, rewrites or changes to the underlying evidence.";
+    WIKI_BATCH, "batch", "批量生成时", "When generating a batch";
+    WIKI_COLLECT, "collect", "统一确认", "Review together";
+    WIKI_COLLECT_HINT, "collect_hint", "先收集本批次的拆分建议，最后统一确认。", "Collect split suggestions for the batch and review them together at the end.";
+    WIKI_BATCH_AUTO_HINT, "batch_auto_hint", "批量生成时自动采纳拆分建议，无需逐页确认。", "Apply suggested splits in a batch without asking about each page.";
+    WIKI_BATCH_SINGLE_HINT, "batch_single_hint", "批量生成时跳过拆分评估，单独生成章节时仍按上方设置处理。", "Skip split assessments in batches. Individual chapters still follow the setting above.";
+    WIKI_RECURSIVE, "recursive", "允许继续拆分子页", "Allow further splits of child pages";
+    WIKI_RECURSIVE_HINT, "recursive_hint", "生成子页时也可评估是否需要细分。目录最大深度由各仓库单独设置。", "Check whether a child page needs to be split when it is generated. Each repository sets its own maximum outline depth.";
+    WIKI_GENERATE_CHILDREN, "generate_children", "拆分后自动生成子页正文", "Generate child pages after a split";
+    WIKI_CHILDREN_HINT, "children_hint", "生成正文时采纳拆分建议，会一并生成直接子页。手动拆分仍只创建待生成页。", "When a split is accepted during generation, also write the immediate child pages. Manual splits still create pending pages only.";
+    WIKI_RESET_SPLIT, "reset_split", "恢复拆分默认值", "Reset splitting settings";
+    WIKI_PROMPTS, "prompts", "提示词", "Prompts";
+    WIKI_TASK, "task", "任务类型", "Task";
+    WIKI_SELECTED_TASK, "selected_task", "任务类型为{task}，选择任务", "Choose task, currently {task}";
+    WIKI_MODE, "mode", "使用方式", "Prompt mode";
+    WIKI_OUTLINE, "outline", "目录规划", "Outline planning";
+    WIKI_OVERVIEW, "overview", "项目总览", "Project overview";
+    WIKI_MODULE, "module", "章节正文", "Chapter content";
+    WIKI_INCREMENTAL, "incremental", "增量更新", "Incremental update";
+    WIKI_SYMBOL, "symbol", "类与方法解读", "Classes and methods";
+    WIKI_GLOSSARY, "glossary", "共享术语表", "Shared glossary";
+    WIKI_BUILTIN, "builtin", "内置默认", "Built-in";
+    WIKI_APPEND, "append", "追加要求", "Append";
+    WIKI_REPLACE, "replace", "自定义替换", "Replace";
+    WIKI_DEFAULT_LANGUAGE, "default_language", "内置写作要求（{language}，只读）", "Built-in instructions ({language}, read-only)";
+    WIKI_EMPTY, "empty", "请输入写作要求，或恢复此项默认值。", "Enter instructions or restore the default for this task.";
+    WIKI_SECRET, "secret", "提示词以明文保存在本机，请勿填写密钥等敏感信息。", "Prompts are saved locally as plain text. Keep keys and other sensitive data out of them.";
+    WIKI_RESET_PROMPT, "reset_prompt", "恢复此项默认值", "Reset this prompt";
+    WIKI_PREVIEW, "preview", "查看生效内容", "Preview effective prompt";
+    WIKI_HIDE_PREVIEW, "hide_preview", "收起预览", "Hide preview";
+    WIKI_LOCAL, "local", "本地预览当前草稿。不会读取源码或请求模型。文档输出沿用仓库锁定的语言。", "This local preview uses your draft without reading source code or contacting the model. Documents use the repository’s locked language.";
+    WIKI_SOURCE, "source", "{task} · {mode} · 提示词语言 {system} · 输出语言 {output}", "{task} · {mode} · Prompt language {system} · Output language {output}";
+    WIKI_INCREMENTAL_BASE, "incremental_base", "此示例将修订要求叠加到章节正文（{mode}）。", "This example adds revision instructions to the chapter prompt ({mode}).";
+    WIKI_OUTLINE_BUDGET, "outline_budget", "AI 可按需调用只读工具探索仓库。下方的文档生成限额适用于整次规划。目录校验失败时，累计最多纠错 {count} 次。", "AI can explore the repository with read-only tools. The document limits below apply to the entire plan. If validation fails, AI can make up to {count} correction attempts in total.";
+    WIKI_NO_TOOLS, "no_tools", "术语表单独生成，不使用工具。", "Glossary generation runs separately without tools.";
+    WIKI_SUMMARY, "summary", "最多 {rounds} 轮、{calls} 次调用。单次结果最多 {single} 字符，累计最多 {total} 字符。", "Up to {rounds} rounds and {calls} calls, with {single} characters per result and {total} characters in total.";
+    WIKI_RULES, "rules", "写作要求与程序固定规则", "Writing instructions and fixed rules";
+    WIKI_CONTEXT, "context", "任务上下文示例（由程序填入）", "Sample context supplied at run time";
+    WIKI_CONTEXT_OUTLINE, "context_outline", "[目标提交] [分析范围] [仓库规划要求，优先于全局偏好] [只读工具按需查证的文件]", "[Target commit] [Analysis scope] [Repository planning requirements take priority] [Files verified as needed with read-only tools]";
+    WIKI_CONTEXT_PAGE, "context_page", "[页面模板] [页面范围和要求，优先于全局偏好] [证据与源码引用]", "[Page template] [Page scope and requirements take priority] [Evidence and source references]";
+    WIKI_CONTEXT_CHANGES, "context_changes", "[页面范围] [原有正文] [提交差异] [更新后的证据]", "[Page scope] [Previous content] [Commit diff] [Updated evidence]";
+    WIKI_CONTEXT_SYMBOL, "context_symbol", "[符号签名] [定义位置] [调用关系]", "[Symbol signature] [Definition] [Call tree]";
+    WIKI_CONTEXT_GLOSSARY, "context_glossary", "[项目总览] [已有术语]", "[Project overview] [Existing terms]";
+    WIKI_LIMITS, "limits", "执行限制", "Execution limits";
+    WIKI_PAGE_GROUP, "page_group", "文档生成", "Documents";
+    WIKI_SYMBOL_GROUP, "symbol_group", "符号解读", "Symbols";
+    WIKI_PAGE_HELP, "page_help", "目录探索按整次规划计数。生成总览、章节正文、重写或增量更新时，每页独立计数。", "Tool limits apply to the entire directory plan. Each overview, chapter, rewrite or incremental update has its own budget.";
+    WIKI_SYMBOL_HELP, "symbol_help", "仅用于类与方法解读，独立于文档生成。", "These limits apply only to class and method explanations.";
+    WIKI_ROUNDS, "rounds", "最大工具轮次", "Maximum tool rounds";
+    WIKI_CALLS, "calls", "最大工具调用次数", "Maximum tool calls";
+    WIKI_RESULT, "result", "单次工具结果字符数", "Characters per tool result";
+    WIKI_TOTAL, "total", "累计工具结果字符数", "Total tool result characters";
+    WIKI_RETRIES, "retries", "目录校验失败后最多纠错次数", "Maximum retries after directory validation fails";
+    WIKI_FAILURES, "failures", "连续失败后停止队列（页）", "Stop after consecutive failed pages";
+    WIKI_INTEGER, "integer", "请输入十进制整数。", "Enter a decimal integer.";
+    WIKI_RANGE, "range", "请输入 {min} 到 {max} 之间的整数。", "Enter an integer from {min} to {max}.";
+    WIKI_ALLOWED, "allowed", "允许范围 {min}–{max}，默认 {default}", "Range {min}–{max}, default {default}";
+    WIKI_RESET_FIELD, "reset_field", "恢复", "Reset";
+    WIKI_RESET_FIELD_HINT, "reset_field_hint", "将「{name}」恢复为 {default}", "Reset {name} to {default}";
+    WIKI_TOTAL_SMALL, "total_small", "累计上限不能低于单次上限。", "The total must cover at least one result.";
+    WIKI_COST, "cost", "高于默认值，可能增加耗时、上下文占用和费用。", "Above the default. This may increase response time, context use and cost.";
+    WIKI_TOKEN, "token", "工具结果按字符计数，模型的 Token 限制仍独立生效。", "Results are counted in characters. The model’s token limit still applies separately.";
+    WIKI_RESET_BUDGET, "reset_budget", "恢复本组默认值", "Reset this group";
+    WIKI_ADVANCED_HINT, "advanced_hint", "目录纠错与批量失败处理", "Outline validation and batch failures";
+    WIKI_RETRY_HINT, "retry_hint", "设为 0 时，目录校验失败后不再纠错。探索期间仍可发起多次模型请求。", "Set to 0 to skip corrections after validation fails. Exploration can still involve multiple model requests.";
+    WIKI_FAILURE_HINT, "failure_hint", "生成成功后重新计数，取消不计为失败。", "A success resets the count. Cancellations do not count as failures.";
+    WIKI_RESET_ADVANCED, "reset_advanced", "恢复高级设置默认值", "Reset advanced settings";
+    WIKI_SAVE_SCOPE, "save_scope", "保存所有仓库的 Wiki 设置，仅对新任务生效。", "Wiki settings apply to new tasks in all repositories.";
+    WIKI_SAVED, "saved", "Wiki 生成设置已保存", "Wiki generation settings saved";
+    WIKI_DIRTY, "dirty", "Wiki 生成设置有未保存的更改", "Unsaved Wiki settings";
+    WIKI_INVALID, "invalid", "请先修正输入，点击保存可定位错误。", "Correct the input first. Select Save to locate the error.";
+    WIKI_RESET_ALL, "reset_all", "恢复全部默认值", "Reset all Wiki settings";
+    WIKI_DISCARD, "discard", "取消更改", "Discard";
+    WIKI_DISCARD_HINT, "discard_hint", "放弃本次 Wiki 更改，恢复上次保存的设置", "Discard Wiki edits and return to the last saved settings";
+    WIKI_SAVE_FAILURE, "save_failure", "Wiki 设置保存失败，草稿已保留。{error}", "Could not save Wiki settings. Your draft was kept. {error}";
+    WIKI_LOAD_FAILURE, "load_failure", "无法读取 Wiki 生成设置，暂用默认值。原数据已保留，修复后请重新读取。", "Could not read Wiki settings. Defaults are in use and the original data is intact. Reload after fixing the problem.";
+    WIKI_RELOAD, "reload", "重新读取", "Reload";
+}
 
 #[cfg(test)]
 #[test]

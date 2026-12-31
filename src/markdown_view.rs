@@ -9,6 +9,9 @@
 
 #[path = "ui_resources/markdown_view_messages.rs"]
 mod messages;
+mod rows;
+
+pub(crate) use rows::MdRows;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -524,44 +527,42 @@ pub(crate) fn count_markdown_matches(blocks: &[MdBlock], query: &str, case_sensi
                 count += find_line_matches(&joined, query, case_sensitive).len();
             }
             MdBlock::Paragraph(lines) => {
-                for line in lines {
-                    let joined = join_spans_text(&line.spans);
-                    count += find_line_matches(&joined, query, case_sensitive).len();
-                }
+                count += count_paragraph_matches(lines, query, case_sensitive);
             }
             MdBlock::Code { text, .. } => {
-                let body = text.strip_suffix('\n').unwrap_or(text);
-                count += find_line_matches(body, query, case_sensitive).len();
+                count += find_line_matches(code_body(text), query, case_sensitive).len();
             }
             MdBlock::Quote(inner) => {
                 count += count_markdown_matches(inner, query, case_sensitive);
             }
             MdBlock::Table { headers, rows, .. } => {
-                let col_count = headers
-                    .len()
-                    .max(rows.iter().map(Vec::len).max().unwrap_or(0))
-                    .max(1);
-                if !headers.is_empty() {
-                    for col in 0..col_count {
-                        if let Some(cell) = headers.get(col) {
-                            let joined = join_spans_text(cell);
-                            count += find_line_matches(&joined, query, case_sensitive).len();
-                        }
-                    }
-                }
-                for row in rows {
-                    for col in 0..col_count {
-                        if let Some(cell) = row.get(col) {
-                            let joined = join_spans_text(cell);
-                            count += find_line_matches(&joined, query, case_sensitive).len();
-                        }
-                    }
-                }
+                count += count_table_matches(headers, rows, query, case_sensitive);
             }
             MdBlock::Rule => {}
         }
     }
     count
+}
+
+fn count_paragraph_matches(lines: &[MdLine], query: &str, case_sensitive: bool) -> usize {
+    lines.iter().map(|line| {
+        find_line_matches(&join_spans_text(&line.spans), query, case_sensitive).len()
+    }).sum()
+}
+
+fn count_table_matches(
+    headers: &[Vec<MdInlineSpan>],
+    rows: &[Vec<Vec<MdInlineSpan>>],
+    query: &str,
+    case_sensitive: bool,
+) -> usize {
+    headers.iter().chain(rows.iter().flatten()).map(|cell| {
+        find_line_matches(&join_spans_text(cell), query, case_sensitive).len()
+    }).sum()
+}
+
+fn code_body(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
 }
 
 fn join_spans_text(spans: &[MdInlineSpan]) -> String {
@@ -636,7 +637,7 @@ pub(crate) fn render_markdown_blocks_ex(
     let mut seq = 0usize;
     let mut match_cursor = 0usize;
     let gap = if comfortable_reading {
-        px(ui_theme::SPACE_3)
+        px(ui_theme::SPACE_4)
     } else {
         px(ui_theme::SPACE_1)
     };
@@ -695,26 +696,34 @@ fn render_block(
 ) -> gpui::AnyElement {
     match block {
         MdBlock::Heading { level, spans } => {
-            let size = if comfortable {
+            // 舒适阅读模式（Code Wiki）拉开标题字号阶梯，并为非首块 H2 增加顶部细分隔线作为章节换气点。
+            let (size, top_margin, h2_divider, weight) = if comfortable {
                 match level {
-                    1 => 18.0,
-                    2 => 15.0,
-                    _ => 13.5,
+                    1 => (20.0, 12.0, false, FontWeight::BOLD),
+                    2 => (16.5, 16.0, top_block_index != Some(0), FontWeight::BOLD),
+                    3 => (14.5, 10.0, false, FontWeight::SEMIBOLD),
+                    _ => (13.5, 6.0, false, FontWeight::SEMIBOLD),
                 }
             } else {
-                match level {
+                let s = match level {
                     1 => 15.0,
                     2 => 13.0,
                     _ => 12.0,
-                }
+                };
+                (s, 4.0, false, FontWeight::BOLD)
             };
             let id = next_id(id_prefix, "h", seq);
             let mut heading_div = div()
                 .relative()
                 .flex_none()
-                .mt(px(if comfortable { 6.0 } else { 4.0 }))
+                .mt(px(top_margin))
+                .when(h2_divider, |this| {
+                    this.pt(px(12.0))
+                        .border_t_1()
+                        .border_color(rgb(ui_theme::BORDER_MUTED))
+                })
                 .text_size(px(size))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(weight)
                 .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                 .child(md_styled_text(id, spans, on_link, search, match_cursor));
             if let (Some(block_idx), Some(tracker)) = (top_block_index, on_heading_paint) {
@@ -734,21 +743,9 @@ fn render_block(
             }
             heading_div.into_any_element()
         }
-        MdBlock::Paragraph(lines) => {
-            let line_h = if comfortable { 22.0 } else { 18.0 };
-            let text_sz = if comfortable { 13.0 } else { 12.0 };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(if comfortable { 3.0 } else { 0.0 }))
-                .min_w(px(0.0))
-                .text_size(px(text_sz))
-                .children(lines.iter().map(|line| {
-                    let id = next_id(id_prefix, "p", seq);
-                    render_line(id, line, line_h, on_link, search, match_cursor)
-                }))
-                .into_any_element()
-        }
+        MdBlock::Paragraph(lines) => render_paragraph(
+            id_prefix, lines, seq, match_cursor, on_link, search, comfortable,
+        ),
         MdBlock::Code { lang, text } => render_code_block(
             id_prefix,
             lang,
@@ -760,44 +757,60 @@ fn render_block(
             comfortable,
         ),
         MdBlock::Quote(blocks) => {
-            let mut quote_div = div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .border_l(px(if comfortable { 3.0 } else { 2.0 }))
-                .border_color(rgb(if comfortable {
-                    ui_theme::PRIMARY
-                } else {
-                    ui_theme::BORDER_MUTED
-                }))
-                .text_color(rgb(ui_theme::CONTENT_SECONDARY));
+            let children = blocks.iter().map(|inner| {
+                render_block(
+                    id_prefix,
+                    None,
+                    inner,
+                    seq,
+                    match_cursor,
+                    on_link,
+                    on_copy,
+                    None,
+                    search,
+                    comfortable,
+                )
+            });
             if comfortable {
-                // 舒适阅读模式下以柔和 Callout 卡片呈现关键约束与注意事项。
-                quote_div = quote_div
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded_r(px(ui_theme::RADIUS_MD))
-                    .bg(rgb(ui_theme::WB_SECTION_HEADER));
-            } else {
-                quote_div = quote_div.pl_2().py_1();
-            }
-            quote_div
-                .children(blocks.iter().map(|inner| {
-                    render_block(
-                        id_prefix,
-                        None,
-                        inner,
-                        seq,
-                        match_cursor,
-                        on_link,
-                        on_copy,
-                        None,
-                        search,
-                        comfortable,
+                // 舒适阅读模式采用 Nuxt/Mintlify 风格 Callout：1px 细外环 + 独立左缘 3px 主色强调条。
+                div()
+                    .flex_none()
+                    .flex()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded(px(ui_theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                    .bg(rgb(ui_theme::WB_SECTION_HEADER))
+                    .overflow_hidden()
+                    .child(div().flex_none().w(px(3.0)).bg(rgb(ui_theme::PRIMARY)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(6.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                            .children(children),
                     )
-                }))
-                .into_any_element()
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pl_2()
+                    .py_1()
+                    .border_l(px(2.0))
+                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .children(children)
+                    .into_any_element()
+            }
         }
         MdBlock::Table {
             alignments,
@@ -808,6 +821,8 @@ fn render_block(
             alignments,
             headers,
             rows,
+            0..rows.len(),
+            &TableLayout::new(headers, rows, false),
             seq,
             match_cursor,
             on_link,
@@ -823,6 +838,32 @@ fn render_block(
     }
 }
 
+const READING_LINE_GAP: f32 = 4.0;
+
+fn render_paragraph(
+    id_prefix: &str,
+    lines: &[MdLine],
+    seq: &mut usize,
+    match_cursor: &mut usize,
+    on_link: Option<&MdLinkHandler>,
+    search: Option<&MdSearchHighlight>,
+    comfortable: bool,
+) -> gpui::AnyElement {
+    let line_h = if comfortable { 23.0 } else { 18.0 };
+    let text_sz = if comfortable { 14.0 } else { 12.0 };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(if comfortable { READING_LINE_GAP } else { 0.0 }))
+        .min_w(px(0.0))
+        .text_size(px(text_sz))
+        .children(lines.iter().map(|line| {
+            let id = next_id(id_prefix, "p", seq);
+            render_line(id, line, line_h, on_link, search, match_cursor)
+        }))
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_code_block(
     id_prefix: &str,
@@ -836,14 +877,98 @@ fn render_code_block(
 ) -> gpui::AnyElement {
     let id = next_id(id_prefix, "code", seq);
     let copy_id = next_id(id_prefix, "code-copy", seq);
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let is_mermaid = comfortable && lang.eq_ignore_ascii_case("mermaid");
-
-    let (search_ranges, active_offset) = markdown_search_ranges(body, search, match_cursor);
-
+    let body = code_body(text);
+    let (ranges, offset) = markdown_search_ranges(body, search, match_cursor);
+    let (content, anchor) = code_text_element(id, body, ranges, offset, search);
     let copy_text = body.to_string();
+    render_code_frame(
+        lang, copy_id, move || copy_text.clone(), on_copy, content, anchor, comfortable, true, true,
+    )
+}
+
+fn code_text_element(
+    id: String,
+    body: &str,
+    ranges: Vec<(Range<usize>, bool)>,
+    offset: Option<usize>,
+    search: Option<&MdSearchHighlight>,
+) -> (gpui::AnyElement, Option<gpui::AnyElement>) {
+    if ranges.is_empty() && offset.is_none() {
+        return (gpui_kit::base::SelectableText::new(id, body.to_string()).into_any_element(), None);
+    }
+    let highlights = ranges.into_iter().map(|(range, active)| {
+        (range, search_style(HighlightStyle::default(), active))
+    });
+    let styled = StyledText::new(body.to_string()).with_highlights(highlights);
+    let anchor = active_match_anchor(&styled, search, offset);
+    (styled.into_any_element(), anchor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_frame(
+    lang: &str,
+    copy_id: String,
+    copy_text: impl Fn() -> String + 'static,
+    on_copy: Option<&MdCopyHandler>,
+    code_body_el: gpui::AnyElement,
+    match_anchor: Option<gpui::AnyElement>,
+    comfortable: bool,
+    first: bool,
+    last: bool,
+) -> gpui::AnyElement {
+    let is_mermaid = comfortable && lang.eq_ignore_ascii_case("mermaid");
+    let radius = if comfortable {
+        ui_theme::RADIUS_MD
+    } else {
+        ui_theme::RADIUS_SM
+    };
+    let mut container = div()
+        .relative()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_r_1()
+        .when(first, |this| this.mt_1().rounded_t(px(radius)).border_t_1())
+        .when(last, |this| this.mb_1().rounded_b(px(radius)).border_b_1())
+        .border_color(rgb(if is_mermaid {
+            ui_theme::BORDER_STRONG
+        } else {
+            ui_theme::BORDER_MUTED
+        }))
+        .bg(rgb(ui_theme::SURFACE_SUNKEN))
+        .overflow_hidden();
+
+    if first && (comfortable || !lang.is_empty()) {
+        container = container.child(code_header(lang, copy_id, copy_text, on_copy, comfortable, is_mermaid));
+    }
+    let padding_y = px(if comfortable { 10.0 } else { 4.0 });
+    container = container.child(
+        div()
+            .px(px(if comfortable { 14.0 } else { 8.0 }))
+            .when(first, |this| this.pt(padding_y))
+            .when(last, |this| this.pb(padding_y))
+            .font_family("Consolas")
+            .text_size(px(if comfortable { 12.5 } else { 11.0 }))
+            .line_height(px(if comfortable { 19.5 } else { 16.0 }))
+            .cursor_text()
+            .child(code_body_el),
+    );
+
+    container.children(match_anchor).into_any_element()
+}
+
+fn code_header(
+    lang: &str,
+    copy_id: String,
+    copy_text: impl Fn() -> String + 'static,
+    on_copy: Option<&MdCopyHandler>,
+    comfortable: bool,
+    is_mermaid: bool,
+) -> gpui::Div {
     let copy_handler = on_copy.cloned();
     let copy_btn = div()
+        .debug_selector(|| copy_id.clone())
         .id(gpui::SharedString::from(copy_id))
         .flex_none()
         .px(px(7.0))
@@ -861,14 +986,13 @@ fn render_code_block(
         })
         .tooltip(|_w, cx| tooltip_text(khaslana::ui_i18n::text(messages::COPY_CODE_TOOLTIP), cx))
         .on_click(move |_ev, _win, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_text()));
             if let Some(cb) = &copy_handler {
                 cb(cx);
             }
         })
         .child(khaslana::ui_i18n::text(messages::COPY_CODE));
 
-    let show_header = comfortable || !lang.is_empty();
     let header_title = if is_mermaid {
         khaslana::ui_i18n::text(messages::MERMAID_FALLBACK_TITLE).to_string()
     } else if !lang.is_empty() {
@@ -877,92 +1001,64 @@ fn render_code_block(
         "text".to_string()
     };
 
-    let mut match_anchor = None;
-    let code_body_el = if !search_ranges.is_empty() {
-        let highlights = search_ranges.into_iter().map(|(range, active)| {
-            (range, search_style(HighlightStyle::default(), active))
-        });
-        let styled = StyledText::new(body.to_string()).with_highlights(highlights);
-        match_anchor = active_match_anchor(&styled, search, active_offset);
-        styled.into_any_element()
-    } else {
-        gpui_kit::base::SelectableText::new(id, body.to_string()).into_any_element()
-    };
-
-    let mut container = div()
-        .relative()
-        .flex_none()
+    div()
         .flex()
-        .flex_col()
-        .my_1()
-        .rounded(px(ui_theme::RADIUS_SM))
-        .border_1()
-        .border_color(rgb(if is_mermaid {
-            ui_theme::BORDER_STRONG
-        } else {
-            ui_theme::BORDER_MUTED
-        }))
-        .bg(rgb(ui_theme::SURFACE_SUNKEN))
-        .overflow_hidden();
-
-    if show_header {
-        container = container.child(
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(if comfortable { 12.0 } else { 8.0 }))
+        .py(px(5.0))
+        .bg(rgb(ui_theme::WB_SECTION_HEADER))
+        .border_b_1()
+        .border_color(rgb(ui_theme::BORDER_MUTED))
+        .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
                 .gap(px(8.0))
-                .px(px(if comfortable { 12.0 } else { 8.0 }))
-                .py(px(5.0))
-                .bg(rgb(ui_theme::WB_SECTION_HEADER))
-                .border_b_1()
-                .border_color(rgb(ui_theme::BORDER_MUTED))
+                .min_w(px(0.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family("Consolas")
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if is_mermaid {
-                                    ui_theme::PRIMARY
-                                } else {
-                                    ui_theme::CONTENT_SECONDARY
-                                }))
-                                .child(header_title),
-                        )
-                        .when(is_mermaid, |this| {
-                            this.child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                    .truncate()
-                                    .child(khaslana::ui_i18n::text(messages::MERMAID_FALLBACK_HINT)),
-                            )
-                        }),
+                        .flex_none()
+                        .font_family("Consolas")
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if is_mermaid {
+                            ui_theme::PRIMARY
+                        } else {
+                            ui_theme::CONTENT_SECONDARY
+                        }))
+                        .child(header_title),
                 )
-                .child(copy_btn),
-        );
+                .when(is_mermaid, |this| {
+                    this.child(
+                        div()
+                            .min_w(px(0.0))
+                            .text_size(px(10.5))
+                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                            .truncate()
+                            .child(khaslana::ui_i18n::text(messages::MERMAID_FALLBACK_HINT)),
+                    )
+                }),
+        )
+        .child(copy_btn)
+}
+
+#[derive(Debug)]
+struct TableLayout {
+    widths: Vec<f32>,
+    scroll: Option<gpui::ScrollHandle>,
+}
+
+impl TableLayout {
+    fn new(headers: &[Vec<MdInlineSpan>], rows: &[Vec<Vec<MdInlineSpan>>], split: bool) -> Self {
+        let cols = headers.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        Self {
+            widths: compute_table_column_widths(headers, rows, cols),
+            // 所有分段共用横向偏移，避免滚动某一段时与相邻段错列。
+            scroll: split.then(gpui::ScrollHandle::new),
+        }
     }
-
-    container = container.child(
-        div()
-            .px(px(if comfortable { 12.0 } else { 8.0 }))
-            .py(px(if comfortable { 8.0 } else { 4.0 }))
-            .font_family("Consolas")
-            .text_size(px(if comfortable { 12.0 } else { 11.0 }))
-            .line_height(px(if comfortable { 18.0 } else { 16.0 }))
-            .cursor_text()
-            .child(code_body_el),
-    );
-
-    container.children(match_anchor).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,21 +1067,22 @@ fn render_table(
     alignments: &[MdTableAlign],
     headers: &[Vec<MdInlineSpan>],
     rows: &[Vec<Vec<MdInlineSpan>>],
+    range: Range<usize>,
+    layout: &TableLayout,
     seq: &mut usize,
     match_cursor: &mut usize,
     on_link: Option<&MdLinkHandler>,
     search: Option<&MdSearchHighlight>,
     comfortable: bool,
 ) -> gpui::AnyElement {
-    let col_count = headers
-        .len()
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(1);
-    let cell_px = if comfortable { 10.0 } else { 8.0 };
-    let cell_py = if comfortable { 7.0 } else { 5.0 };
-    let font_sz = if comfortable { 12.0 } else { 11.5 };
+    let first = range.start == 0;
+    let last = range.end == rows.len();
+    let col_widths = &layout.widths;
+    let col_count = col_widths.len();
+    let cell_px = if comfortable { 12.0 } else { 8.0 };
+    let cell_py = if comfortable { 8.0 } else { 5.0 };
+    let font_sz = if comfortable { 12.5 } else { 11.5 };
 
-    let col_widths = compute_table_column_widths(headers, rows, col_count);
     let total_min_px: f32 = col_widths.iter().sum();
     let horizontal_scroll = total_min_px > 680.0 || col_count >= 5;
     let total_weight = total_min_px.max(1.0);
@@ -995,8 +1092,10 @@ fn render_table(
         .flex()
         .flex_col()
         .w_full()
-        .rounded(px(ui_theme::RADIUS_MD))
-        .border_1()
+        .border_l_1()
+        .border_r_1()
+        .when(first, |this| this.rounded_t(px(ui_theme::RADIUS_MD)).border_t_1())
+        .when(last, |this| this.rounded_b(px(ui_theme::RADIUS_MD)).border_b_1())
         .border_color(rgb(ui_theme::BORDER_MUTED))
         .overflow_hidden()
         .text_size(px(font_sz));
@@ -1006,7 +1105,7 @@ fn render_table(
         table = table.min_w(px(0.0));
     }
 
-    if !headers.is_empty() {
+    if first && !headers.is_empty() {
         let mut head_row = div()
             .flex()
             .w_full()
@@ -1036,7 +1135,7 @@ fn render_table(
         table = table.child(head_row);
     }
 
-    for row in rows {
+    for row in &rows[range] {
         let mut row_div = div()
             .flex()
             .w_full()
@@ -1075,6 +1174,7 @@ fn render_table(
             .w_full()
             .min_w(px(0.0))
             .overflow_x_scroll()
+            .when_some(layout.scroll.as_ref(), |this, handle| this.track_scroll(handle))
             .child(table)
             .into_any_element()
     } else {

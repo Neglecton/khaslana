@@ -49,6 +49,7 @@ impl RepositoryView {
         let (tx, rx) = async_channel::unbounded();
         let credential_store = Arc::new(KeyringCredentialStore::with_storage(storage.clone()));
         let ai_settings = Self::load_ai_provider_settings(&storage);
+        let (wiki_ai_preferences, wiki_ai_form) = ai_settings_page::wiki::WikiSettingsForm::load(&storage);
         let remote_credential_bindings =
             Arc::new(Mutex::new(Self::load_remote_credential_bindings(&storage)));
         let proxy_settings = Self::load_proxy_settings(&storage);
@@ -299,6 +300,8 @@ impl RepositoryView {
             ai_api_type_select: None,
             ai_advanced_expanded: false,
             ai_extensions: ai_extensions_view::AiExtensionsUiState::new(cx),
+            wiki_ai_preferences,
+            wiki_ai_form,
             ai_base_url: TextFieldState::localized(cx, messages::BASE_URL_E_G_HTTPS_API_OPENAI_COM_V1),
             ai_api_key: TextFieldState::new(cx, "API Key").secret(),
             ai_model: TextFieldState::localized(cx, messages::MODEL_NAME_E_G_GPT_O_MINI),
@@ -372,6 +375,7 @@ impl RepositoryView {
             staging_dir_for_install: None,
             active_wiki_jobs: HashMap::new(),
             wiki_job_seq: 0,
+            wiki_entry: Default::default(),
             proxy_http_url: TextFieldState::localized(cx, messages::HTTP_PROXY_URL)
                 .with_value(proxy_custom.http_proxy),
             proxy_https_url: TextFieldState::localized(cx, messages::HTTPS_PROXY_URL)
@@ -653,6 +657,7 @@ impl RepositoryView {
         if self.active_tab == Some(tab_id) || self.tab(tab_id).is_none() {
             return;
         }
+        self.cancel_wiki_entry();
         let previous_mode = self.current_tab_main_mode();
         if self.active_dialog == Some(DialogState::SubmoduleManager) {
             self.close_dialog();
@@ -723,6 +728,7 @@ impl RepositoryView {
     }
 
     fn close_tab_inner(&mut self, tab_id: RepoTabId, dismiss_popups: bool) {
+        if self.wiki_entry.involves(tab_id) { self.cancel_wiki_entry(); }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
@@ -1796,6 +1802,9 @@ impl RepositoryView {
         if field == FieldId::BrowseFileSearch {
             self.on_browse_file_search_changed();
         }
+        if field == FieldId::WikiProjectFilter {
+            self.on_wiki_project_filter_changed();
+        }
         if field == FieldId::WikiSearch {
             self.on_wiki_search_changed();
         }
@@ -1968,6 +1977,7 @@ impl RepositoryView {
             FieldId::BrowseFileSearch => &mut self.browse_file_search,
             FieldId::BrowseCodeSearch => &mut self.browse_code_search,
             FieldId::WikiSearch => &mut self.wiki_search,
+            FieldId::WikiProjectFilter => &mut self.wiki_project_filter,
             FieldId::WikiFind => &mut self.wiki_find,
             FieldId::CommitGraphSearch => &mut self.commit_graph_search,
             FieldId::CommitGraphBranchSearch => &mut self.commit_graph_branch_search,
@@ -2061,6 +2071,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn close_popups(&mut self) {
+        self.cancel_wiki_entry();
         if self.active_dialog == Some(DialogState::RemoteDevice) {
             self.cancel_device_dialog_task();
             self.device_dialog.clear();
@@ -2606,6 +2617,7 @@ impl RepositoryView {
     }
 
     pub(crate) fn close_dialog(&mut self) {
+        if self.active_dialog == Some(DialogState::WikiIndexPrompt) { self.cancel_wiki_entry(); }
         if self.active_dialog == Some(DialogState::ConfirmWindowClose) {
             self.cancel_window_close();
             return;
@@ -2855,10 +2867,15 @@ impl RepositoryView {
                 self.reset_proxy_form_from_settings();
             }
             SettingsCategory::Ai => {
-                self.reset_ai_form_from_settings();
-                self.ai_extensions.tab = ai_extensions_view::AiSettingsTab::Connection;
+                // 同一设置会话中切换到 Wiki 或语言设置再返回，保留连接草稿及校验状态。
+                if !self.ai_extensions.form_initialized {
+                    self.reset_ai_form_from_settings();
+                    self.ai_extensions.tab = ai_extensions_view::AiSettingsTab::Connection;
+                    self.ai_extensions.form_initialized = true;
+                }
                 self.refresh_ai_extensions();
             }
+            SettingsCategory::Wiki => self.wiki_ai_form.open_split(),
             SettingsCategory::ExternalMerge => {
                 self.reset_external_merge_form_from_settings();
             }
@@ -2880,6 +2897,8 @@ impl RepositoryView {
             self.request_overlay_focus_restore();
         }
         self.settings_center = None;
+        self.ai_extensions.form_initialized = false;
+        self.wiki_ai_form.close();
         // 关闭设置中心时清掉可能残留的「保存并继续」待处理冲突路径，
         // 等价于原外部合并「取消」按钮的清理职责。
         external_merge_view::clear_pending_external_merge_path();
@@ -3287,6 +3306,7 @@ impl RepositoryView {
             self.last_error = Some(khaslana::ui_i18n::encode_with_messages(messages::COULD_NOT_SAVE_AI_SETTINGS, &[], &[("err", &err.to_string())]));
             return false;
         }
+        self.invalidate_wiki_service_if_changed(&settings);
         self.ai_settings = settings;
         self.status = khaslana::ui_i18n::encode(messages::AI_SETTINGS_SAVED, &[]);
         self.last_error = None;

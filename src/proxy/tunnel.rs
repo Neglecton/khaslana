@@ -94,11 +94,15 @@ pub(crate) struct CancelWatch {
 
 impl CancelWatch {
     pub(crate) fn start(stream: &std::net::TcpStream, cancel: &Arc<AtomicBool>) -> Result<Self> {
+        let cancel = cancel.clone();
+        Self::start_when(stream, move || cancel.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn start_when(stream: &std::net::TcpStream, stopped: impl Fn() -> bool + Send + 'static) -> Result<Self> {
         let socket = Arc::new(stream.try_clone().map_err(|_| error(PROXY_TUNNEL))?);
         let weak = Arc::downgrade(&socket);
-        let cancel = cancel.clone();
         let task = runtime()?.spawn(async move {
-            while !cancel.load(Ordering::Relaxed) {
+            while !stopped() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             if let Some(stream) = weak.upgrade() {

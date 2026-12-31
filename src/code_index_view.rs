@@ -670,8 +670,8 @@ impl RepositoryView {
             let busy = self.code_index_task.as_ref().is_some_and(|t|
                 t.repo_path == repo_key && !t.cancel.load(Ordering::Relaxed));
             if !busy && (!was_enabled || self.code_index_queue.position(repo_key).is_none()) {
-                self.code_index_queue.push(repo_key,
-                    !was_enabled || !self.code_index_stats.contains_key(repo_key), true, true);
+                // 首次开启也先核对已有工作区和提交基准，只有显式重建才强制全量。
+                self.code_index_queue.push(repo_key, false, true, true);
             }
         } else {
             self.code_index_enabled_cache.remove(repo_key);
@@ -852,25 +852,14 @@ impl RepositoryView {
         let Some(db_path) = Self::index_db_path(repo_key) else {
             return;
         };
-        let dir = db_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| db_path.clone());
-        match std::fs::remove_dir_all(&dir) {
+        match khaslana::code_index::remove_workspace_index(Path::new(repo_key), &db_path) {
             Ok(()) => {
                 self.code_index_stats_requests.remove(repo_key);
                 self.code_index_stats.remove(repo_key);
                 self.notify_success(khaslana::ui_i18n::text(messages::INDEX_DATA_DELETED), cx);
             }
             Err(err) => {
-                // 目录不存在视为已删除。
-                if dir.exists() {
-                    self.notify_error(khaslana::ui_i18n::format(messages::FAILED_TO_DELETE_INDEX_DATA_ERR, &[("err", &(err).to_string())]), cx);
-                    return;
-                }
-                self.code_index_stats_requests.remove(repo_key);
-                self.code_index_stats.remove(repo_key);
-                self.notify_success(khaslana::ui_i18n::text(messages::INDEX_DATA_DELETED), cx);
+                self.notify_error(khaslana::ui_i18n::format(messages::FAILED_TO_DELETE_INDEX_DATA_ERR, &[("err", &err.to_string())]), cx);
             }
         }
         cx.notify();
