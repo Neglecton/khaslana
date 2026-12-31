@@ -3,9 +3,43 @@ use crate::ai::messages::ai_error;
 use super::*;
 use crate::ai::config::AiApiType;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 mod responses;
 mod anthropic;
 mod sse;
+
+/// 只在即将发送和解析出实际模型输出时更新。响应头、心跳和未成事件的字节均不续期。
+struct WikiProgress {
+    cancel: Option<Arc<AtomicBool>>,
+    timeout: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+impl WikiProgress {
+    fn advance(&self) {
+        let mut last = self.last.lock().unwrap();
+        let now = Instant::now();
+        // 监控关闭套接字后，缓冲区里迟到的事件不能把已超时的请求重新变成成功。
+        if last.is_none_or(|at| now.duration_since(at) < self.timeout) { *last = Some(now); }
+    }
+
+    fn expired(&self) -> bool {
+        self.last.lock().unwrap().is_some_and(|at| at.elapsed() >= self.timeout)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn stopped(&self) -> bool { self.cancelled() || self.expired() }
+}
+
+fn wiki_timeout() -> AgentStreamError {
+    AgentStreamError::fatal_error(ai_error!("ai.wiki.stream_timeout",
+        "Wiki 请求超时，未能及时收到有效输出。请检查模型服务或调整请求超时设置。",
+        "The Wiki request timed out waiting for model output. Check the model service or adjust the request timeout."))
+}
 
 impl ChatClient {
     /// 非流式工具回合；当前业务优先流式，保留同步协议入口。
@@ -27,6 +61,56 @@ impl ChatClient {
     }
 
     pub(super) fn request_protocol(&self, messages: &[AgentChatMessage], tools: &[ToolSchema], max_tokens: u32, stream: bool, on_delta: &mut impl FnMut(StreamDelta), should_stop: &impl Fn() -> bool) -> Result<AgentTurn, AgentStreamError> {
+        self.send_protocol(messages, tools, max_tokens, stream, on_delta, should_stop, None)
+    }
+
+    /// Wiki 请求绑定到配置的服务路径。同源跳转也不能转发原请求，计数只发生在真正发送前。
+    pub fn request_wiki_stream_until(
+        &self,
+        messages: &[AgentChatMessage],
+        tools: &[ToolSchema],
+        max_tokens: u32,
+        on_delta: &mut impl FnMut(StreamDelta),
+        should_stop: &impl Fn() -> bool,
+    ) -> Result<AgentTurn, AgentStreamError> {
+        self.request_wiki_stream_counted(messages, tools, max_tokens, on_delta, should_stop, &mut || {}, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn request_wiki_stream_counted(
+        &self,
+        messages: &[AgentChatMessage],
+        tools: &[ToolSchema],
+        max_tokens: u32,
+        on_delta: &mut impl FnMut(StreamDelta),
+        should_stop: &impl Fn() -> bool,
+        on_send: &mut dyn FnMut(),
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<AgentTurn, AgentStreamError> {
+        let progress = Arc::new(WikiProgress {
+            cancel, timeout: Duration::from_secs(self.settings.request_timeout_secs.max(1)), last: Mutex::new(None),
+        });
+        let result = self.send_protocol(messages, tools, max_tokens, true, on_delta,
+            &|| progress.stopped() || should_stop(), Some((on_send, &progress)));
+        // shutdown 在不同传输阶段可能表现为 EOF、TLS 错误或普通网络错误，优先保留中止原因。
+        if progress.cancelled() || should_stop() {
+            return Err(AgentStreamError::fatal_error(ai_error!("ai.wiki.cancelled", "Wiki 请求已取消", "Wiki request cancelled")));
+        }
+        if progress.expired() { return Err(wiki_timeout()); }
+        validate_agent_turn(result?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_protocol(
+        &self,
+        messages: &[AgentChatMessage],
+        tools: &[ToolSchema],
+        max_tokens: u32,
+        stream: bool,
+        on_delta: &mut impl FnMut(StreamDelta),
+        should_stop: &impl Fn() -> bool,
+        mut wiki: Option<(&mut dyn FnMut(), &Arc<WikiProgress>)>,
+    ) -> Result<AgentTurn, AgentStreamError> {
         if should_stop() { return Err(AgentStreamError::fatal_error(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted"))); }
         let body = build_body(&self.settings, messages, tools, max_tokens, stream)?;
         let url = format!("{}{}", self.settings.normalized_base_url(), self.settings.api_type.endpoint_path());
@@ -35,22 +119,45 @@ impl ChatClient {
             if should_stop() {
                 return Err(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted").into());
             }
-            let agent = self.build_agent(target, stream, started)?;
+            let agent = if let Some((_, progress)) = &wiki {
+                let watch = Arc::clone(progress);
+                self.agent_builder(target)?.build_watched(watch.timeout, move || watch.stopped())
+            } else {
+                self.build_agent(target, stream, started)?
+            };
             let mut request = agent.post(target).header("Content-Type", "application/json").header("User-Agent", AI_USER_AGENT);
             if self.settings.api_type == AiApiType::AnthropicMessages {
                 request = request.header("x-api-key", &self.settings.api_key).header("anthropic-version", "2023-06-01");
             } else {
                 request = request.header("Authorization", format!("Bearer {}", self.settings.api_key));
             }
-            Ok(request.send_json(&body)?)
+            if let Some((on_send, progress)) = &mut wiki {
+                if should_stop() {
+                    return Err(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted").into());
+                }
+                progress.advance();
+                on_send();
+            }
+            let response = request.send_json(&body)?;
+            if wiki.is_some() && response.status().is_redirection() {
+                return Err(ai_error!("ai.wiki.redirect_blocked", "Wiki 请求不允许重定向，请检查已配置的服务地址", "Wiki requests cannot follow redirects. Check the configured service URL.").into());
+            }
+            Ok(response)
         }).map_err(|error| match error {
             http::RequestError::Policy(error) => AgentStreamError::fatal_error(error),
+            http::RequestError::Transport(ureq::Error::Timeout(_)) if wiki.is_some() => wiki_timeout(),
+            http::RequestError::Transport(ureq::Error::Io(error)) if wiki.is_some() && error.kind() == std::io::ErrorKind::TimedOut => wiki_timeout(),
             http::RequestError::Transport(error) => classify_agent_http_error(error),
         })?;
         if should_stop() { return Err(AgentStreamError::fatal_error(ai_error!("ai.protocols.b949b24dc9a1", "AI 请求已中止", "AI request aborted"))); }
         let turn = if stream {
             let mut body = response.into_body();
-            sse::read(BufReader::new(body.as_reader()), self.settings.api_type, max_tokens, on_delta, should_stop)?
+            let reader = BufReader::new(body.as_reader());
+            if let Some((_, progress)) = wiki {
+                sse::read_with_progress(reader, self.settings.api_type, max_tokens, on_delta, should_stop, Some(progress))?
+            } else {
+                sse::read(reader, self.settings.api_type, max_tokens, on_delta, should_stop)?
+            }
         } else {
             let value: Value = response.body_mut().read_json().map_err(|e| AgentStreamError::transient_error(ai_error!("ai.protocols.2a3a2b1cc472", "AI 响应解析失败：{e}", "Failed to parse AI response: {e}", "e" => http::safe_error(&e))))?;
             parse_turn(self.settings.api_type, &value, max_tokens)?
@@ -127,6 +234,10 @@ fn call(v: &Value, id_key: &str, function: &Value, arguments_key: &str) -> Resul
 #[cfg(test)]
 #[path = "../../tests/ai/client_protocols.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/ai/wiki_stream.rs"]
+mod wiki_stream_tests;
 
 // 普通请求允许仅有思考链，由生成业务层给出用途相关错误；agent 必须有可执行回合。
 pub(super) fn validate_agent_turn(turn: AgentTurn) -> Result<AgentTurn, AgentStreamError> {

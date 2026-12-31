@@ -31,23 +31,7 @@ pub(crate) enum AiSettingsTab {
 }
 
 impl AiSettingsTab {
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Connection => 0,
-            Self::Skill => 1,
-            Self::Mcp => 2,
-            Self::Runtime => 3,
-        }
-    }
-
-    pub(crate) fn from_index(index: usize) -> Self {
-        match index {
-            1 => Self::Skill,
-            2 => Self::Mcp,
-            3 => Self::Runtime,
-            _ => Self::Connection,
-        }
-    }
+    pub(crate) const ALL: [Self; 4] = [Self::Connection, Self::Skill, Self::Mcp, Self::Runtime];
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +54,7 @@ fn discovered_mcp_tools(names: Vec<String>, previous: &[McpToolDraft],
 }
 
 pub(crate) struct AiExtensionsUiState {
+    pub(crate) form_initialized: bool,
     pub(crate) connection_test: crate::ai_settings_page::state::AiConnectionTestState,
     pub(crate) save_error: Option<String>,
     pub(crate) tab: AiSettingsTab,
@@ -100,6 +85,7 @@ pub(crate) struct AiExtensionsUiState {
 impl AiExtensionsUiState {
     pub(crate) fn new(cx: &mut Context<RepositoryView>) -> Self {
         Self {
+            form_initialized: false,
             connection_test: Default::default(),
             save_error: None,
             tab: AiSettingsTab::Connection,

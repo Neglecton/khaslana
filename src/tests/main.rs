@@ -451,6 +451,7 @@ fn settings_categories_include_about_with_unique_labels() {
         (SettingsCategory::GitConfig, "Git 配置"),
         (SettingsCategory::Proxy, "网络代理"),
         (SettingsCategory::Ai, "AI 设置"),
+        (SettingsCategory::Wiki, "Code Wiki"),
         (SettingsCategory::ExternalMerge, "合并工具"),
         (SettingsCategory::CodeIndex, "代码索引"),
         (SettingsCategory::Theme, "外观"),
@@ -462,6 +463,9 @@ fn settings_categories_include_about_with_unique_labels() {
     ];
     assert_eq!(categories.map(|(category, _)| category), crate::settings_center::SETTINGS_CATEGORY_ORDER);
     assert_eq!(crate::settings_center::settings_page_index(SettingsCategory::Ssh), 1);
+    assert_eq!(crate::settings_center::settings_page_index(SettingsCategory::Wiki),
+        crate::settings_center::settings_page_index(SettingsCategory::Ai) + 1);
+    assert_eq!(crate::settings_center::settings_pane_meta(SettingsCategory::Wiki).title, "Code Wiki");
     assert_eq!(crate::settings_center::settings_pane_meta(SettingsCategory::Ssh).title,
         khaslana::ui_i18n::text(crate::main_ui_resources::SSH));
     for (language, title) in [(khaslana::language::Language::ZhCn, "SSH 管理"), (khaslana::language::Language::En, "SSH management")] {

@@ -15,9 +15,16 @@ use serde::{Deserialize, Serialize};
 use crate::types::GitError;
 use crate::ui_i18n::{LocalizedMessage, UiMessage};
 
+pub mod access;
 pub mod agent;
+pub mod catalog;
+pub mod planning;
+pub mod preferences;
+pub mod project_tree;
 pub mod citations;
 pub mod cluster;
+pub mod downstream;
+pub mod diagnostics;
 pub mod export;
 pub mod prompt;
 pub mod staleness;
@@ -26,7 +33,9 @@ pub mod symbol_lens;
 pub mod workspace;
 
 /// Wiki 页面提示词契约版本号；后续提示词结构调整时递增。
-pub const WIKI_PROMPT_VERSION: u32 = 1;
+pub const WIKI_PROMPT_VERSION: u32 = 6;
+/// 从此版本起，总览的独立源码链接已经在生成时还原。章节提示词升级不改变旧总览的兼容边界。
+pub const WIKI_OVERVIEW_SOURCE_LINKS_VERSION: u32 = 5;
 
 /// 页面种类（MVP 仅保留总览与模块两类）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +127,7 @@ pub struct WikiStateRecord {
     /// 全站锁定输出语言（如 `zh-CN` / `en`），后续单页与符号解读均沿用此语言。
     pub language: String,
     /// 是否已完成首次外发源码轻确认。
+    /// 仅兼容旧版数据库，当前任务不以此字段决定是否执行。
     pub ai_authorized: bool,
     pub model: String,
     pub glossary_summary: String,

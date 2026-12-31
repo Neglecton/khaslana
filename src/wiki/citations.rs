@@ -14,7 +14,7 @@ use std::path::Path;
 use git2::Repository;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-use crate::code_index::{DetailOutcome, find_symbol_candidates, symbol_detail};
+use crate::code_index::open_read_only_if_exists;
 use crate::git::GitService;
 use crate::types::{DiffEncodingChoice, Result};
 
@@ -139,6 +139,32 @@ pub fn parse_wiki_uri(uri: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 仅还原被反引号完整包住的独立源码链接。代码块、链接标签中的代码和普通示例保持原样。
+/// 新生成的正文随后正常核验提交与行号，历史总览只在阅读时按其路径范围处理。
+pub(super) fn overview_source_links(markdown: &str, allowed: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !markdown.contains("`[") || !markdown.contains("](klado-src://") { return Cow::Borrowed(markdown); }
+    let mut replacements = Vec::new();
+    let mut nested = 0usize;
+    for (event, range) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => nested += 1,
+            Event::End(TagEnd::Link | TagEnd::Image) => nested = nested.saturating_sub(1),
+            Event::Code(text) if nested == 0 && text.starts_with('[') && text.ends_with(')') => {
+                let Some((label, uri)) = text[1..text.len() - 1].split_once("](") else { continue };
+                if label.trim().is_empty() || label.contains(['[', ']', '`', '\\', '<', '>', '|'])
+                    || uri.contains(['(', ')', '`', '|']) || uri.chars().any(char::is_whitespace) { continue; }
+                if let Some(src) = parse_source_uri(uri) && src.start_line.is_some() && allowed(&src.file_path) {
+                    replacements.push((range, text.into_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if replacements.is_empty() { Cow::Borrowed(markdown) }
+    else { Cow::Owned(apply_range_replacements(markdown, replacements)) }
 }
 
 /// 对一篇生成出的 Markdown 执行 0 Token 引文核验、非法引文原文区间降级，并汇总依赖项。
@@ -476,29 +502,14 @@ fn lookup_blob_oid(tree: &git2::Tree<'_>, rel_path: &str) -> Option<String> {
 }
 
 fn resolve_symbol_in_snapshot(snapshot_db: Option<&Path>, query: &str) -> Option<ResolvedSymbol> {
-    let db_path = snapshot_db?;
-    match symbol_detail(db_path, None, query).ok()? {
-        DetailOutcome::Found(detail) => Some(ResolvedSymbol {
-            qualified_name: detail.qualified_name,
-            file_path: detail.file_path.replace('\\', "/"),
-            start_line: detail.start_line,
-            end_line: detail.end_line,
-        }),
-        DetailOutcome::Ambiguous(_) | DetailOutcome::NotFound => {
-            let candidates = find_symbol_candidates(db_path, query).ok()?;
-            if candidates.len() == 1 {
-                let c = &candidates[0];
-                Some(ResolvedSymbol {
-                    qualified_name: c.qualified_name.clone(),
-                    file_path: c.file_path.replace('\\', "/"),
-                    start_line: c.start_line,
-                    end_line: c.end_line,
-                })
-            } else {
-                None
-            }
-        }
-    }
+    let store = open_read_only_if_exists(snapshot_db?).ok()??;
+    // 与工程树共用消歧规则；同一次读事务内取行号，避免切代后节点 ID 被复用。
+    let tx = store.connection().unchecked_transaction().ok()?;
+    let (id, qualified_name, file_path) = super::symbol_lens::unique_definition(&tx, query)?;
+    let (start_line, end_line) = tx.query_row(
+        "SELECT start_line, end_line FROM nodes WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).ok()?;
+    Some(ResolvedSymbol { qualified_name, file_path, start_line, end_line })
 }
 
 fn parse_line_fragment(fragment: &str) -> Option<(Option<u32>, Option<u32>)> {

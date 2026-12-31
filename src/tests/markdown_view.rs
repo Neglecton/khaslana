@@ -392,3 +392,109 @@ fn long_code_search_tracks_the_active_utf8_hit_in_document_order() {
     assert_eq!(previous, Some('命'.len_utf8()));
     assert_eq!(cursor, 3);
 }
+
+#[test]
+fn wiki_rows_count_from_zero_and_only_map_top_level_headings() {
+    let empty = MdRows::new(Arc::new(Vec::new()));
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.search_offsets("x", true), [0]);
+    assert_eq!(empty.heading_row(0), None);
+
+    let blocks = Arc::new(parse_markdown_blocks(
+        "# Wiki\n\nWi**ki** [wiki](klado-wiki://wiki)\n\n---\n\n> ## Wiki\n>\n> wiki\n\n## 结尾",
+    ));
+    let rows = MdRows::new(blocks.clone());
+    assert_eq!(rows.len(), blocks.len());
+    assert_eq!(rows.heading_row(0), Some(0));
+    assert_eq!(rows.heading_row(3), None);
+    assert_eq!(rows.heading_row(4), Some(4));
+    assert_eq!(rows.heading_row(5), None);
+    assert_eq!(rows.search_offsets("", false), [0; 6]);
+    assert_eq!(rows.search_offsets("Wiki", false), [0, 1, 3, 3, 5, 5]);
+    assert_eq!(rows.search_offsets("Wiki", true), [0, 1, 2, 2, 3, 3]);
+}
+
+#[test]
+fn wiki_rows_split_ten_thousand_list_and_table_rows_without_repeating_headers() {
+    let source = format!(
+        "# 前言\n\n{}\n## 表格\n\n| 列名 | ID |\n| :--- | ---: |\n{}\n## 末尾",
+        "- 列表项\n".repeat(10_000), "| 内容 | 1 |\n".repeat(10_000),
+    );
+    let blocks = Arc::new(parse_markdown_blocks(&source));
+    let toc = extract_markdown_toc(&blocks);
+    assert_eq!(toc.len(), 3);
+    let rows = MdRows::new(blocks.clone());
+    let middle = rows.heading_row(toc[1].block_index).unwrap();
+    let last = rows.heading_row(toc[2].block_index).unwrap();
+    assert_eq!(rows.heading_row(toc[0].block_index), Some(0));
+    assert_eq!(rows.heading_row(1), None);
+    assert!(middle > 2 && last > middle + 2);
+    assert_eq!(last + 1, rows.len());
+    for (query, start, end) in [("列表项", 1, middle), ("内容", middle + 1, last)] {
+        let offsets = rows.search_offsets(query, false);
+        assert_eq!(offsets.len(), rows.len() + 1);
+        assert_eq!(offsets[start], 0);
+        assert_eq!(offsets[end], 10_000);
+        assert_eq!(offsets[rows.len()], count_markdown_matches(&blocks, query, false));
+        for pair in offsets[start..=end].windows(2) {
+            assert!((1..=32).contains(&(pair[1] - pair[0])));
+        }
+    }
+    let header = rows.search_offsets("列名", true);
+    assert_eq!(header[middle + 1], 0);
+    assert_eq!(header[middle + 2], 1);
+    assert_eq!(header[last], 1);
+}
+
+#[test]
+fn wiki_code_offsets_preserve_utf8_cross_chunk_matches_and_blank_lines() {
+    let text = format!("{}\n", "甲WiKi乙\n".repeat(10_000));
+    let blocks = Arc::new(vec![MdBlock::Code { lang: "rust".into(), text }]);
+    let rows = MdRows::new(blocks.clone());
+    assert!(rows.len() > 1);
+    for (query, sensitive, count) in [
+        ("wiki", false, 10_000), ("wiki", true, 0), ("乙\n甲", true, 9_999),
+        ("\n", false, 10_000), ("甲WiKi乙\n甲WiKi乙", true, 5_000),
+    ] {
+        let offsets = rows.search_offsets(query, sensitive);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[rows.len()], count);
+        assert_eq!(count, count_markdown_matches(&blocks, query, sensitive));
+        assert!(offsets.windows(2).all(|pair| (pair[0]..=pair[0] + 32).contains(&pair[1])));
+    }
+    let hits = rows.search_offsets("乙\n甲", true);
+    assert_eq!(hits[1], rows.search_offsets("甲", true)[1]);
+}
+
+#[gpui::test]
+fn wiki_code_renders_distant_hit_and_copies_the_entire_block(cx: &mut gpui::TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Preview(MdRows, MdSearchHighlight, Vec<usize>);
+    impl gpui::Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            // 故意跳过中间的分段，末段定位不能依赖此前绘制过哪些行。
+            div().flex().flex_col().w_full().children([0, self.0.len() - 1].map(|i| {
+                self.0.render(i, "preview", None, None, Some(&self.1), self.2[i])
+            }))
+        }
+    }
+
+    let text = "fn main() {}\n".repeat(10_001);
+    let rows = MdRows::new(Arc::new(vec![MdBlock::Code { lang: "rust".into(), text: text.clone() }]));
+    let offsets = rows.search_offsets("main", true);
+    let painted = Arc::new(AtomicUsize::new(usize::MAX));
+    let marker = painted.clone();
+    let search = MdSearchHighlight {
+        query: "main".into(), case_sensitive: true, active_match: 10_000,
+        on_match_paint: Arc::new(move |index, _| marker.store(index, Ordering::Relaxed)),
+    };
+    cx.update(gpui_kit::init);
+    let (_, cx) = cx.add_window_view(|_, _| Preview(rows, search, offsets));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(painted.load(Ordering::Relaxed), 10_000);
+    let button = cx.debug_bounds("preview-row-0-code-copy-0").unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), text.strip_suffix('\n'));
+}

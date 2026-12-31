@@ -37,6 +37,17 @@ fn search_finds_settings_and_function_aliases_without_a_repository_or_index() {
 }
 
 #[test]
+fn wiki_generation_search_targets_the_standalone_settings_page() {
+    let entries = function_entries(None, false, None, false, None);
+    for query in ["Wiki 生成设置", "章节拆分", "写作要求", "工具预算", "Chapter splitting", "Wiki prompts", "Generation budget"] {
+        let results = filter_entries(entries.clone(), query);
+        assert_eq!(results[0].target, SearchTarget::Settings(SettingsCategory::Wiki), "{query}");
+        assert!(results[0].disabled_reason.is_none());
+        assert!(!results.iter().any(|entry| entry.target == SearchTarget::Settings(SettingsCategory::Ai)));
+    }
+}
+
+#[test]
 fn ssh_search_opens_management_and_keeps_credential_search_separate() {
     let entries = function_entries(None, false, None, true, None);
     for query in ["SSH", "托管密钥", "主机信任", "指纹", "Ed25519", "known_hosts", "host fingerprint"] {
@@ -194,6 +205,8 @@ fn wiki_group(path: &str, count: usize) -> FileSymbolGroup {
         module_slug: None,
         symbols: (0..count)
             .map(|i| khaslana::wiki::symbol_lens::FileSymbolLeaf {
+                definition_id: i as i64,
+                owner_id: None,
                 qualified_name: format!("网络::Client::send{i}"),
                 name: format!("send{i}"),
                 label: "fn".into(),
@@ -262,7 +275,7 @@ fn remote_catalog_allows_only_supported_repository_commands() {
     for entry in &entries {
         let expected = match entry.target {
             SearchTarget::OpenRepository | SearchTarget::CloneRepository | SearchTarget::ConnectDevice => None,
-            SearchTarget::Settings(SettingsCategory::Ai | SettingsCategory::GitConfig | SettingsCategory::CodeIndex) => Some(workspace::UNSUPPORTED),
+            SearchTarget::Settings(SettingsCategory::Ai | SettingsCategory::Wiki | SettingsCategory::GitConfig | SettingsCategory::CodeIndex) => Some(workspace::UNSUPPORTED),
             SearchTarget::Settings(_) => None,
             _ if supported.contains(&entry.target) => None,
             _ => Some(workspace::UNSUPPORTED),
@@ -446,4 +459,18 @@ fn remote_palette_resources_are_bilingual_and_have_distinct_keys() {
     assert!(filter_entries(entries, "ssh").iter().any(|entry| {
         entry.target == SearchTarget::ConnectDevice && entry.disabled_reason.is_none()
     }));
+}
+
+#[test]
+fn wiki_project_targets_route_to_entry_check_and_preserve_local_tab() {
+    use crate::wiki_view::WikiEnterTarget;
+    let tab = RepoTabId(7);
+    let file = SearchTarget::WikiFile(tab, "docs/README.md".into());
+    assert_eq!(file.local_tab(), Some(tab));
+    assert!(matches!(file.wiki_entry(), Some((id, WikiEnterTarget::File(path))) if id == tab && path == "docs/README.md"));
+    assert!(matches!(SearchTarget::WikiPage(tab, "intro".into()).wiki_entry(), Some((_, WikiEnterTarget::Page(slug))) if slug == "intro"));
+    assert!(matches!(SearchTarget::WikiSymbol(tab, "Client::run".into()).wiki_entry(), Some((_, WikiEnterTarget::Symbol(qn))) if qn == "Client::run"));
+    assert!(matches!(SearchTarget::Mode(tab, MainMode::Wiki).wiki_entry(), Some((_, WikiEnterTarget::Home))));
+    assert!(SearchTarget::Mode(tab, MainMode::History).wiki_entry().is_none());
+    assert!(SearchTarget::Repository(tab).wiki_entry().is_none());
 }

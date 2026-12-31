@@ -7,6 +7,128 @@ fn temp_storage() -> (tempfile::TempDir, AppStorage) {
 }
 
 #[test]
+fn wiki_ai_sparse_overrides_survive_reopen_and_reset() {
+    let (temp, storage) = temp_storage();
+    let defaults = WikiAiPreferences::default();
+    assert_eq!(storage.load_wiki_ai_preferences().unwrap(), defaults);
+    assert_eq!(storage.get_meta_value(WIKI_AI_KEY).unwrap(), None);
+    for budget in [defaults.page, defaults.symbol] {
+        assert_eq!((budget.max_rounds, budget.max_calls, budget.max_result_chars, budget.max_total_result_chars),
+            (120, 120, 12_000, 400_000));
+    }
+    assert_eq!((defaults.outline_retries, defaults.consecutive_failures), (2, 3));
+    let mut prefs = defaults.clone();
+    prefs.page.max_calls = 1;
+    prefs.symbol.max_rounds = 500;
+    prefs.outline_retries = 0;
+    prefs.consecutive_failures = 20;
+    prefs.prompts.insert("module".into(), WikiPrompt::Append("  原文 {key}\n ".into()));
+    prefs.prompts.insert("outline".into(), WikiPrompt::Replace("my outline".into()));
+    assert!(!format!("{prefs:?}").contains("my outline"));
+    storage.save_wiki_ai_preferences(&prefs).unwrap();
+    let raw = storage.get_meta_value(WIKI_AI_KEY).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), serde_json::json!({
+        "version": 1, "page": {"max_calls":1}, "symbol": {"max_rounds":500},
+        "outline_retries":0, "consecutive_failures":20,
+        "prompts": {"module":{"mode":"append","text":"  原文 {key}\n "},
+                    "outline":{"mode":"replace","text":"my outline"}}
+    }));
+    drop(storage);
+    let storage = AppStorage::open(temp.path().join("app.sqlite3")).unwrap();
+    assert_eq!(storage.load_wiki_ai_preferences().unwrap(), prefs);
+    prefs.prompts.remove("outline");
+    prefs.page = defaults.page;
+    storage.save_wiki_ai_preferences(&prefs).unwrap();
+    let stored = storage.get_meta_value(WIKI_AI_KEY).unwrap().unwrap();
+    assert!(!stored.contains("my outline") && !stored.contains("\"page\""));
+    assert_eq!(storage.load_wiki_ai_preferences().unwrap(), prefs);
+    storage.save_wiki_ai_preferences(&defaults).unwrap();
+    assert_eq!(storage.get_meta_value(WIKI_AI_KEY).unwrap(), None);
+    drop(storage);
+    let reopened = AppStorage::open(temp.path().join("app.sqlite3")).unwrap();
+    assert_eq!(reopened.load_wiki_ai_preferences().unwrap(), defaults);
+}
+
+#[test]
+fn wiki_split_modes_round_trip_without_resetting_existing_writing_preferences() {
+    use crate::wiki::preferences::{WikiSplitMode, WikiBatchSplitMode, WikiSplitPreferences};
+    let (temp, storage) = temp_storage();
+    storage.set_meta_value(WIKI_AI_KEY, r#"{"version":1,"page":{"max_calls":42},"prompts":{"module":{"mode":"append","text":"retain"}}}"#).unwrap();
+    let mut prefs = storage.load_wiki_ai_preferences().unwrap();
+    assert_eq!(prefs.split, WikiSplitPreferences::default());
+    assert!(prefs.split.enabled && prefs.split.recursive && !prefs.split.generate_children);
+    assert_eq!(prefs.split.effective_mode(true), WikiSplitMode::Confirm);
+    prefs.split.mode = WikiSplitMode::Automatic;
+    prefs.split.recursive = false;
+    prefs.split.generate_children = true;
+    prefs.split.batch = WikiBatchSplitMode::Single;
+    assert_eq!(prefs.split.effective_mode(false), WikiSplitMode::Automatic);
+    assert_eq!(prefs.split.effective_mode(true), WikiSplitMode::Single);
+    storage.save_wiki_ai_preferences(&prefs).unwrap();
+    drop(storage);
+    let loaded = AppStorage::open(temp.path().join("app.sqlite3")).unwrap().load_wiki_ai_preferences().unwrap();
+    assert_eq!(loaded, prefs);
+    assert_eq!(loaded.page.max_calls, 42);
+    assert_eq!(loaded.compose("module", "default"), "default\n\nretain");
+    prefs.split.batch = WikiBatchSplitMode::Automatic;
+    prefs.split.enabled = false;
+    assert_eq!(prefs.split.effective_mode(true), WikiSplitMode::Single);
+    prefs.split.enabled = true;
+    prefs.split.mode = WikiSplitMode::Single;
+    assert_eq!(prefs.split.effective_mode(true), WikiSplitMode::Single);
+}
+
+#[test]
+fn wiki_ai_damaged_and_future_records_remain_untouched() {
+    crate::ui_i18n::validate(&[WIKI_AI_INVALID, WIKI_AI_UNSUPPORTED]).unwrap();
+    let storage = AppStorage::open_in_memory().unwrap();
+    for raw in [
+        "{", "{}", r#"{"version":2,"new_field":"private text"}"#,
+        r#"{"version":1,"outline_retries":null}"#, r#"{"version":1,"consecutive_failures":0}"#,
+        r#"{"version":1,"prompts":{"module":{"mode":"replace","text":"  "}}}"#,
+        r#"{"version":1,"prompts":{"other":{"mode":"append","text":"private text"}}}"#,
+        r#"{"version":1,"prompts":{"symbol":{"mode":"private text","text":"bad"}}}"#,
+        r#"{"version":1,"symbol":{"max_total_result_chars":256}}"#,
+        r#"{"version":1,"split":null}"#, r#"{"version":1,"split":{"mode":"typo"}}"#,
+        r#"{"version":1,"page":{"max_calls":1001}}"#, r#"{"version":1,"outline_retries":6}"#,
+    ] {
+        storage.set_meta_value(WIKI_AI_KEY, raw).unwrap();
+        let err = storage.load_wiki_ai_preferences().unwrap_err();
+        assert!(err.is_message(if raw.contains("new_field") { WIKI_AI_UNSUPPORTED.key } else { WIKI_AI_INVALID.key }));
+        assert!(!err.to_string().contains("private text"));
+        let mut prefs = WikiAiPreferences::default();
+        assert!(storage.save_wiki_ai_preferences(&prefs).is_err());
+        prefs.page.max_rounds = 1;
+        assert!(storage.save_wiki_ai_preferences(&prefs).is_err());
+        assert_eq!(storage.get_meta_value(WIKI_AI_KEY).unwrap().as_deref(), Some(raw));
+    }
+}
+
+#[test]
+fn wiki_ai_invalid_writes_and_sqlite_failures_preserve_the_last_config() {
+    let storage = AppStorage::open_in_memory().unwrap();
+    let mut saved = WikiAiPreferences::default();
+    saved.symbol.max_result_chars = 256;
+    storage.save_wiki_ai_preferences(&saved).unwrap();
+    for limit in WikiLimit::all() {
+        let mut invalid = saved.clone();
+        limit.set(&mut invalid, limit.bounds().1 + 1);
+        assert!(storage.save_wiki_ai_preferences(&invalid).is_err());
+    }
+    let mut invalid = saved.clone();
+    invalid.prompts.insert("symbol".into(), WikiPrompt::Append("\n\t".into()));
+    assert!(storage.save_wiki_ai_preferences(&invalid).is_err());
+    storage.lock_conn().unwrap().execute_batch(
+        "CREATE TRIGGER reject_wiki BEFORE INSERT ON schema_meta
+         WHEN NEW.key = 'wiki_ai_preferences_v1' BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+    ).unwrap();
+    let mut edited = saved.clone();
+    edited.page.max_calls = 300;
+    assert!(storage.save_wiki_ai_preferences(&edited).is_err());
+    assert_eq!(storage.load_wiki_ai_preferences().unwrap(), saved);
+}
+
+#[test]
 fn code_index_batch_is_atomic_on_mid_batch_failure() {
     let (_temp, storage) = temp_storage();
     storage.set_code_index_enabled("a", false).unwrap();
@@ -1019,6 +1141,28 @@ fn ai_protocols_and_reasoning_survive_storage() {
         };
         storage.save_ai_provider_settings(&settings).unwrap();
         assert_eq!(storage.load_ai_provider_settings().unwrap(), settings);
+    }
+}
+
+#[test]
+fn loading_ai_output_limit_preserves_saved_values_and_leaves_payload_untouched() {
+    let (_temp, storage) = temp_storage();
+    for saved in [Some(4_000), Some(16_384), None] {
+        let expected = AiProviderSettings {
+            model: "saved-model".into(), max_tokens: saved.unwrap_or(1_000_000), ..Default::default()
+        };
+        let mut json = serde_json::to_value(&expected).unwrap();
+        if saved.is_none() { json.as_object_mut().unwrap().remove("max_tokens"); }
+        let payload = json.to_string();
+        storage.lock_conn().unwrap().execute(
+            "INSERT OR REPLACE INTO ai_provider_settings (id, enabled, payload, updated_at) VALUES (1, 0, ?1, 0)",
+            [&payload],
+        ).unwrap();
+        assert_eq!(storage.load_ai_provider_settings().unwrap(), expected);
+        let stored: String = storage.lock_conn().unwrap().query_row(
+            "SELECT payload FROM ai_provider_settings WHERE id = 1", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, payload);
     }
 }
 

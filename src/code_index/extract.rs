@@ -16,7 +16,7 @@ use super::{LangId};
 use crate::types::Result;
 
 /// 单文件提取结果。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileExtractResult {
     pub defs: Vec<SymbolDef>,
     pub imports: Vec<ImportRef>,
@@ -28,7 +28,7 @@ pub struct FileExtractResult {
 }
 
 /// 一个定义符号。`scope` 是外层类/命名空间链（不含自身名）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SymbolDef {
     pub label: NodeLabel,
     pub name: String,
@@ -41,7 +41,7 @@ pub struct SymbolDef {
     pub java_definition: Option<super::java::Definition>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ImportRef {
     /// 清洗后的模块路径文本（如 `crate.git.service`、`os.path`）。
     pub module: String,
@@ -50,7 +50,7 @@ pub struct ImportRef {
 /// 调用点。`callee_display` 为原始表达式文本，`name` 为解析用末段名；
 /// `owner` 记录捕获时的归属函数（class 链 + 函数名），用于把 CALLS 边的
 /// source 定位到具体函数——字段初始化器等场景为 None（退化为文件级调用）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CallSite {
     pub callee_display: String,
     pub name: String,
@@ -60,7 +60,7 @@ pub struct CallSite {
 }
 
 /// 归属函数：class/impl 上下文链（不含函数名）+ 函数名。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OwnerFunction {
     pub class_chain: Vec<String>,
     pub fn_name: String,
@@ -68,8 +68,10 @@ pub struct OwnerFunction {
 }
 
 /// 类型关系引用（INHERITS / IMPLEMENTS 边的来源）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TypeRef {
+    /// 所属声明在本文件定义列表中的序号，跨图重算时不依赖旧节点编号。
+    pub definition_index: usize,
     pub name: String,
     pub inherits: bool,
 }
@@ -232,11 +234,6 @@ fn walk_inner(node: Node, depth: usize, ctx: &mut WalkContext) {
     }
     // 初始化器里的调用点由下方通用递归覆盖，此处不 return。
 
-    // 类型声明节点上的继承关系字段。
-    if is_type_decl_kind(kind, ctx.spec) {
-        collect_heritage(node, ctx.source, ctx.spec, &mut ctx.result.type_refs);
-    }
-
     // 定义节点。
     if let Some(&(node_kind, def_kind)) = ctx.spec.def_types.iter().find(|(t, _)| *t == kind)
         && let Some(mut def) = extract_def(node, node_kind, def_kind, ctx)
@@ -247,6 +244,9 @@ fn walk_inner(node: Node, depth: usize, ctx: &mut WalkContext) {
             def.java_definition = Some(super::java::definition(node, ctx.source));
         }
         let definition_index = ctx.result.defs.len();
+        if is_type_decl_kind(kind, ctx.spec) {
+            collect_heritage(node, ctx.source, ctx.spec, definition_index, &mut ctx.result.type_refs);
+        }
         ctx.result.defs.push(def.clone());
         let container = is_container_def(def_kind, kind, ctx.spec);
         let is_fn_def = matches!(def.label, NodeLabel::Function | NodeLabel::Method);
@@ -638,7 +638,7 @@ fn find_descendant_kind<'tree>(
 
 /// 收集继承关系引用。查找策略双轨：优先按字段名命中（java superclass），
 /// 失败则按同名子节点类型命中（python argument_list / ts extends_type_clause）。
-fn collect_heritage(node: Node, source: &[u8], spec: &LangSpec, out: &mut Vec<TypeRef>) {
+fn collect_heritage(node: Node, source: &[u8], spec: &LangSpec, definition_index: usize, out: &mut Vec<TypeRef>) {
     for entry in spec.heritage {
         let field = match entry {
             HeritageKind::FieldInherit(f) | HeritageKind::FieldImplement(f) => f,
@@ -650,16 +650,16 @@ fn collect_heritage(node: Node, source: &[u8], spec: &LangSpec, out: &mut Vec<Ty
             .or_else(|| find_descendant_kind(node, field, 3));
         let Some(host) = host else { continue };
         let inherits = matches!(entry, HeritageKind::FieldInherit(_));
-        collect_type_identifiers(host, source, inherits, out);
+        collect_type_identifiers(host, source, inherits, definition_index, out);
     }
 }
 
-fn collect_type_identifiers(node: Node, source: &[u8], inherits: bool, out: &mut Vec<TypeRef>) {
+fn collect_type_identifiers(node: Node, source: &[u8], inherits: bool, definition_index: usize, out: &mut Vec<TypeRef>) {
     const LEAF_KINDS: [&str; 3] = ["type_identifier", "identifier", "type_ref"];
     if LEAF_KINDS.contains(&node.kind()) {
         let name = clean_identifier(node.utf8_text(source).unwrap_or_default());
         if !name.is_empty() && !is_primitive_type_name(&name) {
-            out.push(TypeRef { name, inherits });
+            out.push(TypeRef { name, inherits, definition_index });
         }
         return;
     }
@@ -667,7 +667,7 @@ fn collect_type_identifiers(node: Node, source: &[u8], inherits: bool, out: &mut
     let children: Vec<Node> = node.children(&mut cursor).collect();
     drop(cursor);
     for child in children {
-        collect_type_identifiers(child, source, inherits, out);
+        collect_type_identifiers(child, source, inherits, definition_index, out);
     }
 }
 

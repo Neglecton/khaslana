@@ -16,6 +16,11 @@ use crate::types::{Result, domain_ui_resources};
 
 use super::citations::{parse_source_uri, parse_symbol_uri, parse_wiki_uri, percent_encode_uri};
 use super::store::WikiStore;
+use super::catalog::safe_path;
+
+mod site;
+#[cfg(test)]
+pub(super) use site::EXPORT_MESSAGES;
 use super::{
     RepoClusterGraph, WikiPageRecord, WikiPageStatus, WikiStateRecord, WikiSymbolNoteRecord,
     wiki_error,
@@ -59,19 +64,14 @@ pub fn export_wiki_markdown_site(
     let Some(store) = WikiStore::open_if_exists(data_dir, repo_path)? else {
         return Err(wiki_error(domain_ui_resources::WIKI_EXPORT_EMPTY, &[]));
     };
+    let catalog = store.load_catalog()?;
     let state = store.load_state()?.unwrap_or_default();
     let pages = store.load_pages()?;
     let symbol_notes = store.load_ready_symbol_notes()?;
-    let cluster_graph = serde_json::from_str::<RepoClusterGraph>(&state.cluster_json).ok();
-
-    export_wiki_records_to_dir(
-        repo_path,
-        &state,
-        &pages,
-        &symbol_notes,
-        cluster_graph.as_ref(),
-        output_dir,
-    )
+    if store.data_version()? != catalog.data_version {
+        return Err(super::workspace::workspace_changed());
+    }
+    site::export_catalog(repo_path, &state, &catalog, &pages, &symbol_notes, output_dir)
 }
 
 /// 纯数据入口（便于单元测试直接验证导出文件树、链接重写与 Mermaid 依赖图）。
@@ -83,13 +83,21 @@ pub fn export_wiki_records_to_dir(
     cluster_graph: Option<&RepoClusterGraph>,
     output_dir: &Path,
 ) -> Result<WikiExportSummary> {
-    let ready_pages: Vec<&WikiPageRecord> = pages
-        .iter()
-        .filter(|p| p.status == WikiPageStatus::Ready && !p.markdown.trim().is_empty())
-        .collect();
-    if ready_pages.is_empty() && symbol_notes.is_empty() {
-        return Err(wiki_error(domain_ui_resources::WIKI_EXPORT_EMPTY, &[]));
-    }
+    let catalog = super::catalog::WikiCatalog::from_legacy(pages, &state.outline_commit_oid);
+    let selection = site::Selection::new(&catalog, pages, symbol_notes, false)?;
+    write_site(repo_path, state, &selection, cluster_graph, output_dir)
+}
+
+fn write_site(
+    repo_path: &Path,
+    state: &WikiStateRecord,
+    selection: &site::Selection<'_>,
+    cluster_graph: Option<&RepoClusterGraph>,
+    output_dir: &Path,
+) -> Result<WikiExportSummary> {
+    let ready_pages = &selection.pages;
+    let symbol_notes = &selection.notes;
+    let sources = site::Sources::new(repo_path, state, selection);
 
     // 仅在所有文件写完后保留新目录。任何中途失败都由 TempDir 回收本次创建的站点。
     std::fs::create_dir_all(output_dir).map_err(map_io_err)?;
@@ -106,37 +114,30 @@ pub fn export_wiki_records_to_dir(
 
     let mut ctx = ExportLinkContext {
         page_files: assign_filenames(ready_pages.iter().map(|p| p.slug.as_str())),
-        symbol_files: assign_filenames(symbol_notes.iter().map(|n| n.qualified_name.as_str())),
+        symbol_files: assign_filenames(selection.note_keys.iter().map(String::as_str)),
         subdir: ExportSubdir::Pages,
         repo_relative_prefix_from_output: compute_repo_relative_prefix(repo_path, site.path()),
     };
 
     // 1. 写入全部已就绪章节页到 `pages/<slug>.md`。
-    for page in &ready_pages {
+    for page in ready_pages {
+        let sources = selection.page_sources(&sources, &page.slug);
         let mut doc = String::new();
-        doc.push_str(&format!("# {}\n\n", page.title));
-        let short_commit = page
-            .base_commit_oid
-            .get(..7)
-            .unwrap_or(&page.base_commit_oid);
-        if !short_commit.is_empty() || !page.model.is_empty() {
-            doc.push_str(&format!(
-                "> Snapshot: `{}` · Branch: `{}` · Model: `{}`\n\n",
-                short_commit, state.branch_name, page.model
-            ));
-        }
+        doc.push_str(&format!("# {}\n\n", sources.label(&page.title)));
+        doc.push_str(&sources.baseline(&page.base_commit_oid));
         if !page.summary.trim().is_empty() {
-            doc.push_str(&rewrite_markdown_for_export(page.summary.trim(), &ctx));
+            doc.push_str(&sources.rewrite(page.summary.trim(), &ctx, &page.base_commit_oid));
             doc.push_str("\n\n");
         }
         if let Some(graph) = cluster_graph
-            && let Some(mermaid) = build_page_dependency_mermaid(page, pages, graph)
+            && let Some(mermaid) = build_page_dependency_mermaid(page, ready_pages, graph)
         {
-            doc.push_str("## Module Dependencies\n\n```mermaid\n");
+            doc.push_str(&format!("## {}\n\n```mermaid\n", sources.text(site::DEPENDENCIES)));
             doc.push_str(&mermaid);
             doc.push_str("```\n\n");
         }
-        let rewritten = rewrite_markdown_for_export(&page.markdown, &ctx);
+        let markdown = selection.catalog.reading_markdown(page, ready_pages.iter().copied());
+        let rewritten = sources.rewrite(&markdown, &ctx, &page.base_commit_oid);
         doc.push_str(&rewritten);
         if !doc.ends_with('\n') {
             doc.push('\n');
@@ -146,25 +147,29 @@ pub fn export_wiki_records_to_dir(
 
     // 2. 写入已缓存的单符号 AI 深度解读到 `symbols/<file>.md`。
     ctx.subdir = ExportSubdir::Symbols;
-    for note in symbol_notes {
-        let file_name = &ctx.symbol_files[&note.qualified_name];
+    for (note, key) in symbol_notes.iter().zip(&selection.note_keys) {
+        let file_name = &ctx.symbol_files[key];
         let mut doc = String::new();
         doc.push_str(&format!("# `{}` ({})\n\n", note.symbol_name, note.symbol_kind));
         doc.push_str(&format!(
-            "- Qualified Name: `{}`\n- Location: `{}:L{}-L{}`\n",
+            "- {}: `{}`\n- {}: `{}:L{}-L{}`\n",
+            sources.text(site::QUALIFIED),
             note.qualified_name,
+            sources.text(site::LOCATION),
             note.file_path,
             note.start_line,
             note.end_line.max(note.start_line)
         ));
+        doc.push_str(&sources.baseline(&note.base_commit_oid));
         if !note.module_slug.is_empty() && let Some(file) = ctx.page_files.get(&note.module_slug) {
             doc.push_str(&format!(
-                "- Module: [{}](../pages/{file})\n",
+                "- {}: [{}](../pages/{file})\n",
+                sources.text(site::MODULE),
                 escape_md_label(&note.module_slug)
             ));
         }
         doc.push('\n');
-        let rewritten = rewrite_markdown_for_export(&note.markdown, &ctx);
+        let rewritten = sources.rewrite(&note.markdown, &ctx, &note.base_commit_oid);
         doc.push_str(&rewritten);
         if !doc.ends_with('\n') {
             doc.push('\n');
@@ -178,14 +183,7 @@ pub fn export_wiki_records_to_dir(
         .and_then(|s| s.to_str())
         .unwrap_or("Code Wiki");
     ctx.subdir = ExportSubdir::Root;
-    let readme = build_export_readme(
-        repo_name,
-        state,
-        &ready_pages,
-        symbol_notes,
-        &ctx,
-        cluster_graph,
-    );
+    let readme = selection.readme(repo_name, &sources, &ctx, cluster_graph)?;
     write_new_file(&site.path().join("README.md"), &readme)?;
 
     Ok(WikiExportSummary {
@@ -198,6 +196,10 @@ pub fn export_wiki_records_to_dir(
 /// 将单篇 Wiki Markdown 中的 `klado-wiki://`、`klado-src://`、`klado-sym://`
 /// 按原文偏移逆序替换为离线通用 Markdown 链接或源码位置标注，不破坏表格与排版。
 pub fn rewrite_markdown_for_export(markdown: &str, ctx: &ExportLinkContext) -> String {
+    rewrite_links(markdown, ctx, None)
+}
+
+fn rewrite_links(markdown: &str, ctx: &ExportLinkContext, source: Option<(&site::Sources, &str)>) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
@@ -207,7 +209,11 @@ pub fn rewrite_markdown_for_export(markdown: &str, ctx: &ExportLinkContext) -> S
 
     for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
         match event {
-            Event::Start(Tag::Link { dest_url, .. }) => {
+            Event::Html(_) | Event::InlineHtml(_) if stack.is_empty() => {
+                // 离线阅读器可能执行原始 HTML 或主动请求图片，不能原样导出。
+                replacements.push((range, String::new()));
+            }
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                 stack.push((dest_url.into_string(), range.start, String::new()));
             }
             Event::Text(text) | Event::Code(text) => {
@@ -215,18 +221,18 @@ pub fn rewrite_markdown_for_export(markdown: &str, ctx: &ExportLinkContext) -> S
                     label.push_str(&text);
                 }
             }
-            Event::End(TagEnd::Link) => {
+            Event::End(TagEnd::Link | TagEnd::Image) => {
                 if let Some((dest_url, start, label)) = stack.pop()
                     && stack.is_empty()
                     && start < range.end
                     && range.end <= markdown.len()
                 {
                     let display = if label.trim().is_empty() {
-                        dest_url.clone()
+                        "…".to_owned()
                     } else {
-                        label
+                        label.replace(['<', '>', '\r', '\n'], " ")
                     };
-                    if let Some(replacement) = rewrite_single_export_link(&dest_url, &display, ctx) {
+                    if let Some(replacement) = rewrite_single_export_link(&dest_url, &display, ctx, source) {
                         replacements.push((start..range.end, replacement));
                     }
                 }
@@ -250,7 +256,7 @@ pub fn rewrite_markdown_for_export(markdown: &str, ctx: &ExportLinkContext) -> S
     out
 }
 
-fn rewrite_single_export_link(uri: &str, label: &str, ctx: &ExportLinkContext) -> Option<String> {
+fn rewrite_single_export_link(uri: &str, label: &str, ctx: &ExportLinkContext, source: Option<(&site::Sources, &str)>) -> Option<String> {
     let trimmed = uri.trim();
     if let Some(slug) = parse_wiki_uri(trimmed) {
         if let Some(file) = ctx.page_files.get(&slug) {
@@ -278,16 +284,21 @@ fn rewrite_single_export_link(uri: &str, label: &str, ctx: &ExportLinkContext) -
                 file_name
             ));
         }
-        return Some(format!("`{}`", qn.replace('`', "'")));
+        return Some(format!("`{}`", label.replace('`', "'")));
     }
 
     if let Some(src) = parse_source_uri(trimmed) {
+        if !safe_path(&src.file_path) || source.is_some_and(|(s, _)| !s.policy.allows(&src.file_path)) {
+            return Some("[redacted]".into());
+        }
         let loc_fragment = match (src.start_line, src.end_line) {
             (Some(s), Some(e)) if e > s => format!("#L{s}-L{e}"),
             (Some(s), _) => format!("#L{s}"),
             _ => String::new(),
         };
-        if let Some(ref repo_prefix) = ctx.repo_relative_prefix_from_output {
+        if let Some(ref repo_prefix) = ctx.repo_relative_prefix_from_output
+            && source.is_some_and(|(s, commit)| s.can_link(commit, &src))
+        {
             // `pages/` 和 `symbols/` 均比 `output_dir` 多一层目录，需额外多一级 `../`。
             let up = if ctx.subdir == ExportSubdir::Root { "" } else { "../" };
             return Some(format!(
@@ -307,6 +318,9 @@ fn rewrite_single_export_link(uri: &str, label: &str, ctx: &ExportLinkContext) -
         ));
     }
 
+    if trimmed.starts_with("klado-") || source.is_some() {
+        return Some("[redacted]".into());
+    }
     None
 }
 
@@ -368,7 +382,7 @@ pub fn build_site_dependency_mermaid(
 
 fn build_page_dependency_mermaid(
     page: &WikiPageRecord,
-    all_pages: &[WikiPageRecord],
+    all_pages: &[&WikiPageRecord],
     graph: &RepoClusterGraph,
 ) -> Option<String> {
     if page.cluster_ids.is_empty() {
@@ -422,66 +436,6 @@ fn build_page_dependency_mermaid(
     (edge_count > 0).then_some(out)
 }
 
-fn build_export_readme(
-    repo_name: &str,
-    state: &WikiStateRecord,
-    ready_pages: &[&WikiPageRecord],
-    symbol_notes: &[WikiSymbolNoteRecord],
-    ctx: &ExportLinkContext,
-    cluster_graph: Option<&RepoClusterGraph>,
-) -> String {
-    let mut out = format!("# {repo_name} — Code Wiki\n\n");
-    let short_oid = state
-        .outline_commit_oid
-        .get(..7)
-        .unwrap_or(&state.outline_commit_oid);
-    if !state.branch_name.is_empty() || !short_oid.is_empty() {
-        out.push_str(&format!(
-            "- Branch: `{}`\n- Baseline Commit: `{}`\n- Language: `{}`\n\n",
-            state.branch_name, short_oid, state.language
-        ));
-    }
-
-    if !ready_pages.is_empty() {
-        out.push_str("## Pages\n\n");
-        for page in ready_pages {
-            let indent = if page.parent_slug.is_some() { "  " } else { "" };
-            let file = &ctx.page_files[&page.slug];
-            let title = escape_md_label(&page.title);
-            out.push_str(&format!("{indent}- [{title}](pages/{file})"));
-            if !page.summary.trim().is_empty() {
-                out.push_str(" — ");
-                out.push_str(&rewrite_markdown_for_export(page.summary.trim(), ctx));
-            }
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-
-    if let Some(graph) = cluster_graph
-        && let Some(mermaid) = build_site_dependency_mermaid(ready_pages, graph)
-    {
-        out.push_str("## Module Dependency Graph\n\n```mermaid\n");
-        out.push_str(&mermaid);
-        out.push_str("```\n\n");
-    }
-
-    if !symbol_notes.is_empty() {
-        out.push_str("## Symbol Deep-Dive Notes\n\n");
-        for note in symbol_notes {
-            if let Some(file_name) = ctx.symbol_files.get(&note.qualified_name) {
-                out.push_str(&format!(
-                    "- [`{}`](symbols/{file_name}) ({}) — `{}:L{}`\n",
-                    note.symbol_name, note.symbol_kind, note.file_path, note.start_line
-                ));
-            }
-        }
-        out.push('\n');
-    }
-
-    out
-}
-
 fn write_new_file(path: &Path, content: &str) -> Result<()> {
     // 即使纯数据入口传入了重复的业务主键，也不能覆盖已经写出的正文。
     std::fs::File::create_new(path)
@@ -511,8 +465,8 @@ fn assign_filenames<'a>(keys: impl Iterator<Item = &'a str>) -> HashMap<String, 
 }
 
 fn compute_repo_relative_prefix(repo_path: &Path, output_dir: &Path) -> Option<String> {
-    let repo_canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
-    let out_canon = std::fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
+    let repo_canon = std::fs::canonicalize(repo_path).ok()?;
+    let out_canon = std::fs::canonicalize(output_dir).ok()?;
     let rel = out_canon.strip_prefix(&repo_canon).ok()?;
     let depth = rel
         .components()

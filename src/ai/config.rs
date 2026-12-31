@@ -29,6 +29,7 @@ pub struct AiProviderSettings {
     /// 模型名，例如 gpt-4o-mini / deepseek-chat。
     pub model: String,
     pub temperature: f32,
+    #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// 请求超时秒数，覆盖网络较慢或 reasoning 模型长输出场景。
     pub request_timeout_secs: u64,
@@ -57,6 +58,10 @@ impl AiApiType {
     }
 }
 
+fn default_max_tokens() -> u32 {
+    1_000_000
+}
+
 impl Default for AiProviderSettings {
     fn default() -> Self {
         Self {
@@ -68,7 +73,7 @@ impl Default for AiProviderSettings {
             temperature: 0.3,
             // 所有 AI 场景的单次请求共用此输出上限；推理模型的思考与正文
             // 可能共享预算，用户可根据模型要求在高级设置中调整。
-            max_tokens: 16_384,
+            max_tokens: default_max_tokens(),
             request_timeout_secs: 60,
             reasoning_effort: None,
         }

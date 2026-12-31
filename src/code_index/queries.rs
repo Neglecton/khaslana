@@ -162,8 +162,6 @@ pub struct ImpactReport {
 
 /// 源码片段读取上限（get_symbol_detail 的防御性钳制）。
 const SOURCE_MAX_LINES: usize = 200;
-/// 源码文件读取字节上限（与引擎 PARSE_MAX_BYTES 同口径）。
-const SOURCE_MAX_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // 名称解析
@@ -241,20 +239,15 @@ pub fn symbol_detail(
 
 /// 读取定义处源码片段（行区间 1-based，钳 200 行）。行号对文件实际行数
 /// 双向钳制——索引过期（文件被改短而增量未跑）时不 panic，直接返回 None。
-pub(super) fn read_source_snippet(repo_root: &Path, candidate: &SymbolCandidate) -> Option<SourceSnippet> {
+pub(super) fn read_source_snippet(repo_root: &Path, candidate: &SymbolCandidate, content_oid: &str) -> Option<SourceSnippet> {
     if candidate.file_path.is_empty() || candidate.start_line == 0 {
         return None;
     }
-    let path = repo_root.join(&candidate.file_path);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return None;
-    };
-    if meta.len() > SOURCE_MAX_BYTES {
-        return None;
-    }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return None;
-    };
+    // 片段必须来自计算内容标识的同一缓冲区，等长同时间替换不应暴露其他版本的正文。
+    let bytes = super::resource::workspace_bytes(repo_root, &candidate.file_path).ok()?;
+    let format = if content_oid.len() == 64 { git2::ObjectFormat::Sha256 } else { git2::ObjectFormat::Sha1 };
+    let id = git2::Oid::hash_object_ext(git2::ObjectType::Blob, &bytes, format).ok()?;
+    if id.to_string() != content_oid { return None; }
     let text = String::from_utf8_lossy(&bytes);
     let all_lines: Vec<&str> = text.lines().collect();
     if all_lines.is_empty() {

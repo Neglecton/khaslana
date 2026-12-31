@@ -85,9 +85,10 @@ impl RepositoryView {
                 // 应用常驻 2.4Hz 重绘并触发渲染路径里的重复计算）：只在时态内容
                 // 变化时通知——底部进度线在动画（有加载中操作）、操作遮罩到延迟
                 // 阈值需要显示、或有过期反馈被移除。托盘动作无需重绘。
+                let wiki_changed = self.tick_wiki_progress(now);
                 if self.has_active_loading()
                     || self.active_operation_blocker_message().is_some()
-                    || feedbacks_expired
+                    || feedbacks_expired || wiki_changed
                 {
                     cx.notify();
                 }
@@ -2054,25 +2055,8 @@ impl RepositoryView {
                     }
                 });
             }
-            UiEvent::WikiLoadProgress {
-                tab_id,
-                repo_key,
-                generation,
-                message,
-                done,
-                total,
-            } => {
-                self.with_tab_context(tab_id, |this| {
-                    let key_matches = this.repo_path.as_ref().is_some_and(|p| {
-                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
-                    });
-                    if key_matches && this.wiki.accepts_load(generation) {
-                        this.wiki.loading_phase = message;
-                        this.wiki.loading_done = done;
-                        this.wiki.loading_total = total;
-                    }
-                });
-            }
+            UiEvent::WikiEntry(event) => self.handle_wiki_entry(*event, cx),
+            UiEvent::WikiGeneration(event) => self.handle_wiki_generation(*event, cx),
             UiEvent::WikiLoaded {
                 tab_id,
                 repo_key,
@@ -2093,6 +2077,7 @@ impl RepositoryView {
                     this.wiki.loading_done = 0;
                     this.wiki.loading_total = 0;
                     this.wiki.error = None;
+                    this.wiki.revalidate_project_entry(&data.project);
                     this.wiki.head_commit_oid = data.revision.head.oid.clone();
                     this.wiki.current_branch = data.revision.head.branch.clone();
                     this.wiki.paused_for_git_op = data.revision.head.paused;
@@ -2100,35 +2085,19 @@ impl RepositoryView {
                     this.wiki.revision = Some(data.revision);
                     this.wiki.snapshot = data.snapshot;
                     this.wiki.invalidate_symbol_rows();
+                    this.wiki.catalog = data.catalog;
+                    this.wiki.plan_config = data.plan_config;
                     this.wiki.state = data.state;
                     this.wiki.cluster_graph = Some(data.cluster_graph);
-                    this.wiki.catalog_pages = data
-                        .pages
-                        .iter()
-                        .map(|p| khaslana::wiki::store::WikiPageSearchHit {
-                            slug: p.slug.clone(),
-                            title: p.title.clone(),
-                            summary: p.summary.clone(),
-                            status: p.status,
-                        })
-                        .collect();
-                    this.wiki.pages = data.pages;
-                    if this.wiki.collapsed_symbol_files.is_empty() && data.symbol_tree.len() > 25 {
-                        this.wiki.collapsed_symbol_files = data
-                            .symbol_tree
-                            .iter()
-                            .skip(5)
-                            .map(|g| g.file_path.clone())
-                            .collect();
-                    }
+                    this.wiki.install_pages(data.pages);
                     this.wiki.has_symbol_notes = data.has_symbol_notes;
                     this.wiki.symbol_tree = data.symbol_tree;
+                    this.install_wiki_project(data.project, data.project_preferences);
                     this.wiki.staleness = data.report.pages;
                     this.wiki.staleness_generation =
                         this.wiki.staleness_generation.wrapping_add(1);
                     this.wiki.branch_mismatch = data.report.branch_mismatch;
                     this.wiki.outline_drift = data.report.outline_drift;
-                    this.wiki.markdown_cache = None;
                     if let wiki_view::WikiActiveView::Module(ref slug) = this.wiki.active_view
                         && !this.wiki.pages.is_empty()
                         && !this.wiki.pages.iter().any(|p| &p.slug == slug)
@@ -2139,11 +2108,20 @@ impl RepositoryView {
                     if this.wiki.find_open {
                         this.refresh_wiki_find(false);
                     }
-                    if let Some((file, line)) = this.wiki.pending_reverse_lookup.take() {
+                    if let Some(target) = this.wiki.pending_entry.take() {
+                        this.replay_wiki_entry(target);
+                    } else if let Some((file, line)) = this.wiki.pending_reverse_lookup.take() {
                         this.apply_wiki_reverse_lookup(file, line);
-                    } else if let wiki_view::WikiActiveView::Symbol(qn) = this.wiki.active_view.clone() {
-                        this.wiki.symbol_lens = None;
+                    }
+                    // Home / Return 可能恢复到持久化的符号页。显式目标已发起加载时不得重复请求。
+                    if let wiki_view::WikiActiveView::Symbol(qn) = this.wiki.active_view.clone()
+                        && !this.wiki.symbol_lens_loading && this.wiki.symbol_lens.is_none()
+                    {
+                        let tab = this.wiki.left_tab;
+                        let narrow = this.wiki.narrow_tab;
                         this.wiki_open_symbol_lens(qn, false);
+                        this.wiki.left_tab = tab;
+                        this.wiki.narrow_tab = narrow;
                     }
                     if this.wiki.omni_open {
                         this.on_wiki_search_changed();
@@ -2162,53 +2140,10 @@ impl RepositoryView {
                     });
                     if key_matches && this.wiki.accepts_load(generation) {
                         this.wiki.loading = false;
+                        this.wiki.pending_entry = None;
                         this.wiki.error = Some(error);
                     }
                 });
-            }
-            UiEvent::WikiOutlinePlanned {
-                repo_key,
-                job_id,
-                state,
-                cluster_graph,
-                pages,
-            } => {
-                let job_matches = self
-                    .active_wiki_jobs
-                    .get(&repo_key)
-                    .is_some_and(|j| j.job_id == job_id);
-                if !job_matches {
-                    return;
-                }
-                let st = *state;
-                let cg = *cluster_graph;
-                for tab in self.tabs.iter_mut() {
-                    let tab_matches = tab.repo_path.as_ref().is_some_and(|p| {
-                        khaslana::wiki::normalize_repo_path_key(p) == repo_key
-                    });
-                    if !tab_matches {
-                        continue;
-                    }
-                    tab.wiki.state = Some(st.clone());
-                    tab.wiki.cluster_graph = Some(cg.clone());
-                    tab.wiki.pages = pages.clone();
-                    tab.wiki.invalidate_reads();
-                    tab.wiki.staleness.clear();
-                    tab.wiki.staleness_generation =
-                        tab.wiki.staleness_generation.wrapping_add(1);
-                    tab.wiki.branch_mismatch = None;
-                    tab.wiki.outline_drift = None;
-                    tab.wiki.markdown_cache = None;
-                    tab.wiki.loaded = true;
-                    tab.wiki.error = None;
-                    tab.wiki.active_view = wiki_view::WikiActiveView::Module(
-                        pages
-                            .first()
-                            .map(|p| p.slug.clone())
-                            .unwrap_or_else(|| "overview".into()),
-                    );
-                    tab.wiki.nav_history.clear();
-                }
             }
             UiEvent::WikiJobProgress {
                 repo_key,
@@ -2219,26 +2154,24 @@ impl RepositoryView {
                 phase_message,
                 delta_content,
                 reset_preview,
+                plan_step,
+                stream_chars,
             } => {
-                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
-                    && job.job_id == job_id
-                {
-                    if job.current_target != current_target || reset_preview {
-                        job.current_target = current_target;
-                        job.streaming_preview.clear();
-                    }
-                    job.done = done;
-                    job.total = total;
-                    if !phase_message.is_empty() {
-                        job.phase_message = phase_message;
-                    }
-                    if let Some(delta) = delta_content {
-                        const MAX_PREVIEW_BYTES: usize = 24 * 1024;
-                        if job.streaming_preview.len() < MAX_PREVIEW_BYTES {
-                            job.streaming_preview.push_str(&delta);
-                        }
-                    }
+                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key) {
+                    job.update_progress_ex(
+                        job_id,
+                        current_target,
+                        done,
+                        total,
+                        phase_message,
+                        delta_content,
+                        reset_preview,
+                        plan_step,
+                        stream_chars,
+                    );
                 }
+                // 合并同一节拍内的所有流式增量，由可见 Wiki 页的 UiTick 刷新。
+                return;
             }
             UiEvent::WikiPageFinished {
                 repo_key,
@@ -2246,11 +2179,8 @@ impl RepositoryView {
                 page,
                 glossary,
             } => {
-                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
-                    && job.job_id == job_id
-                {
-                    job.streaming_preview.clear();
-                } else {
+                if !self.active_wiki_jobs.get_mut(&repo_key).is_some_and(|job|
+                    job.finish_target(job_id, wiki_view::WikiJobKind::Pages, &page.slug)) {
                     return;
                 }
                 let finished = *page;
@@ -2269,7 +2199,12 @@ impl RepositoryView {
                     } else {
                         tab.wiki.pages.push(finished.clone());
                     }
-                    if finished.status == khaslana::wiki::WikiPageStatus::Ready {
+                    if let Some(hit) = tab.wiki.catalog_pages.iter_mut().find(|hit| hit.slug == finished.slug) {
+                        hit.status = finished.status;
+                        hit.title.clone_from(&finished.title);
+                        hit.summary.clone_from(&finished.summary);
+                    }
+                    if finished.status == khaslana::wiki::WikiPageStatus::Ready && finished.error_message.is_empty() {
                         tab.wiki
                             .staleness
                             .insert(finished.slug.clone(), khaslana::wiki::PageStaleness::Fresh);
@@ -2279,7 +2214,7 @@ impl RepositoryView {
                     {
                         st.glossary_summary = g.clone();
                     }
-                    tab.wiki.markdown_cache = None;
+                    tab.wiki.invalidate_reader_page(&finished.slug);
                 }
             }
             UiEvent::WikiSymbolNoteFinished {
@@ -2287,11 +2222,8 @@ impl RepositoryView {
                 job_id,
                 note,
             } => {
-                if let Some(job) = self.active_wiki_jobs.get_mut(&repo_key)
-                    && job.job_id == job_id
-                {
-                    job.streaming_preview.clear();
-                } else {
+                if !self.active_wiki_jobs.get_mut(&repo_key).is_some_and(|job|
+                    job.finish_target(job_id, wiki_view::WikiJobKind::Symbol, &note.qualified_name)) {
                     return;
                 }
                 let finished = *note;
@@ -2306,6 +2238,8 @@ impl RepositoryView {
                     tab.wiki.has_symbol_notes = true;
                     tab.wiki.invalidate_symbol_rows();
                     if let Some(ref mut lens) = tab.wiki.symbol_lens
+                        && lens.file_path == finished.file_path && lens.start_line == finished.start_line
+                        && lens.commit_oid == finished.base_commit_oid
                         && lens.qualified_name == finished.qualified_name
                     {
                         if lens.commit_oid == finished.base_commit_oid {
@@ -2314,7 +2248,9 @@ impl RepositoryView {
                         lens.ai_note = Some(finished.clone());
                         tab.wiki.markdown_cache = None;
                     }
+                    if tab.wiki.head_commit_oid != finished.base_commit_oid { continue; }
                     for group in &mut tab.wiki.symbol_tree {
+                        if group.file_path != finished.file_path { continue; }
                         for sym in &mut group.symbols {
                             if sym.qualified_name == finished.qualified_name {
                                 sym.has_ai_note = true;
@@ -2327,17 +2263,22 @@ impl RepositoryView {
                 if !self.active_wiki_jobs.get(&repo_key).is_some_and(|job| job.job_id == job_id) {
                     return;
                 }
-                self.active_wiki_jobs.remove(&repo_key);
+                let Some(job) = self.active_wiki_jobs.remove(&repo_key) else { return };
+                let cancelled = job.cancel_flag.load(std::sync::atomic::Ordering::Acquire);
                 let tabs: Vec<_> = self.tabs.iter().filter(|tab| tab.repo_path.as_ref().is_some_and(|p| {
                     khaslana::wiki::normalize_repo_path_key(p) == repo_key
                 })).map(|t| t.id).collect();
+                let active_tab = self.active_tab_id();
+                let mut shown_in_panel = false;
                 for tid in tabs {
                     self.with_tab_context(tid, |this| {
                         let reload = this.main_mode == MainMode::Wiki || this.wiki.loaded || this.wiki.loading;
+                        shown_in_panel |= this.record_plan_failure(&job, error.as_deref()) && active_tab == Some(tid);
                         if cleared.is_some() {
                             this.wiki.reset_after_clear();
                             this.wiki_find.clear();
                             this.wiki_search.clear();
+                            this.wiki_project_filter.clear();
                         } else {
                             this.wiki.invalidate_reads();
                             this.wiki.recover_stuck_generating_in_memory();
@@ -2350,8 +2291,13 @@ impl RepositoryView {
                         }
                     });
                 }
+                if cancelled {
+                    // 仍需刷新落库状态，但取消后的生成结果不再弹出成功或失败通知。
+                    cx.notify();
+                    return;
+                }
                 if let Some(err) = error {
-                    self.notify_error(err, cx);
+                    if !shown_in_panel { self.notify_error(err, cx); }
                 } else if let Some(pruned) = cleared {
                     self.notify_toast(AppToastKind::Info, encode(
                         wiki_view::wiki_cleared_toast_message(), &[("pruned", &pruned.to_string())],
@@ -2381,7 +2327,9 @@ impl RepositoryView {
                     this.wiki.symbol_lens_loading = false;
                     match result {
                         Ok(lens) => {
+                            if !this.wiki.accepts_lens(&lens) { return; }
                             this.wiki.symbol_lens = Some(*lens);
+                            this.finish_project_lens_scroll();
                             this.wiki.error = None;
                             if this.wiki.find_open {
                                 this.refresh_wiki_find(false);
@@ -2406,6 +2354,7 @@ impl RepositoryView {
                     });
                     if !key_matches
                         || this.wiki.omni_request_id != request_id
+                        || !this.wiki.omni_loading
                         || !this.wiki.omni_open
                         || this.wiki_search.value.trim().is_empty()
                     {
@@ -2442,6 +2391,7 @@ impl RepositoryView {
                         }
                     }
                     this.wiki.staleness = r.pages;
+                    this.wiki.staleness_generation = this.wiki.staleness_generation.wrapping_add(1);
                     this.wiki.branch_mismatch = r.branch_mismatch;
                     this.wiki.outline_drift = r.outline_drift;
                     this.wiki.paused_for_git_op = r.paused_for_git_op;

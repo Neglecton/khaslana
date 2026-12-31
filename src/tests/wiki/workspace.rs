@@ -1,7 +1,7 @@
 use super::*;
 use crate::language::Language;
 use crate::wiki::workspace::{
-    WikiHead, WikiRevision, authorize_symbol_wiki, load_wiki_workspace_data, sync_branch,
+    WikiHead, WikiRevision, ensure_symbol_wiki, load_wiki_workspace_data, sync_branch,
 };
 
 #[test]
@@ -34,7 +34,7 @@ fn queued_request_rejects_another_branch_even_at_the_same_oid_and_a_moved_head()
 }
 
 #[test]
-fn first_symbol_authorization_survives_reopen_and_state_changes_invalidate_queued_writes() {
+fn first_symbol_identity_survives_reopen_and_state_changes_invalidate_queued_writes() {
     let (dir, repo, _) = init_repo();
     let root = dir.path();
     let data = tempfile::tempdir().unwrap();
@@ -43,18 +43,18 @@ fn first_symbol_authorization_survives_reopen_and_state_changes_invalidate_queue
     let head = WikiHead::read(root).unwrap();
     let store = WikiStore::open(data.path(), root).unwrap();
     let before = WikiRevision::read(root, Some(&store)).unwrap();
-    authorize_symbol_wiki(&store, root, &head, Language::En, "fixture").unwrap();
+    ensure_symbol_wiki(&store, root, &head, Language::En, "fixture").unwrap();
     drop(store);
     let store = WikiStore::open(data.path(), root).unwrap();
     assert!(before.verify(root, Some(&store)).is_err());
     let saved = store.load_state().unwrap().unwrap();
-    assert!(saved.ai_authorized);
+    assert!(!saved.ai_authorized);
     assert_eq!(saved.branch_name, head.branch);
     assert_eq!(saved.outline_commit_oid, head.oid);
     assert_eq!(saved.language, "en");
     assert_eq!(saved.repo_path, root.to_string_lossy());
     let version = store.data_version().unwrap();
-    authorize_symbol_wiki(&store, root, &head, Language::ZhCn, "other").unwrap();
+    ensure_symbol_wiki(&store, root, &head, Language::ZhCn, "other").unwrap();
     assert_eq!(store.data_version().unwrap(), version);
     assert_eq!(store.load_state().unwrap().unwrap().language, "en");
 }
@@ -67,7 +67,7 @@ fn reload_replaces_symbol_lines_and_database_together_and_sync_uses_current_revi
     write_file(root, "lib.rs", "pub fn entry() {}\n");
     commit_all(&repo, "base");
     let store = WikiStore::open(data.path(), root).unwrap();
-    authorize_symbol_wiki(
+    ensure_symbol_wiki(
         &store,
         root,
         &WikiHead::read(root).unwrap(),

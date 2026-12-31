@@ -19,11 +19,11 @@ use crate::types::{DiffEncodingChoice, Result};
 
 use super::store::{WikiPageSearchHit, WikiStore, escape_sql_like};
 use super::{
-    PageStaleness, RepoClusterGraph, WikiPageRecord, WikiSymbolNoteRecord, is_sensitive_path,
+    PageStaleness, WikiSymbolNoteRecord,
     is_test_path, is_vendor_or_generated_path, staleness, wiki_error,
 };
 
-const SYMBOL_SOURCE_MAX_LINES: usize = 200;
+const SYMBOL_SOURCE_MAX_LINES: usize = 400;
 const SYMBOL_SOURCE_MAX_BYTES: u64 = 1024 * 1024;
 
 /// 类/结构体下的成员方法项。
@@ -74,6 +74,9 @@ pub struct SymbolLensModel {
 /// 左侧「类与方法」树中的单个符号叶子节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSymbolLeaf {
+    /// 仅在当前提交的这一份索引内有效，不跨快照持久化。
+    pub definition_id: i64,
+    pub owner_id: Option<i64>,
     pub qualified_name: String,
     pub name: String,
     pub label: String,
@@ -125,36 +128,50 @@ pub fn build_symbol_lens(
     wiki_store: Option<&WikiStore>,
     qualified_name: &str,
 ) -> Result<SymbolLensModel> {
-    let detail = match symbol_detail(snapshot_db, None, qualified_name)? {
-        DetailOutcome::Found(detail) => *detail,
-        DetailOutcome::Ambiguous(candidates) => {
-            let first = candidates.iter().find(|c| !is_sensitive_path(&c.file_path))
-                .ok_or_else(|| wiki_error(domain_ui_resources::WIKI_SYMBOL_NOT_FOUND, &[("name", qualified_name)]))?;
-            match symbol_detail(snapshot_db, None, &first.qualified_name)? {
-                DetailOutcome::Found(detail) => *detail,
-                _ => {
-                    return Err(wiki_error(
-                        domain_ui_resources::WIKI_SYMBOL_NOT_FOUND,
-                        &[("name", qualified_name)],
-                    ));
-                }
-            }
-        }
-        DetailOutcome::NotFound => {
-            return Err(wiki_error(
-                domain_ui_resources::WIKI_SYMBOL_NOT_FOUND,
-                &[("name", qualified_name)],
-            ));
-        }
-    };
+    build_symbol_lens_checked(repo_path, commit_oid, snapshot_db, wiki_store, qualified_name, None)
+}
 
-    let rel_path = detail.file_path.replace('\\', "/");
-    if is_sensitive_path(&rel_path) {
-        return Err(wiki_error(
-            domain_ui_resources::WIKI_SENSITIVE_FILE_BLOCKED,
-            &[("path", &rel_path)],
-        ));
+/// 限定名精确命中优先。短名须在所有可导航类型中唯一，不能靠标签优先级消解歧义。
+pub(super) fn unique_definition(conn: &rusqlite::Connection, name: &str) -> Option<(i64, String, String)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, qualified_name, file_path FROM nodes
+         WHERE (qualified_name = ?1 OR name = ?1)
+           AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
+         ORDER BY (qualified_name = ?1) DESC, id LIMIT 2",
+    ).ok()?;
+    let mut rows = stmt.query([name]).ok()?;
+    let first = rows.next().ok()??;
+    let id = first.get(0).ok()?;
+    let qn: String = first.get(1).ok()?;
+    let path = first.get::<_, String>(2).ok()?.replace('\\', "/");
+    if let Some(other) = rows.next().ok()?
+        && (qn != name || other.get::<_, String>(1).ok()? == name)
+    {
+        return None;
     }
+    super::project_tree::allowed_path(&path).then_some((id, qn, path))
+}
+
+/// 由工程目录打开时再核对快照内的定义 ID 和路径，拒绝重建后被复用的行号。
+pub fn build_symbol_lens_checked(
+    repo_path: &Path,
+    commit_oid: &str,
+    snapshot_db: &Path,
+    wiki_store: Option<&WikiStore>,
+    qualified_name: &str,
+    expected: Option<(&str, i64)>,
+) -> Result<SymbolLensModel> {
+    let missing = || wiki_error(domain_ui_resources::WIKI_SYMBOL_NOT_FOUND, &[("name", qualified_name)]);
+    let index = open_read_only_if_exists(snapshot_db)?.ok_or_else(missing)?;
+    let (id, qn, rel_path) = unique_definition(index.connection(), qualified_name).ok_or_else(missing)?;
+    if expected.is_some_and(|(path, definition)| path != rel_path || definition != id || qn != qualified_name) {
+        return Err(missing());
+    }
+    let detail = match symbol_detail(snapshot_db, None, &qn)? {
+        DetailOutcome::Found(detail) if detail.qualified_name == qn
+            && detail.file_path.replace('\\', "/") == rel_path => *detail,
+        _ => return Err(missing()),
+    };
 
     // 1. 从目标 Commit Tree 读取定义处源码片段（不触碰工作区）。
     let (source_lines, source_truncated) =
@@ -165,8 +182,6 @@ pub fn build_symbol_lens(
         snapshot_db,
         &detail.qualified_name,
         &rel_path,
-        detail.start_line,
-        detail.end_line,
         &detail.label,
     )?;
 
@@ -181,19 +196,16 @@ pub fn build_symbol_lens(
     let mut ai_note_staleness = PageStaleness::Fresh;
 
     if let Some(store) = wiki_store {
-        let pages = store.load_pages().unwrap_or_default();
-        let slug = store
-            .find_module_slug_for_symbol_or_file(&detail.qualified_name, &rel_path)
-            .ok()
-            .flatten()
-            .or_else(|| infer_module_from_pages(&pages, &rel_path))
-            .or_else(|| {
-                store
-                    .load_state()
-                    .ok()
-                    .flatten()
-                    .and_then(|st| infer_module_from_cluster_json(&st.cluster_json, &pages, &rel_path))
-            });
+        let catalog = store.load_catalog()?;
+        let mut pages = store.load_pages()?;
+        pages.retain(|p| !catalog.review_required.contains(&p.slug));
+        // 多值关联由工程目录列出。旧聚焦页单值摘录只用于唯一来源，聚类不是引用证据。
+        let mut related = store.find_page_slugs_for_symbol_or_file(&detail.qualified_name, &rel_path)?;
+        related.retain(|slug| !catalog.review_required.contains(slug));
+        if related.is_empty() {
+            related.extend(pages.iter().filter(|p| p.owned_files.contains(&rel_path)).map(|p| p.slug.clone()));
+        }
+        let slug = if related.len() == 1 { related.pop() } else { None };
         if let Some(ref s) = slug
             && let Some(page) = pages.iter().find(|p| &p.slug == s)
         {
@@ -202,9 +214,9 @@ pub fn build_symbol_lens(
         }
         module_slug = slug;
 
-        if let Ok(Some(note)) = store.load_symbol_note(&detail.qualified_name)
-            && !is_sensitive_path(&note.file_path)
-        {
+        if let Some(note) = store.load_symbol_note_for_definition(
+            &detail.qualified_name, &rel_path, &detail.label, detail.start_line, detail.end_line, commit_oid,
+        )? {
             ai_note_staleness = staleness::compute_symbol_note_staleness(repo_path, &note)
                 .unwrap_or(PageStaleness::Fresh);
             ai_note = Some(note);
@@ -241,115 +253,133 @@ pub fn list_symbols_in_file(
     ready_notes: &HashSet<String>,
 ) -> Result<Vec<FileSymbolLeaf>> {
     let rel = file_path.replace('\\', "/");
-    if is_sensitive_path(&rel) {
-        return Ok(Vec::new());
-    }
-    let Some(store) = open_read_only_if_exists(snapshot_db)? else {
-        return Ok(Vec::new());
-    };
-    let mut stmt = store
-        .connection()
-        .prepare(
-            "SELECT qualified_name, name, label, start_line, end_line
-             FROM nodes
-             WHERE file_path = ?1
-               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
-             ORDER BY start_line ASC, id ASC",
-        )
-        .map_err(|err| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]))?;
-    let rows = stmt
-        .query_map(rusqlite::params![rel], |row| {
-            let qn: String = row.get(0)?;
-            Ok(FileSymbolLeaf {
-                has_ai_note: ready_notes.contains(&qn),
-                qualified_name: qn,
-                name: row.get(1)?,
-                label: row.get(2)?,
-                start_line: row.get::<_, i64>(3)?.max(0) as u32,
-                end_line: row.get::<_, i64>(4)?.max(0) as u32,
-            })
-        })
-        .map_err(|err| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|err| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]))
+    if !super::project_tree::allowed_path(&rel) { return Ok(Vec::new()); }
+    Ok(query_file_symbols(snapshot_db, Some(&rel), ready_notes)?.remove(&rel).unwrap_or_default())
 }
 
-/// 按源码文件分组返回全库主要符号树（供左栏「类与方法」视角渲染）。
+fn query_file_symbols(
+    snapshot_db: &Path,
+    file_path: Option<&str>,
+    ready_notes: &HashSet<String>,
+) -> Result<BTreeMap<String, Vec<FileSymbolLeaf>>> {
+    let Some(index) = open_read_only_if_exists(snapshot_db)? else { return Ok(BTreeMap::new()); };
+    let db_error = |err: rusqlite::Error| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]);
+    // 只认唯一的同文件容器。跨文件实现留在实际定义处，仍可由容器聚焦页访问。
+    let mut stmt = index.connection().prepare(
+        "SELECT n.file_path, n.id, n.qualified_name, n.name, n.label, n.start_line, n.end_line,
+                CASE WHEN COUNT(e.source_id) = 1 AND owner.file_path = n.file_path
+                       AND owner.label IN ('Struct','Class','Interface','Trait','Enum','Type')
+                       AND n.label IN ('Method','Function') THEN owner.id END
+         FROM nodes n LEFT JOIN edges e ON e.target_id = n.id AND e.type = 'DEFINES_METHOD'
+         LEFT JOIN nodes owner ON owner.id = e.source_id
+         WHERE n.file_path != '' AND (?1 IS NULL OR n.file_path = ?1)
+           AND n.label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
+         GROUP BY n.id ORDER BY n.file_path, n.start_line, n.id"
+    ).map_err(db_error)?;
+    let mut rows = stmt.query([file_path]).map_err(db_error)?;
+    let mut grouped = BTreeMap::<String, Vec<FileSymbolLeaf>>::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let rel = row.get::<_, String>(0).map_err(db_error)?.replace('\\', "/");
+        if !grouped.contains_key(&rel) && !super::project_tree::allowed_path(&rel) { continue; }
+        let qn = row.get::<_, String>(2).map_err(db_error)?;
+        grouped.entry(rel).or_default().push(FileSymbolLeaf {
+            definition_id: row.get(1).map_err(db_error)?,
+            has_ai_note: ready_notes.contains(&qn),
+            qualified_name: qn,
+            name: row.get(3).map_err(db_error)?,
+            label: row.get(4).map_err(db_error)?,
+            start_line: row.get::<_, i64>(5).map_err(db_error)?.max(0) as u32,
+            end_line: row.get::<_, i64>(6).map_err(db_error)?.max(0) as u32,
+            owner_id: row.get(7).map_err(db_error)?,
+        });
+    }
+    Ok(grouped)
+}
+
 pub fn list_file_symbols_tree(
     snapshot_db: &Path,
     wiki_store: Option<&WikiStore>,
     include_tests: bool,
     limit_files: usize,
 ) -> Result<Vec<FileSymbolGroup>> {
-    let Some(index_store) = open_read_only_if_exists(snapshot_db)? else {
-        return Ok(Vec::new());
-    };
-    let ready_notes = wiki_store
-        .and_then(|s| s.list_ready_symbol_note_names().ok())
-        .unwrap_or_default();
-    let file_to_module = build_file_module_map(wiki_store);
-
-    let mut stmt = index_store
-        .connection()
-        .prepare(
-            "SELECT file_path, qualified_name, name, label, start_line, end_line
-             FROM nodes
-             WHERE file_path != ''
-               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method')
-             ORDER BY file_path ASC, start_line ASC, id ASC",
-        )
-        .map_err(|err| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?.max(0) as u32,
-                row.get::<_, i64>(5)?.max(0) as u32,
-            ))
-        })
-        .map_err(|err| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]))?;
-
-    let mut grouped: BTreeMap<String, Vec<FileSymbolLeaf>> = BTreeMap::new();
-    for row in rows {
-        let (raw_path, qn, name, label, start_line, end_line) = row.map_err(|err| {
-            wiki_error(
-                domain_ui_resources::WIKI_DB_QUERY_FAILED,
-                &[("error", &err.to_string())],
-            )
-        })?;
-        let rel = raw_path.replace('\\', "/");
-        if is_sensitive_path(&rel)
-            || is_vendor_or_generated_path(&rel)
-            || (!include_tests && is_test_path(&rel))
-        {
-            continue;
-        }
-        grouped.entry(rel).or_default().push(FileSymbolLeaf {
-            has_ai_note: ready_notes.contains(&qn),
-            qualified_name: qn,
-            name,
-            label,
-            start_line,
-            end_line,
-        });
-    }
-
-    let groups = grouped
-        .into_iter()
-        .take(limit_files)
-        .map(|(file_path, symbols)| {
-            let module_slug = file_to_module.get(&file_path).map(|(slug, _)| slug.clone());
-            FileSymbolGroup {
-                file_path,
-                module_slug,
-                symbols,
-            }
-        })
-        .collect();
+    let mut groups = list_project_symbols(snapshot_db, wiki_store)?;
+    groups.retain(|g| !is_vendor_or_generated_path(&g.file_path) && (include_tests || !is_test_path(&g.file_path)));
+    groups.truncate(limit_files);
     Ok(groups)
+}
+
+pub(super) fn list_project_symbols(snapshot_db: &Path, wiki_store: Option<&WikiStore>) -> Result<Vec<FileSymbolGroup>> {
+    let notes = wiki_store.map(WikiStore::list_ready_symbol_note_names).transpose()?.unwrap_or_default();
+    let file_to_module = build_file_module_map(wiki_store);
+    Ok(query_file_symbols(snapshot_db, None, &notes)?.into_iter().map(|(file_path, symbols)| {
+        let module_slug = file_to_module.get(&file_path).map(|(slug, _)| slug.clone());
+        FileSymbolGroup { file_path, module_slug, symbols }
+    }).collect())
+}
+
+/// 工作台检索以已验证的 Git 清单为准，无符号文件、配置和 README 同样可命中。
+pub fn search_project_omni(
+    snapshot_db: Option<&Path>,
+    wiki_store: Option<&WikiStore>,
+    project: &super::project_tree::ProjectTree,
+    show_extra: bool,
+    query: &str,
+    limit: usize,
+) -> Result<OmniSearchResults> {
+    let limit = limit.clamp(1, 30);
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() { return Ok(OmniSearchResults::default()); }
+    let mut results = OmniSearchResults::default();
+    if let Some(store) = wiki_store {
+        results.pages = store.search_pages(query, limit)?;
+        let catalog = store.load_catalog()?;
+        let mut aliases = HashMap::new();
+        let mut chain = Vec::new();
+        for (depth, node) in catalog.depth_first()? {
+            chain.truncate(depth);
+            chain.push(node.title.as_str());
+            if let Some(slug) = &node.slug { aliases.insert(slug.as_str(), chain.join(" / ")); }
+        }
+        let mut additional = Vec::new();
+        for mut page in store.load_page_catalog()? {
+            if let Some(alias) = aliases.get(page.slug.as_str())
+                && alias.to_lowercase().contains(&needle) { page.title = alias.to_string(); }
+            else if !page.slug.to_lowercase().contains(&needle) { continue; }
+            additional.push(page);
+        }
+        let mut seen = HashSet::new();
+        results.pages = additional.into_iter().chain(results.pages)
+            .filter(|p| seen.insert(p.slug.clone())).take(limit).collect();
+    }
+    results.files = project.matching_files(&needle, show_extra, limit).into_iter().map(|path| OmniFileHit {
+        file_path: path.into(), symbol_count: project.files[path].symbol_count,
+        first_symbol_qn: None, module_slug: None, module_title: None,
+    }).collect();
+    if let Some(path) = snapshot_db && let Some(index) = open_read_only_if_exists(path)? {
+        let error = |err: rusqlite::Error| wiki_error(domain_ui_resources::WIKI_DB_QUERY_FAILED, &[("error", &err.to_string())]);
+        let mut stmt = index.connection().prepare(
+            "SELECT id, file_path, qualified_name, name, label, start_line, end_line FROM nodes
+             WHERE (lower(name) LIKE ?1 ESCAPE '!' OR lower(qualified_name) LIKE ?1 ESCAPE '!')
+               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
+             ORDER BY (lower(qualified_name) = ?2 OR lower(name) = ?2) DESC, file_path, start_line, id"
+        ).map_err(error)?;
+        let pattern = format!("%{}%", needle.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
+        let mut rows = stmt.query([&pattern, &needle]).map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let path = row.get::<_, String>(1).map_err(error)?.replace('\\', "/");
+            let id = row.get::<_, i64>(0).map_err(error)?;
+            let qn = row.get::<_, String>(2).map_err(error)?;
+            if !project.visible(&path, show_extra) || project.candidates(&qn) != [id] { continue; }
+            results.symbols.push(OmniSymbolHit {
+                hit: SearchHit { file_path: path, qualified_name: qn, name: row.get(3).map_err(error)?,
+                    label: row.get(4).map_err(error)?, start_line: row.get(5).map_err(error)?,
+                    end_line: row.get(6).map_err(error)?, signature: String::new(), docstring: String::new() },
+                module_slug: None, module_title: None, has_ai_note: false,
+            });
+            if results.symbols.len() >= limit { break; }
+        }
+    }
+    Ok(results)
 }
 
 /// 全维本地分组检索（0 Token）：同时返回「类与方法符号」「Wiki 章节」「源码文件」三组结果。
@@ -391,7 +421,7 @@ pub fn search_wiki_omni(
     {
         for hit in hits {
             let rel = hit.file_path.replace('\\', "/");
-            if is_sensitive_path(&rel) {
+            if !super::project_tree::visible_path(&rel, false) {
                 continue;
             }
             let (module_slug, module_title) = file_to_module
@@ -421,7 +451,7 @@ pub fn search_wiki_omni(
             "SELECT file_path, COUNT(*) AS cnt, MIN(qualified_name)
              FROM nodes
              WHERE file_path != ''
-               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method')
+               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
              GROUP BY file_path
              ORDER BY cnt DESC, file_path ASC"
         } else {
@@ -429,7 +459,7 @@ pub fn search_wiki_omni(
              FROM nodes
              WHERE file_path != ''
                AND lower(file_path) LIKE ?1 ESCAPE '\\'
-               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method')
+               AND label IN ('Struct','Class','Interface','Trait','Enum','Function','Method','Type')
              GROUP BY file_path
              ORDER BY cnt DESC, file_path ASC"
         };
@@ -445,7 +475,7 @@ pub fn search_wiki_omni(
             let mut push_filtered =
                 |raw_path: String, symbol_count: usize, first_symbol_qn: Option<String>| -> bool {
                     let rel = raw_path.replace('\\', "/");
-                    if is_sensitive_path(&rel) || is_vendor_or_generated_path(&rel) {
+                    if !super::project_tree::visible_path(&rel, false) {
                         return false;
                     }
                     let (module_slug, module_title) = file_to_module
@@ -491,11 +521,9 @@ fn query_container_members(
     snapshot_db: &Path,
     qualified_name: &str,
     file_path: &str,
-    start_line: u32,
-    end_line: u32,
     label: &str,
 ) -> Result<Vec<SymbolMemberItem>> {
-    if !matches!(label, "Struct" | "Class" | "Interface" | "Trait" | "Enum") {
+    if !matches!(label, "Struct" | "Class" | "Interface" | "Trait" | "Enum" | "Type") {
         return Ok(Vec::new());
     }
     let Some(store) = open_read_only_if_exists(snapshot_db)? else {
@@ -517,35 +545,7 @@ fn query_container_members(
         Ok((row.get::<_, String>(6)?, parse_member_row(row)?))
     }) {
         for (path, item) in rows.flatten() {
-            if !is_sensitive_path(&path) && seen.insert(item.qualified_name.clone()) {
-                members.push(item);
-            }
-        }
-    }
-
-    // 2. 补充同文件中定义名以 `<StructName>.` / `<StructName>::` 开头或落入类定义行区间内的 Method。
-    if members.is_empty()
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT qualified_name, name, label, start_line, end_line, properties
-             FROM nodes
-             WHERE file_path = ?1 AND label = 'Method'
-             ORDER BY start_line ASC, id ASC",
-        )
-        && let Ok(rows) = stmt.query_map(rusqlite::params![file_path], parse_member_row)
-    {
-        let short_owner = qualified_name
-            .rsplit([':', '.'])
-            .next()
-            .unwrap_or(qualified_name);
-        let dot_prefix = format!(".{short_owner}.");
-        let colon_prefix = format!("::{short_owner}::");
-        for item in rows.flatten() {
-            let in_range = end_line >= start_line
-                && item.start_line >= start_line
-                && item.start_line <= end_line;
-            let matches_owner = item.qualified_name.contains(&dot_prefix)
-                || item.qualified_name.contains(&colon_prefix);
-            if (in_range || matches_owner) && seen.insert(item.qualified_name.clone()) {
+            if super::project_tree::allowed_path(&path) && seen.insert(item.qualified_name.clone()) {
                 members.push(item);
             }
         }
@@ -710,29 +710,6 @@ fn read_commit_source_snippet(
     let take = span.min(SYMBOL_SOURCE_MAX_LINES);
     let lines = content.lines[start - 1..start - 1 + take].to_vec();
     (lines, span > SYMBOL_SOURCE_MAX_LINES)
-}
-
-fn infer_module_from_pages(pages: &[WikiPageRecord], file_path: &str) -> Option<String> {
-    pages
-        .iter()
-        .find(|p| p.owned_files.iter().any(|f| f == file_path))
-        .map(|p| p.slug.clone())
-}
-
-fn infer_module_from_cluster_json(
-    cluster_json: &str,
-    pages: &[WikiPageRecord],
-    file_path: &str,
-) -> Option<String> {
-    let graph: RepoClusterGraph = serde_json::from_str(cluster_json).ok()?;
-    let cluster = graph
-        .clusters
-        .iter()
-        .find(|c| c.all_files.iter().any(|f| f == file_path))?;
-    pages
-        .iter()
-        .find(|p| p.cluster_ids.iter().any(|id| id == &cluster.id))
-        .map(|p| p.slug.clone())
 }
 
 /// 从已生成模块 Markdown 正文中抽取提及目标符号名或文件名的相关段落摘录。

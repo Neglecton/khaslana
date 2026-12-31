@@ -116,9 +116,22 @@ fn api_paths_and_legacy_serialization_are_compatible() {
 }
 
 #[test]
+fn max_tokens_defaults_only_when_the_field_is_missing() {
+    let settings = AiProviderSettings::default();
+    let mut json = serde_json::to_value(&settings).unwrap();
+    json.as_object_mut().unwrap().remove("max_tokens");
+    assert_eq!(serde_json::from_value::<AiProviderSettings>(json.clone()).unwrap(), settings);
+
+    json["max_tokens"] = 0.into();
+    let invalid: AiProviderSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(invalid.max_tokens, 0);
+    assert!(invalid.validate_advanced().is_err());
+}
+
+#[test]
 fn advanced_defaults_and_validation() {
     let mut settings = AiProviderSettings::default();
-    assert_eq!((settings.temperature, settings.max_tokens, settings.request_timeout_secs), (0.3, 16_384, 60));
+    assert_eq!((settings.temperature, settings.max_tokens, settings.request_timeout_secs), (0.3, 1_000_000, 60));
     for temperature in [f32::NAN, f32::INFINITY, -0.1, 2.1] {
         settings.temperature = temperature;
         assert!(settings.validate_advanced().is_err());

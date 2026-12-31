@@ -148,7 +148,14 @@ pub fn compute_repo_staleness(
     let mut indirect_cache: HashMap<String, HashSet<String>> = HashMap::new();
 
     for page in pages {
-        if page.status != WikiPageStatus::Ready || page.base_commit_oid.is_empty() {
+        // 失败或生成中仍展示上次成功的正文，其来源过期状态不能被进度覆盖。
+        if page.markdown.trim().is_empty() && page.status != WikiPageStatus::Ready {
+            continue;
+        }
+        if page.base_commit_oid.is_empty() {
+            if !page.markdown.trim().is_empty() {
+                report.pages.insert(page.slug.clone(), PageStaleness::BaseUnavailable { commit_oid: String::new() });
+            }
             continue;
         }
         if page.base_commit_oid == head_oid {
@@ -261,6 +268,8 @@ fn evaluate_page_staleness(
                     );
                 if hit {
                     direct_files.insert(dep.file_path.clone());
+                } else {
+                    touched_files.insert(dep.file_path.clone());
                 }
             }
             WikiDepKind::OwnedFile => {
@@ -369,7 +378,8 @@ fn compute_commit_diff_summary(
     let base_tree = base_commit.tree().ok()?;
 
     let mut diff_opts = DiffOptions::new();
-    diff_opts.context_lines(0);
+    // 与大字典的片段读取窗口一致，超过窗口的改动按整文件保守处理。
+    diff_opts.context_lines(0).max_size(4 * 1024 * 1024);
     if let Some(path) = target_path {
         // 旧路径消失即可判为 Direct，重命名无需在全仓搜索新路径。文件名里的 [] 等按字面匹配。
         if path.is_empty() || path.contains('\0') {
@@ -407,13 +417,12 @@ fn compute_commit_diff_summary(
 
         let deleted_or_renamed = matches!(delta.status(), Delta::Deleted | Delta::Renamed);
         // 只有页面归属文件的大幅改动判定需要统计旧文件行数。
-        let old_total_lines = if target_path.is_some() {
+        let old_total_lines = if target_path.is_some() || deleted_or_renamed {
             0
         } else {
-            base_tree.get_path(Path::new(&old_path))
-                .ok()
-                .and_then(|entry| entry.to_object(repo).ok())
-                .and_then(|obj| obj.into_blob().ok())
+            repo.odb().ok().and_then(|odb| odb.read_header(delta.old_file().id()).ok())
+                .filter(|(size, _)| *size as u64 <= crate::git::FULL_FILE_MAX_BYTES)
+                .and_then(|_| repo.find_blob(delta.old_file().id()).ok())
                 .map(|blob| count_lines_fast(blob.content()))
                 .unwrap_or(0)
         };
@@ -441,6 +450,10 @@ fn compute_commit_diff_summary(
             }
         }
 
+        // 二进制化、格式改变或无法提取 hunk 时，不能把已不同的 Blob 判为最新。
+        if old_hunk_ranges.is_empty() && delta.old_file().id() != delta.new_file().id() {
+            old_hunk_ranges.push((1, u32::MAX));
+        }
         by_base_path.insert(
             old_path,
             BaseFileDiffDetail {

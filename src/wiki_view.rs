@@ -8,11 +8,19 @@
 
 #[path = "ui_resources/wiki_view_messages.rs"]
 mod messages;
+mod entry;
 mod jobs;
+mod knowledge;
+mod project;
+mod reader;
+mod generation;
+mod review;
+pub(crate) use entry::{entry_filter_message, WikiEnterTarget, WikiEntryEvent, WikiEntryState};
+pub(crate) use generation::WikiGenerationEvent;
 
 pub(crate) use khaslana::wiki::workspace::WikiWorkspace as WikiLoadedPayload;
 use khaslana::wiki::workspace::{
-    WikiHead, WikiRevision, WikiSnapshot, authorize_symbol_wiki, load_wiki_workspace_data,
+    WikiHead, WikiRevision, WikiSnapshot, ensure_symbol_wiki,
     workspace_changed,
 };
 
@@ -23,21 +31,21 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Context, FontWeight, IntoElement, KeyDownEvent, ListSizingBehavior, MouseButton, Window, div,
     point, prelude::*, px, uniform_list,
 };
+use gpui_kit::base::Button as KitBaseButton;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use khaslana::ai::ChatClient;
 use khaslana::code_index::{
     DEFAULT_MAX_COMMIT_SNAPSHOTS, IndexProgress, prune_commit_snapshots,
 };
 use khaslana::language::{Language, TaskLanguages};
 use khaslana::wiki::agent::{
-    WIKI_QUEUE_MAX_CONSECUTIVE_FAILURES, WikiAgentEvent,
-    generate_symbol_note, generate_wiki_page,
-    is_rate_limit_error, plan_wiki_outline,
+    WikiAgentEvent, generate_symbol_note_with_options, generate_wiki_page_with_options, is_rate_limit_error,
 };
 use khaslana::wiki::citations::{parse_source_uri, parse_symbol_uri, parse_wiki_uri};
 use khaslana::wiki::cluster::build_cluster_graph;
@@ -47,19 +55,18 @@ use khaslana::wiki::store::{
     WikiPageSearchHit, WikiStore, clear_repo_wiki_data,
 };
 use khaslana::wiki::symbol_lens::{
-    FileSymbolGroup, OmniSearchResults, SymbolLensModel, build_symbol_lens,
-    search_wiki_omni,
+    FileSymbolGroup, OmniSearchResults, SymbolLensModel, build_symbol_lens_checked,
+    search_project_omni,
 };
 use khaslana::wiki::{
     BranchMismatchInfo, ModuleCluster, OutlineDriftInfo, PageStaleness, RepoClusterGraph,
-    WikiDepKind, WikiPageDep, WikiPageKind, WikiPageRecord, WikiPageStatus, WikiStateRecord,
+    WikiPageKind, WikiPageRecord, WikiPageStatus, WikiStateRecord,
     now_unix_millis,
 };
 
 use crate::markdown_view::{
-    MdBlock, MdCopyHandler, MdHeadingBoundsTracker, MdLinkHandler, MdSearchHighlight,
-    count_markdown_matches, extract_markdown_toc, parse_markdown_blocks, render_markdown_blocks,
-    render_markdown_blocks_ex,
+    MdBlock, MdCopyHandler, MdLinkHandler, MdSearchHighlight,
+    count_markdown_matches, parse_markdown_blocks, render_markdown_blocks_ex,
 };
 use crate::tasks::TaskKind;
 use crate::ui::components::{
@@ -151,11 +158,13 @@ pub(crate) enum WikiNarrowTab {
     Doc,
 }
 
-/// 中栏当前展示的文档实体（宏观模块页 或 具体类/方法聚焦视图）。
+/// 同一提交下的阅读对象。候选页保留歧义，不自动选择同名定义。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WikiActiveView {
     Module(String),
+    File(String),
     Symbol(String),
+    Candidates(String),
 }
 
 impl Default for WikiActiveView {
@@ -164,24 +173,229 @@ impl Default for WikiActiveView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WikiJobKind {
+    Plan,
+    Apply,
+    Pages,
+    Symbol,
+    File,
+    Save,
+    Maintenance(khaslana::ui_i18n::UiMessage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WikiActivity { Working, Waiting, Thinking, Receiving }
+
 /// 进程级活跃 Wiki 任务状态（按 `repo_key` 存于 `RepositoryView`）。
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveWikiJob {
     pub(crate) job_id: u64,
-    pub(crate) maintenance: bool,
-    pub(crate) current_target: String,
-    pub(crate) done: usize,
-    pub(crate) total: usize,
-    pub(crate) phase_message: String,
-    pub(crate) streaming_preview: String,
+    kind: WikiJobKind,
+    head_oid: String,
+    current_target: String,
+    done: usize,
+    total: usize,
+    phase_message: String,
+    assessment_title: Option<String>,
+    plan_phase: String,
+    /// 目录规划阶段（0=准备范围，1=探索，2=组织目录，3=校验）。
+    pub(in crate::wiki_view) plan_step: u8,
+    last_query: String,
+    recent_queries: Vec<String>,
+    phase_started: Instant,
+    activity: WikiActivity,
+    last_tick_seconds: Option<u64>,
+    streaming_preview: String,
+    preview_generation: u64,
+    received_chars: usize,
+    thinking_chars: usize,
+    preview_clipped: bool,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     /// 后台闭包是否已实际获得 `TaskKind::Wiki` 线程开始执行（排队中为 `false`，支持秒级取消）。
     pub(crate) started: Arc<AtomicBool>,
 }
 
+impl ActiveWikiJob {
+    fn title(&self, pages: &[WikiPageRecord], language: Language) -> String {
+        use khaslana::ui_i18n::{format_in, text_in};
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return text_in(language, messages::CANCELLING_JOB).into();
+        }
+        if (self.kind != WikiJobKind::Plan && self.done >= self.total)
+            || (self.kind == WikiJobKind::Pages && self.current_target.is_empty())
+        {
+            return text_in(language, messages::FINALIZING).into();
+        }
+        if let Some(title) = &self.assessment_title {
+            return khaslana::ui_i18n::resolve_in(language, title);
+        }
+        let label = match self.kind {
+            WikiJobKind::Plan => messages::PLAN_RUNNING,
+            WikiJobKind::Apply => messages::APPLY_RUNNING,
+            WikiJobKind::Save => messages::SAVE_RUNNING,
+            WikiJobKind::Maintenance(message) => message,
+            WikiJobKind::Symbol => return format_in(language, messages::SYMBOL_RUNNING, &[("name", &self.current_target)]),
+            WikiJobKind::File => return format_in(language, messages::FILE_RUNNING, &[("path", &self.current_target)]),
+            WikiJobKind::Pages if self.total == 1 && self.current_target == "overview" => messages::OVERVIEW_RUNNING,
+            WikiJobKind::Pages => {
+                let title = pages.iter().find(|p| p.slug == self.current_target)
+                    .map(|p| p.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&self.current_target);
+                if self.total == 1 { return format_in(language, messages::PAGE_RUNNING, &[("title", title)]); }
+                return format_in(language, messages::QUEUE_PROGRESS_TEXT, &[
+                    ("current", &(self.done + 1).to_string()), ("total", &self.total.to_string()), ("title", title),
+                ]);
+            }
+        };
+        text_in(language, label).into()
+    }
+
+    fn stage_badge(&self, queued: bool) -> (khaslana::ui_i18n::UiMessage, u32, u32) {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return (messages::JOB_STAGE_CANCELLING, ui_theme::FEEDBACK_WARNING_BG, ui_theme::FEEDBACK_WARNING_TEXT);
+        }
+        if queued {
+            return (messages::JOB_STAGE_QUEUED, ui_theme::SURFACE_SUNKEN, ui_theme::CONTENT_SECONDARY);
+        }
+        // Cursor 风格阶段语义色：思考=暖桃，查证/等待=柔蓝，组织/应用=薰衣草紫，接收=薄荷绿。
+        if matches!(self.kind, WikiJobKind::Apply | WikiJobKind::Save)
+            || (self.kind == WikiJobKind::Plan && self.plan_step >= 2 && self.activity == WikiActivity::Working)
+        {
+            return (messages::JOB_STAGE_WORKING, ui_theme::WIKI_STAGE_EDIT_BG, ui_theme::WIKI_STAGE_EDIT_FG);
+        }
+        match self.activity {
+            WikiActivity::Working => (messages::JOB_STAGE_WORKING, ui_theme::WIKI_STAGE_READ_BG, ui_theme::WIKI_STAGE_READ_FG),
+            WikiActivity::Waiting => (messages::JOB_STAGE_WAITING, ui_theme::WIKI_STAGE_READ_BG, ui_theme::WIKI_STAGE_READ_FG),
+            WikiActivity::Thinking => (messages::JOB_STAGE_THINKING, ui_theme::WIKI_STAGE_THINKING_BG, ui_theme::WIKI_STAGE_THINKING_FG),
+            WikiActivity::Receiving => (messages::JOB_STAGE_RECEIVING, ui_theme::WIKI_STAGE_GREP_BG, ui_theme::WIKI_STAGE_GREP_FG),
+        }
+    }
+
+    fn has_determinate_progress(&self) -> bool {
+        // 规划阶段只标记状态，无法推算探索总量。仅多目标队列显示已完成数量。
+        self.kind != WikiJobKind::Plan && self.total > 1
+    }
+
+    pub(in crate::wiki_view) fn progress_panel(&self, pages: &[WikiPageRecord], language: Language, phase: u64) -> gpui::Div {
+        self.progress_panel_ex(pages, language, phase, true)
+    }
+
+    pub(in crate::wiki_view) fn progress_panel_ex(
+        &self,
+        pages: &[WikiPageRecord],
+        language: Language,
+        phase: u64,
+        show_all_traces: bool,
+    ) -> gpui::Div {
+        use khaslana::ui_i18n::{format_in, resolve_in, text_in};
+        let (timer, chars) = match self.activity {
+            WikiActivity::Working => (messages::JOB_ELAPSED, self.received_chars),
+            WikiActivity::Waiting => (messages::JOB_WAITING, self.received_chars),
+            WikiActivity::Thinking => (messages::JOB_THINKING, self.thinking_chars),
+            WikiActivity::Receiving if self.kind == WikiJobKind::Plan => (messages::JOB_RECEIVING_PLAN, self.received_chars),
+            WikiActivity::Receiving => (messages::JOB_RECEIVING, self.received_chars),
+        };
+        let elapsed = format_in(language, timer, &[
+            ("seconds", &self.phase_started.elapsed().as_secs().to_string()),
+            ("chars", &chars.to_string()),
+        ]);
+        let queued = !self.started.load(Ordering::Acquire) && !self.is_maintenance() && self.kind != WikiJobKind::Save;
+        let (badge_msg, badge_bg, badge_fg) = self.stage_badge(queued);
+        let detail = |value: String| div().min_w(px(0.)).whitespace_normal()
+            .text_size(px(ui_theme::TYPE_META)).text_color(rgb(ui_theme::CONTENT_SECONDARY)).child(value);
+        let bar = if self.has_determinate_progress() {
+            div().flex().items_center().gap(px(ui_theme::SPACE_2))
+                .child(div().flex_1().min_w(px(0.)).child(linear_progress_bar(self.done, self.total)))
+                .child(div().flex_none().font_family("Consolas").text_size(px(ui_theme::TYPE_META))
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                    .child(format!("{}/{}", self.done.min(self.total), self.total)))
+                .into_any_element()
+        } else {
+            div().relative().h(px(3.0)).w_full().rounded(px(ui_theme::RADIUS_XS)).overflow_hidden()
+                .child(crate::bottom_progress_bar(phase))
+                .into_any_element()
+        };
+        let mut panel = div().flex().flex_none().flex_col().min_w(px(0.)).gap(px(6.0)).px(px(12.0)).py(px(9.0))
+            .child(div().flex().items_center().justify_between().flex_wrap().gap(px(ui_theme::SPACE_2))
+                .child(div().flex().items_center().gap(px(6.0)).min_w(px(0.))
+                    .child(crate::ui::components::pill_badge(text_in(language, badge_msg), badge_bg, badge_fg))
+                    .child(div().min_w(px(0.)).whitespace_normal().text_size(px(ui_theme::TYPE_BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui_theme::CONTENT_PRIMARY)).child(self.title(pages, language))))
+                .child(detail(elapsed)))
+            .child(bar)
+            .when(queued, |panel| panel.child(detail(text_in(language, messages::QUEUED_FOR_WIKI_POOL).into())))
+            .when(!self.plan_phase.is_empty(), |panel| panel.child(detail(resolve_in(language, &self.plan_phase))))
+            .when(!self.phase_message.is_empty(), |panel| panel.child(detail(resolve_in(language, &self.phase_message))));
+        if !self.recent_queries.is_empty() {
+            let total_q = self.recent_queries.len();
+            let start_idx = if show_all_traces { 0 } else { total_q.saturating_sub(1) };
+            let mut trace = div().flex().flex_col().gap(px(4.0)).pt(px(2.0))
+                .when(show_all_traces, |box_div| {
+                    box_div.child(
+                        div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                            .child(text_in(language, messages::RECENT_ACTIVITY_TITLE)),
+                    )
+                });
+            for (idx, query) in self.recent_queries.iter().enumerate().skip(start_idx) {
+                let latest = idx + 1 == total_q;
+                let resolved = resolve_in(language, query);
+                let (action_msg, tag_bg, tag_fg) = classify_query_stage(&resolved);
+                let prefix = if latest { "▸" } else { "✓" };
+                trace = trace.child(
+                    div().flex().items_center().gap(px(6.0)).min_w(px(0.))
+                        .child(
+                            div().flex_none().font_family("Consolas").text_size(px(10.5))
+                                .text_color(rgb(if latest { tag_fg } else { ui_theme::CONTENT_TERTIARY }))
+                                .child(prefix),
+                        )
+                        .child(
+                            div().flex_none().px(px(5.0)).py(px(1.0)).rounded(px(4.0))
+                                .bg(rgb(tag_bg))
+                                .font_family("Consolas").text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(tag_fg))
+                                .child(text_in(language, action_msg)),
+                        )
+                        .child(
+                            div().flex_1().min_w(px(0.)).whitespace_normal()
+                                .font_family("Consolas").text_size(px(ui_theme::TYPE_META))
+                                .text_color(rgb(if latest { ui_theme::CONTENT_PRIMARY } else { ui_theme::CONTENT_TERTIARY }))
+                                .child(resolved),
+                        ),
+                );
+            }
+            panel = panel.child(trace);
+        } else if !self.last_query.is_empty() {
+            panel = panel.child(detail(resolve_in(language, &self.last_query)));
+        }
+        panel
+    }
+
+    fn preview(&self) -> Option<&str> {
+        (!self.streaming_preview.trim().is_empty()).then_some(self.streaming_preview.as_str())
+    }
+
+    fn body_notice(&self, has_previous: bool) -> khaslana::ui_i18n::UiMessage {
+        match (self.preview().is_some(), self.preview_clipped, has_previous) {
+            (true, true, _) => messages::STREAMING_TAIL_NOTE,
+            (true, false, _) => messages::STREAMING_PREVIEW_NOTE,
+            (false, _, true) => messages::SHOWING_PREVIOUS,
+            (false, _, false) => messages::WAITING_FOR_BODY,
+        }
+    }
+}
+
 /// 每仓库独立的 Wiki UI 与缓存态（存于 `RepoTabState`）。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WikiTabState {
+    pub(crate) catalog: khaslana::wiki::catalog::WikiCatalog,
+    pub(crate) knowledge: knowledge::KnowledgeState,
+    pub(crate) plan_config: khaslana::wiki::planning::PlanConfig,
+    pub(crate) plan_preview: Option<khaslana::wiki::planning::PlanPreview>,
+    pub(crate) plan_source: Option<generation::PlanSource>,
+    split_review: Option<Box<review::SplitReview>>,
+    pub(crate) pending_entry: Option<WikiEnterTarget>,
     pub(crate) loaded: bool,
     pub(crate) loading: bool,
     pub(crate) loading_phase: String,
@@ -203,13 +417,15 @@ pub(crate) struct WikiTabState {
     /// 仓库打开时轻量预载的 Wiki 章节目录摘要（不含正文），使尚未切入 Wiki Tab 时 `Ctrl+P` 也可瞬时检索。
     pub(crate) catalog_pages: Vec<WikiPageSearchHit>,
     pub(crate) symbol_tree: Vec<FileSymbolGroup>,
-    pub(crate) collapsed_symbol_files: HashSet<String>,
+    pub(crate) project: project::ProjectState,
     pub(crate) left_tab: WikiLeftTab,
     pub(crate) active_view: WikiActiveView,
-    pub(crate) nav_history: Vec<WikiActiveView>,
+    pub(crate) nav_history: Vec<project::History>,
     pub(crate) narrow_tab: WikiNarrowTab,
     /// 中间阅读区最大化（聚焦阅读模式）：隐藏左右两栏并放宽正文最大阅读宽度。
     pub(crate) reader_maximized: bool,
+    /// 活跃任务进度条内的查证轨迹是否展开（默认仅展示最新 1 条以节省垂直视口）。
+    pub(crate) trace_expanded: bool,
     pub(crate) symbol_lens: Option<SymbolLensModel>,
     pub(crate) symbol_lens_loading: bool,
     pub(crate) symbol_lens_request_id: u64,
@@ -232,8 +448,7 @@ pub(crate) struct WikiTabState {
     pub(crate) find_scroll_pending: bool,
     /// 按 `(target_id, content_hash)` 缓存已解析的 Markdown 块，避免每帧重复解析。
     pub(crate) markdown_cache: Option<(String, u64, Arc<Vec<MdBlock>>)>,
-    /// 当前模块文档各顶层标题块的最近一帧绘制屏幕 Y 坐标（供右侧 TOC 点击精准滚动）。
-    pub(crate) heading_screen_y: Arc<Mutex<HashMap<usize, f32>>>,
+    reader: reader::Reader,
     /// 待打开的反查文件路径与可选光标行号（从分支浏览/工作区/历史/追溯切入且尚未加载完成时暂存）。
     pub(crate) pending_reverse_lookup: Option<(String, Option<u32>)>,
     pub(crate) error: Option<String>,
@@ -242,13 +457,16 @@ pub(crate) struct WikiTabState {
 impl WikiTabState {
     fn current_wiki_jump_commit_oid(&self) -> String {
         match &self.active_view {
+            WikiActiveView::File(_) => self.head_commit_oid.clone(),
+            WikiActiveView::Candidates(_) => String::new(),
+            WikiActiveView::Module(slug) if matches!(self.staleness.get(slug), Some(PageStaleness::BaseUnavailable { .. })) => String::new(),
             WikiActiveView::Module(slug) => self
                 .pages
                 .iter()
                 .find(|p| &p.slug == slug)
                 .map(|p| p.base_commit_oid.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| self.head_commit_oid.clone()),
+                .unwrap_or_default(),
             WikiActiveView::Symbol(_) => self
                 .symbol_lens
                 .as_ref()
@@ -259,18 +477,26 @@ impl WikiTabState {
         }
     }
 
+    pub(crate) fn install_pages(&mut self, pages: Vec<WikiPageRecord>) {
+        self.catalog_pages = pages.iter().map(|p| WikiPageSearchHit {
+            slug: p.slug.clone(), title: p.title.clone(), summary: p.summary.clone(), status: p.status,
+        }).collect();
+        self.pages = pages;
+        self.reader.invalidate(None);
+        self.markdown_cache = None;
+    }
+
     pub(crate) fn actionable_stale_count(&self) -> usize {
-        self.staleness
-            .values()
-            .filter(|st| st.is_actionable_stale())
-            .count()
+        // 首次进入前只加载轻量状态；已有正式目录后不统计未收录页。
+        if !self.loaded { return self.staleness.values().filter(|state| state.is_actionable_stale()).count(); }
+        self.catalog.nodes.iter().filter_map(|n| n.slug.as_ref())
+            .filter(|slug| self.staleness.get(*slug).is_some_and(PageStaleness::is_actionable_stale)).count()
     }
 
     pub(crate) fn pending_or_failed_count(&self) -> usize {
-        self.pages
-            .iter()
-            .filter(|p| matches!(p.status, WikiPageStatus::Pending | WikiPageStatus::Failed))
-            .count()
+        let pending = self.pages.iter().filter(|page| matches!(page.status, WikiPageStatus::Pending | WikiPageStatus::Failed))
+            .map(|page| page.slug.as_str()).collect::<HashSet<_>>();
+        self.catalog.nodes.iter().filter_map(|n| n.slug.as_deref()).filter(|slug| pending.contains(*slug)).count()
     }
 
     /// 任务取消、完成或异常退出后兜底自愈内存中残留的 `Generating` 状态，防止按钮锁死。
@@ -330,12 +556,6 @@ impl WikiTabState {
         };
     }
 
-    fn expand_symbol_file(&mut self, path: &str) {
-        if self.collapsed_symbol_files.remove(path) {
-            self.symbol_rows.take();
-        }
-    }
-
     fn ready_to_write(&self) -> bool {
         self.loaded && !self.loading && self.revision.is_some() && !self.paused_for_git_op
     }
@@ -392,76 +612,44 @@ impl RepositoryView {
         self.active_wiki_jobs.get(&key)
     }
 
-    /// 进入 `MainMode::Wiki` 时确保数据已加载，并触发 0 Token 聚类/标脏检查。
-    pub(crate) fn ensure_wiki_loaded(&mut self) {
-        let Some(tab_id) = self.active_tab_id() else {
-            return;
-        };
-        let Some(repo_path) = self.repo_path.clone() else {
-            return;
-        };
-        if self.wiki.loading {
-            return;
+    pub(crate) fn tick_wiki_progress(&mut self, now: Instant) -> bool {
+        // 索引构建弹窗打开期间需要持续驱动流动进度条。
+        if self.active_dialog == Some(DialogState::WikiIndexPrompt) {
+            return true;
         }
+        if self.main_mode != MainMode::Wiki {
+            return false;
+        }
+        if self.wiki.loading {
+            return true;
+        }
+        if self.active_wiki_jobs.is_empty() {
+            return false;
+        }
+        let Some(key) = self.active_wiki_repo_key() else { return false };
+        let Some(job) = self.active_wiki_jobs.get_mut(&key) else { return false };
+        let changed = job.last_tick_seconds.is_none();
+        let ticked = job.take_progress_tick(now);
+        let animate = !job.has_determinate_progress();
+        if ticked && changed && self.wiki.find_open { self.refresh_wiki_find(false); }
+        // 单步任务展示流动条时按 UiTick 刷新动画；多步任务按秒或新进度事件刷新。
+        ticked || animate
+    }
+
+    fn wiki_body_job(&self, kind: WikiJobKind, target: &str) -> Option<&ActiveWikiJob> {
+        self.active_wiki_job().filter(|j| j.matches_body(kind, target, &self.wiki.head_commit_oid))
+    }
+
+    /// 隐式刷新只使用现有索引，不发起确认。主动进入统一由 entry 模块处理。
+    pub(crate) fn ensure_wiki_loaded(&mut self) {
+        if self.wiki.loading { return; }
+        let Some(tab_id) = self.active_tab_id() else { return };
         if self.wiki.loaded && self.wiki.revision.is_some() && self.wiki.error.is_none() {
             self.schedule_wiki_staleness_refresh_if_exists(tab_id);
             return;
         }
-        let repo_key = khaslana::wiki::normalize_repo_path_key(&repo_path);
-        let has_active_job = self.active_wiki_jobs.contains_key(&repo_key);
-        self.wiki.load_generation = self.wiki.load_generation.wrapping_add(1);
-        let generation = self.wiki.load_generation;
-        self.wiki.loading = true;
-        self.wiki.staleness_generation = self.wiki.staleness_generation.wrapping_add(1);
-        self.wiki.loading_phase = khaslana::ui_i18n::encode(messages::LOADING_INDEX_AND_CLUSTER, &[]);
-        self.wiki.loading_done = 0;
-        self.wiki.loading_total = 0;
-        self.wiki.error = None;
-
-        let tx = self.tx.clone();
-        let data_dir = khaslana::storage::active_data_dir();
-        self.tasks.spawn(TaskKind::Short, move || {
-            let tx_prog = tx.clone();
-            let rk_prog = repo_key.clone();
-            let result = wiki_task_result(|| load_wiki_workspace_data(
-                &repo_path,
-                data_dir.as_deref(),
-                has_active_job,
-                move |progress: IndexProgress| {
-                    send_ui_event(
-                        &tx_prog,
-                        UiEvent::WikiLoadProgress {
-                            tab_id,
-                            repo_key: rk_prog.clone(),
-                            generation,
-                            message: progress.message,
-                            done: progress.done,
-                            total: progress.total,
-                        },
-                    );
-                },
-            ));
-            match result {
-                Ok(payload) => send_ui_event(
-                    &tx,
-                    UiEvent::WikiLoaded {
-                        tab_id,
-                        repo_key,
-                        generation,
-                        payload: Box::new(payload),
-                    },
-                ),
-                Err(err) => send_ui_event(
-                    &tx,
-                    UiEvent::WikiLoadFailed {
-                        tab_id,
-                        repo_key,
-                        generation,
-                        error: err,
-                    },
-                ),
-            }
-        });
+        let Some(path) = self.repo_path.clone() else { return };
+        self.load_ready_wiki(tab_id, path, None);
     }
 
     /// 仓库刷新后轻量刷新 Wiki 标脏状态（仅在 `wiki.db` 已存在时运行，带代际序号防乱序覆盖）。
@@ -503,118 +691,15 @@ impl RepositoryView {
         });
     }
 
-    /// 从工作区 Diff、历史文件右键、追溯（Blame）顶栏或分支浏览反查切入 Code Wiki。
-    /// 若携带 1-based 行号则优先定位包围该行的最内层符号聚焦视图，否则定位所属模块文档或文件首符号。
-    pub(crate) fn open_wiki_from_file(&mut self, file_path: String, focus_line: Option<u32>) {
-        if self.is_remote_workspace() {
-            self.remote_unsupported();
-            return;
-        }
-        self.close_popups();
-        self.browse.return_mode = None;
-        self.main_mode = MainMode::Wiki;
-        self.wiki.narrow_tab = WikiNarrowTab::Doc;
-        if self.wiki.loaded && self.wiki.revision.is_some() && !self.wiki.loading {
-            self.apply_wiki_reverse_lookup(file_path, focus_line);
-        } else {
-            self.wiki.pending_reverse_lookup = Some((file_path, focus_line));
-            self.ensure_wiki_loaded();
-        }
-    }
-
-    /// 从分支浏览「在 Wiki 中解读」反查切入（复用 `open_wiki_from_file`）。
-    pub(crate) fn open_wiki_from_browse(&mut self, file_path: String, focus_line: Option<u32>) {
-        self.open_wiki_from_file(file_path, focus_line);
-    }
-
     pub(crate) fn apply_wiki_reverse_lookup(&mut self, file_path: String, focus_line: Option<u32>) {
-        let rel = file_path.replace('\\', "/");
-
-        // 1. 若带有代码光标行号，实时在快照或符号树中定位包含该行的最内层符号（最小行跨度）。
-        if let Some(line) = focus_line {
-            let file_syms = self.wiki.symbol_tree.iter()
-                .find(|group| group.file_path == rel)
-                .map(|group| &group.symbols);
-            if let Some(syms) = file_syms
-                && let Some(hit) = syms
-                    .into_iter()
-                    .filter(|s| s.start_line > 0 && s.start_line <= line && line <= s.end_line.max(s.start_line))
-                    .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
-            {
-                let qualified_name = hit.qualified_name.clone();
-                self.wiki.expand_symbol_file(&rel);
-                self.wiki_open_symbol_lens(qualified_name, true);
-                return;
-            }
-        }
-
-        // 2. 查找归属该文件的模块文档页（覆盖 owned_files 与聚类全量文件映射）。
-        let owner_slug = self
-            .wiki
-            .pages
-            .iter()
-            .find(|p| p.owned_files.iter().any(|f| f == &rel))
-            .map(|p| p.slug.clone())
-            .or_else(|| {
-                let cid = self
-                    .wiki
-                    .cluster_graph
-                    .as_ref()?
-                    .clusters
-                    .iter()
-                    .find(|c| c.all_files.iter().any(|f| f == &rel))?
-                    .id
-                    .clone();
-                self.wiki
-                    .pages
-                    .iter()
-                    .find(|p| p.cluster_ids.iter().any(|id| id == &cid))
-                    .map(|p| p.slug.clone())
-            });
-        if let Some(slug) = owner_slug {
-            self.wiki_open_module_page(slug, true);
-            return;
-        }
-
-        // 3. 未规划模块页或文件未入模块时，回退打开该文件首个核心符号的 0 Token Symbol Lens。
-        if let Some(first_sym) = self
-            .wiki
-            .symbol_tree
-            .iter()
-            .find(|g| g.file_path == rel)
-            .and_then(|g| g.symbols.first())
-            .map(|s| s.qualified_name.clone())
-        {
-            self.wiki.expand_symbol_file(&rel);
-            self.wiki_open_symbol_lens(first_sym, true);
-        }
+        self.wiki_open_file_at_line(file_path.replace('\\', "/"), focus_line, true);
     }
 
-    /// 切换左栏选中模块文档页，作废在途符号请求并重置主阅读区滚动位置。
     pub(crate) fn wiki_open_module_page(&mut self, slug: String, push_history: bool) {
-        let next = WikiActiveView::Module(slug);
-        if push_history && self.wiki.active_view != next {
-            let prev = self.wiki.active_view.clone();
-            self.wiki.nav_history.push(prev);
-        }
-        self.wiki.pending_reverse_lookup = None;
-        self.wiki.active_view = next;
-        self.wiki.left_tab = WikiLeftTab::Outline;
-        self.wiki.narrow_tab = WikiNarrowTab::Doc;
-        self.wiki.omni_open = false;
-        self.wiki.symbol_lens_loading = false;
-        self.wiki.symbol_lens_request_id = self.wiki.symbol_lens_request_id.wrapping_add(1);
-        if let Ok(mut guard) = self.wiki.heading_screen_y.lock() {
-            guard.clear();
-        }
-        self.scroll_handle("wiki-content-scroll")
-            .set_offset(point(px(0.0), px(0.0)));
-        if self.wiki.find_open {
-            self.refresh_wiki_find(false);
-        }
+        self.select_wiki_module(slug, push_history);
     }
 
-    /// 打开指定符号的 0 Token Symbol Wiki Lens（不触发外部 AI，未授权外发时也可用）。
+    /// 本地打开指定符号的 0 Token Symbol Wiki Lens，不触发外部 AI。
     pub(crate) fn wiki_open_symbol_lens(&mut self, qualified_name: String, push_history: bool) {
         let Some(tab_id) = self.active_tab_id() else {
             return;
@@ -626,30 +711,31 @@ impl RepositoryView {
             return;
         };
         let repo_key = khaslana::wiki::normalize_repo_path_key(&repo_path);
-        let next = WikiActiveView::Symbol(qualified_name.clone());
-        if push_history && self.wiki.active_view != next {
-            let prev = self.wiki.active_view.clone();
-            self.wiki.nav_history.push(prev);
+        if snapshot.commit_oid != self.wiki.head_commit_oid { return; }
+        if matches!(&self.wiki.active_view, WikiActiveView::Symbol(qn) if qn == &qualified_name)
+            && (self.wiki.symbol_lens_loading || self.wiki.symbol_lens.is_some()) {
+            self.wiki.left_tab = WikiLeftTab::Symbols;
+            self.wiki.narrow_tab = WikiNarrowTab::Doc;
+            self.wiki.omni_open = false;
+            if let Some(node) = self.wiki.project_selected_symbol() { self.reveal_project(node); }
+            self.save_wiki_project();
+            return;
         }
-        self.wiki.pending_reverse_lookup = None;
-        self.wiki.active_view = next;
-        self.wiki.left_tab = WikiLeftTab::Symbols;
-        self.wiki.narrow_tab = WikiNarrowTab::Doc;
-        self.wiki.omni_open = false;
+        let Some((qualified_name, path, id)) = self.resolve_wiki_symbol(qualified_name, push_history) else { return; };
         self.wiki.symbol_lens_loading = true;
-        self.wiki.symbol_lens_request_id = self.wiki.symbol_lens_request_id.wrapping_add(1);
         let request_id = self.wiki.symbol_lens_request_id;
-        self.wiki.symbol_lens = None;
         let data_dir = khaslana::storage::active_data_dir();
         let tx = self.tx.clone();
-        self.scroll_handle("wiki-content-scroll")
-            .set_offset(point(px(0.0), px(0.0)));
 
         self.tasks.spawn(TaskKind::Short, move || {
             let result = wiki_task_result(|| {
                 let store = data_dir.as_deref().map(|dir| WikiStore::open_if_exists(dir, &repo_path))
                     .transpose()?.flatten();
-                build_symbol_lens(&repo_path, &snapshot.commit_oid, &snapshot.db_path, store.as_ref(), &qualified_name)
+                if !snapshot.is_current()? { return Err(workspace_changed()); }
+                let lens = build_symbol_lens_checked(&repo_path, &snapshot.commit_oid, &snapshot.db_path,
+                    store.as_ref(), &qualified_name, Some((&path, id)))?;
+                if !snapshot.is_current()? { return Err(workspace_changed()); }
+                Ok(lens)
             });
             send_ui_event(
                 &tx,
@@ -669,10 +755,7 @@ impl RepositoryView {
         let Some(prev) = self.wiki.nav_history.pop() else {
             return;
         };
-        match prev {
-            WikiActiveView::Module(slug) => self.wiki_open_module_page(slug, false),
-            WikiActiveView::Symbol(qn) => self.wiki_open_symbol_lens(qn, false),
-        }
+        self.restore_wiki_history(prev);
     }
 
     /// 监听顶部全维搜索输入框变化，实时触发本地 0 Token 三路分组检索。
@@ -695,10 +778,13 @@ impl RepositoryView {
             return;
         };
         let repo_key = khaslana::wiki::normalize_repo_path_key(&repo_path);
+        self.scroll_handle("wiki-omni-scroll").set_offset(point(px(0.), px(0.)));
         self.wiki.omni_open = true;
         self.wiki.omni_loading = true;
         self.wiki.omni_results = OmniSearchResults::default();
         self.wiki.omni_selected_index = 0;
+        let project = Arc::clone(&self.wiki.project.data);
+        let show_extra = self.wiki.project.show_extra;
         let snapshot = self.wiki.snapshot.clone();
         let data_dir = khaslana::storage::active_data_dir();
         let tx = self.tx.clone();
@@ -707,7 +793,10 @@ impl RepositoryView {
             let results = wiki_task_result(|| {
                 let store = data_dir.as_deref().map(|dir| WikiStore::open_if_exists(dir, &repo_path))
                     .transpose()?.flatten();
-                search_wiki_omni(snapshot.as_ref().map(|s| s.db_path.as_path()), store.as_ref(), &query, 8)
+                let results = search_project_omni(snapshot.as_ref().map(|s| s.db_path.as_path()),
+                    store.as_ref(), &project, show_extra, &query, 8)?;
+                if let Some(snapshot) = &snapshot && !snapshot.is_current()? { return Err(workspace_changed()); }
+                Ok(results)
             }).unwrap_or_default();
             send_ui_event(
                 &tx,
@@ -736,9 +825,17 @@ impl RepositoryView {
         } else {
             cur - 1
         };
+        let mut child = self.wiki.omni_selected_index;
+        let mut preceding = 0;
+        let results = &self.wiki.omni_results;
+        for length in [results.pages.len(), results.files.len(), results.symbols.len()] {
+            if length > 0 && preceding <= self.wiki.omni_selected_index { child += 1; }
+            preceding += length;
+        }
+        self.scroll_handle("wiki-omni-scroll").scroll_to_item(child);
     }
 
-    /// 全维搜索按 Enter 激活当前高亮结果项（符号 → Symbol Lens；章节 → 模块文档；文件 → 首符号或模块）。
+    /// 鼠标和键盘都先校验当前查询，再按相同目标定位。
     pub(crate) fn wiki_confirm_omni_selection(&mut self) {
         if !self.wiki.omni_open || self.wiki.omni_loading {
             return;
@@ -747,27 +844,19 @@ impl RepositoryView {
         if total == 0 {
             return;
         }
-        let idx = self.wiki.omni_selected_index.min(total - 1);
-        let syms_len = self.wiki.omni_results.symbols.len();
-        let pages_len = self.wiki.omni_results.pages.len();
-        if idx < syms_len {
-            let qn = self.wiki.omni_results.symbols[idx].hit.qualified_name.clone();
-            self.wiki_open_symbol_lens(qn, true);
-        } else if idx < syms_len + pages_len {
-            let slug = self.wiki.omni_results.pages[idx - syms_len].slug.clone();
-            self.wiki_open_module_page(slug, true);
-        } else if let Some(file_hit) = self
-            .wiki
-            .omni_results
-            .files
-            .get(idx - syms_len - pages_len)
-            .cloned()
-        {
-            if let Some(qn) = file_hit.first_symbol_qn {
-                self.wiki_open_symbol_lens(qn, true);
-            } else if let Some(slug) = file_hit.module_slug {
-                self.wiki_open_module_page(slug, true);
-            }
+        self.activate_omni_result(self.wiki.omni_request_id, self.wiki.omni_selected_index);
+    }
+
+    fn activate_omni_result(&mut self, request_id: u64, index: usize) {
+        if !self.wiki.omni_open || self.wiki.omni_loading || self.wiki.omni_request_id != request_id
+            || self.wiki.project.data.commit_oid != self.wiki.head_commit_oid { return; }
+        let results = &self.wiki.omni_results;
+        if let Some(page) = results.pages.get(index) {
+            self.wiki_open_module_page(page.slug.clone(), true);
+        } else if let Some(file) = results.files.get(index - results.pages.len()) {
+            self.wiki_open_file(file.file_path.clone(), true);
+        } else if let Some(sym) = results.symbols.get(index - results.pages.len() - results.files.len()) {
+            self.wiki_open_symbol_lens(sym.hit.qualified_name.clone(), true);
         }
     }
 
@@ -857,10 +946,12 @@ impl RepositoryView {
             self.wiki.find_scroll_pending = false;
             return;
         }
-        let total = self
-            .current_wiki_markdown_blocks()
-            .map(|blocks| count_markdown_matches(&blocks, &query, self.wiki.find_case_sensitive))
-            .unwrap_or(0);
+        let sensitive = self.wiki.find_case_sensitive;
+        let total = if let Some(doc) = self.wiki_document() {
+            doc.offsets(&query, sensitive).last().copied().unwrap_or(0)
+        } else {
+            self.wiki_symbol_blocks().map_or(0, |blocks| count_markdown_matches(&blocks, &query, sensitive))
+        };
         self.wiki.find_total = total;
         if total == 0 {
             self.wiki.find_current = 0;
@@ -897,32 +988,16 @@ impl RepositoryView {
         self.wiki.find_scroll_pending = true;
     }
 
-    fn current_wiki_markdown_blocks(&mut self) -> Option<Arc<Vec<MdBlock>>> {
-        match self.wiki.active_view.clone() {
-            WikiActiveView::Module(slug) => {
-                let page = self
-                    .wiki
-                    .pages
-                    .iter()
-                    .find(|p| p.slug == slug)
-                    .or_else(|| self.wiki.pages.first())
-                    .cloned()?;
-                if page.markdown.trim().is_empty() {
-                    return None;
-                }
-                Some(self.wiki.cached_blocks(&page.slug, &page.markdown))
-            }
-            WikiActiveView::Symbol(_) => {
-                let note = self.wiki.symbol_lens.as_ref()?.ai_note.as_ref()?.clone();
-                if note.markdown.trim().is_empty() {
-                    return None;
-                }
-                Some(
-                    self.wiki
-                        .cached_blocks(&format!("sym:{}", note.qualified_name), &note.markdown),
-                )
-            }
+    fn wiki_symbol_blocks(&mut self) -> Option<Arc<Vec<MdBlock>>> {
+        let WikiActiveView::Symbol(name) = &self.wiki.active_view else { return None; };
+        let job = self.wiki_body_job(WikiJobKind::Symbol, name);
+        if let Some(preview) = job.and_then(ActiveWikiJob::preview).map(str::to_owned) {
+            return Some(self.wiki.cached_blocks("wiki-stream", &preview));
         }
+        let note = self.wiki.symbol_lens.as_ref()?.ai_note.as_ref()?;
+        let key = format!("sym:{}", note.qualified_name);
+        let markdown = note.markdown.clone();
+        Some(self.wiki.cached_blocks(&key, &markdown))
     }
 
     fn wiki_markdown_search_highlight(&self) -> Option<MdSearchHighlight> {
@@ -965,6 +1040,11 @@ impl RepositoryView {
         if idx != self.wiki.find_current {
             return;
         }
+        if let Some(doc) = self.wiki.reader.document() {
+            let bounds = doc.list.viewport_bounds();
+            doc.list.scroll_by(px(screen_y) - bounds.top() - bounds.size.height * 0.25);
+            return;
+        }
         let handle = self.scroll_handle("wiki-content-scroll");
         let viewport_top: f32 = handle.bounds().origin.y.into();
         let viewport_h: f32 = handle.bounds().size.height.into();
@@ -986,12 +1066,29 @@ impl RepositoryView {
             return;
         }
         if let Some(sym) = parse_symbol_uri(uri) {
-            self.wiki_open_symbol_lens(sym, true);
+            let commit = self.wiki.current_wiki_jump_commit_oid();
+            if commit.is_empty() {
+                self.status = khaslana::ui_i18n::encode(project::msg::MISSING_BASE, &[]);
+            } else if commit == self.wiki.head_commit_oid {
+                self.wiki_open_symbol_lens(sym, true);
+            } else {
+                let citations = match &self.wiki.active_view {
+                    WikiActiveView::Module(slug) => self.wiki.pages.iter().find(|p| p.slug == *slug).map(|p| &p.verified_citations),
+                    WikiActiveView::Symbol(_) => self.wiki.symbol_lens.as_ref().and_then(|l| l.ai_note.as_ref()).map(|n| &n.verified_citations),
+                    _ => None,
+                };
+                let mut candidates = citations.into_iter().flatten().filter(|c| c.qualified_name.as_ref() == Some(&sym)
+                    && khaslana::wiki::project_tree::allowed_path(&c.file_path));
+                if let Some(cite) = candidates.next() && candidates.all(|c| c.file_path == cite.file_path && c.start_line == cite.start_line) {
+                    let lines = cite.start_line.map(|start| start as usize..=cite.end_line.unwrap_or(start).max(start) as usize);
+                    self.open_browse_from_wiki(commit, cite.file_path.clone(), lines);
+                } else { self.status = khaslana::ui_i18n::encode(project::msg::MISSING, &[]); }
+            }
             return;
         }
         if let Some(parsed) = parse_source_uri(uri) {
             let commit_oid = self.wiki.current_wiki_jump_commit_oid();
-            if commit_oid.is_empty() {
+            if commit_oid.is_empty() || !khaslana::wiki::project_tree::allowed_path(&parsed.file_path) {
                 return;
             }
             let lines = parsed.start_line.map(|s| {
@@ -1051,6 +1148,10 @@ impl RepositoryView {
                 .into_any_element();
         }
 
+        if self.wiki.knowledge.open || self.wiki.plan_preview.is_some() {
+            return self.render_plan_panel(window, cx);
+        }
+        self.ensure_knowledge_filter(window, cx);
         let viewport_w: f32 = window.viewport_size().width.into();
         let is_narrow = viewport_w < WIKI_NARROW_BREAKPOINT;
         let reader_maximized = self.wiki.reader_maximized;
@@ -1058,8 +1159,7 @@ impl RepositoryView {
             && !reader_maximized
             && viewport_w >= WIKI_RIGHT_TOC_BREAKPOINT
             && !self.wiki.pages.is_empty()
-            && matches!(self.wiki.active_view, WikiActiveView::Module(_))
-            && self.wiki.state.as_ref().is_some_and(|s| s.ai_authorized);
+            && matches!(self.wiki.active_view, WikiActiveView::Module(_));
 
         let top_bar = self.render_wiki_top_bar(window, compact_wiki_commands(viewport_w), cx);
         let banners = self.render_wiki_banners(cx);
@@ -1080,7 +1180,7 @@ impl RepositoryView {
                 .items_center()
                 .justify_center()
                 .p(px(ui_theme::SPACE_6))
-                .child(wiki_inline_loading_card(phase_text, progress))
+                .child(wiki_inline_loading_card(phase_text, progress, self.progress_phase))
                 .into_any_element()
         } else if reader_maximized {
             // 聚焦阅读模式：隐藏左右栏及拖拽分割线，中间阅读面板全宽铺满。
@@ -1123,7 +1223,7 @@ impl RepositoryView {
                     .child(khaslana::ui_i18n::text(messages::NARROW_TAB_DOC)),
                 );
             let active_pane = match self.wiki.narrow_tab {
-                WikiNarrowTab::Nav => self.render_wiki_left_pane(None, cx).into_any_element(),
+                WikiNarrowTab::Nav => self.render_wiki_left_pane(None, window, cx).into_any_element(),
                 WikiNarrowTab::Doc => {
                     self.render_wiki_center_pane(window, true, cx).into_any_element()
                 }
@@ -1154,7 +1254,7 @@ impl RepositoryView {
             } else {
                 resolve_wiki_column_widths(available_w, self.wiki_left_width, 0.0, false).0
             };
-            let left = self.render_wiki_left_pane(Some(effective_left_w), cx);
+            let left = self.render_wiki_left_pane(Some(effective_left_w), window, cx);
             let center = self.render_wiki_center_pane(window, false, cx);
             div()
                 .flex()
@@ -1170,18 +1270,6 @@ impl RepositoryView {
                 })
                 .into_any_element()
         };
-
-        // 若本帧触发了页内查找跳转，等本帧 paint 记录完激活匹配行坐标后在下一帧前立即滚动定位。
-        if self.wiki.find_scroll_pending {
-            self.wiki.find_scroll_pending = false;
-            let entity = cx.entity().downgrade();
-            window.on_next_frame(move |_window, app| {
-                let _ = entity.update(app, |this, cx| {
-                    this.wiki_scroll_to_active_find_match();
-                    cx.notify();
-                });
-            });
-        }
 
         div()
             .flex()
@@ -1225,7 +1313,7 @@ impl RepositoryView {
         let active_job = self.active_wiki_job();
         let stale_count = self.wiki.actionable_stale_count();
         let pending_count = self.wiki.pending_or_failed_count();
-        let authorized = self.wiki.state.as_ref().is_some_and(|s| s.ai_authorized);
+        let has_catalog = !self.wiki.catalog.nodes.is_empty();
         let branch = self.wiki.current_branch.as_str();
         let short_oid = self
             .wiki
@@ -1246,6 +1334,89 @@ impl RepositoryView {
             .iter()
             .any(|p| p.status == WikiPageStatus::Ready && !p.markdown.trim().is_empty())
             || self.wiki.has_symbol_notes;
+        let has_overflow_actions = active_job.is_none()
+            && (has_catalog || has_exportable_docs || can_clear);
+        let tab = self.active_tab_id();
+        let view = cx.weak_entity();
+        let loading = self.wiki.loading;
+
+        // Perplexity 单主 CTA 原则：顶栏右侧仅保留 1 个高强调动作，低频操作归入「更多操作」菜单。
+        let primary_action: Option<gpui::AnyElement> =
+            if active_job.as_ref().is_some_and(|j| !j.is_maintenance()) {
+                Some(
+                    settings_command_button(
+                        "wiki-cancel-job",
+                        khaslana::ui_i18n::text(messages::CANCEL_QUEUE),
+                        SettingsButtonTone::Secondary,
+                        true,
+                        cx,
+                    )
+                    .h(px(28.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wiki_cancel_active_job();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                )
+            } else if active_job.is_none() && has_catalog && stale_count > 0 {
+                let label = khaslana::ui_i18n::format(
+                    messages::UPDATE_STALE,
+                    &[("count", &stale_count.to_string())],
+                );
+                Some(
+                    settings_command_button(
+                        "wiki-update-stale",
+                        label,
+                        SettingsButtonTone::Primary,
+                        can_ai_pages,
+                        cx,
+                    )
+                    .h(px(28.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_wiki_batch(true, None);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                )
+            } else if active_job.is_none() && has_catalog && stale_count == 0 && pending_count > 0 {
+                let label = khaslana::ui_i18n::format(
+                    messages::GENERATE_ALL,
+                    &[("count", &pending_count.to_string())],
+                );
+                Some(
+                    settings_command_button(
+                        "wiki-generate-all",
+                        label,
+                        SettingsButtonTone::Primary,
+                        can_ai_pages,
+                        cx,
+                    )
+                    .h(px(28.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_wiki_batch(false, None);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                )
+            } else if active_job.is_none() && !has_catalog && can_ai_replan {
+                Some(
+                    settings_command_button(
+                        "wiki-topbar-plan",
+                        khaslana::ui_i18n::text(messages::ONBOARDING_CTA),
+                        SettingsButtonTone::Primary,
+                        true,
+                        cx,
+                    )
+                    .h(px(28.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_plan_settings();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                )
+            } else {
+                None
+            };
 
         floating_panel()
             .flex()
@@ -1264,19 +1435,31 @@ impl RepositoryView {
                     .gap(px(ui_theme::SPACE_2))
                     .child(
                         div()
+                            .flex()
                             .flex_none()
-                            .text_size(px(ui_theme::TYPE_TITLE))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                            .child(khaslana::ui_i18n::text(messages::TITLE)),
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(toolbar_icon_with_size(
+                                ToolbarIcon::Wiki,
+                                ui_theme::PRIMARY,
+                                15.0,
+                                16.0,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(ui_theme::TYPE_TITLE))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                                    .child(khaslana::ui_i18n::text(messages::TITLE)),
+                            ),
                     )
                     .when(!is_narrow && !snap_tag.is_empty() && snap_tag.chars().count() <= 30, |this| {
                         this.child(
                             div()
                                 .flex_none()
-                                .px(px(8.0))
+                                .px(px(7.0))
                                 .py(px(2.0))
-                                .rounded(px(ui_theme::RADIUS_PILL))
+                                .rounded(px(ui_theme::RADIUS_XS))
                                 .bg(rgb(ui_theme::SURFACE_SUNKEN))
                                 .border_1()
                                 .border_color(rgb(ui_theme::BORDER_MUTED))
@@ -1289,42 +1472,62 @@ impl RepositoryView {
                     // 全维搜索框（复用 Kit Input，保留 IME 组字并支持 ↑/↓/Enter/Esc 键盘导航）。
                     .child(
                         div()
+                            .flex()
                             .flex_1()
                             .min_w(px(120.0))
-                            .max_w(px(360.0))
-                            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if this.kit_field_has_ime_composition(
-                                    FieldId::WikiSearch,
-                                    window,
-                                    cx,
-                                ) {
-                                    return;
-                                }
-                                let key = event.keystroke.key.as_str();
-                                if key == "escape" && this.wiki.omni_open {
-                                    this.wiki.omni_open = false;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                    return;
-                                }
-                                if !this.wiki_search.focus.is_focused(window) || !this.wiki.omni_open {
-                                    return;
-                                }
-                                if matches!(key, "up" | "down" | "enter")
-                                    && !event.keystroke.modifiers.control
-                                    && !event.keystroke.modifiers.alt
-                                    && !event.keystroke.modifiers.platform
-                                {
-                                    if key == "enter" {
-                                        this.wiki_confirm_omni_selection();
-                                    } else {
-                                        this.wiki_move_omni_selection(key == "down");
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            }))
-                            .child(self.input(FieldId::WikiSearch, true, window, cx)),
+                            .max_w(px(380.0))
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                        if this.kit_field_has_ime_composition(
+                                            FieldId::WikiSearch,
+                                            window,
+                                            cx,
+                                        ) {
+                                            return;
+                                        }
+                                        let key = event.keystroke.key.as_str();
+                                        if key == "escape" && this.wiki.omni_open {
+                                            this.wiki.omni_open = false;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if !this.wiki_search.focus.is_focused(window) || !this.wiki.omni_open {
+                                            return;
+                                        }
+                                        if matches!(key, "up" | "down" | "enter")
+                                            && !event.keystroke.modifiers.control
+                                            && !event.keystroke.modifiers.alt
+                                            && !event.keystroke.modifiers.platform
+                                        {
+                                            if key == "enter" {
+                                                this.wiki_confirm_omni_selection();
+                                            } else {
+                                                this.wiki_move_omni_selection(key == "down");
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.input(FieldId::WikiSearch, true, window, cx)),
+                            )
+                            .when(!is_narrow, |row| {
+                                row.child(
+                                    wiki_kbd_cap("Ctrl+P")
+                                        .id("wiki-search-kbd")
+                                        .tooltip(|_, cx| {
+                                            tooltip_text(
+                                                khaslana::ui_i18n::text(messages::SEARCH_SHORTCUT_HINT),
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -1333,121 +1536,7 @@ impl RepositoryView {
                     .flex_none()
                     .items_center()
                     .gap(px(ui_theme::SPACE_2))
-                    .when(active_job.as_ref().is_some_and(|j| !j.maintenance), |this| {
-                        this.child(
-                            settings_command_button(
-                                "wiki-cancel-job",
-                                khaslana::ui_i18n::text(messages::CANCEL_QUEUE),
-                                SettingsButtonTone::Secondary,
-                                true,
-                                cx,
-                            )
-                            .h(px(28.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.wiki_cancel_active_job();
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .when(active_job.is_none() && authorized && stale_count > 0, |this| {
-                        let label = khaslana::ui_i18n::format(
-                            messages::UPDATE_STALE,
-                            &[("count", &stale_count.to_string())],
-                        );
-                        this.child(
-                            settings_command_button(
-                                "wiki-update-stale",
-                                label,
-                                SettingsButtonTone::Primary,
-                                can_ai_pages,
-                                cx,
-                            )
-                            .h(px(28.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_dialog = Some(DialogState::ConfirmWikiBatchGenerate {
-                                    count: stale_count,
-                                    stale_only: true,
-                                });
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .when(
-                        active_job.is_none() && authorized && stale_count == 0 && pending_count > 0,
-                        |this| {
-                            let label = khaslana::ui_i18n::format(
-                                messages::GENERATE_ALL,
-                                &[("count", &pending_count.to_string())],
-                            );
-                            this.child(
-                                settings_command_button(
-                                    "wiki-generate-all",
-                                    label,
-                                    SettingsButtonTone::Primary,
-                                    can_ai_pages,
-                                    cx,
-                                )
-                                .h(px(28.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.active_dialog = Some(DialogState::ConfirmWikiBatchGenerate {
-                                        count: pending_count,
-                                        stale_only: false,
-                                    });
-                                    cx.notify();
-                                })),
-                            )
-                        },
-                    )
-                    .when(is_narrow && active_job.is_none() && authorized, |this| {
-                        this.child(icon_button(
-                            "wiki-replan-outline".into(), ToolbarIcon::Refresh,
-                            khaslana::ui_i18n::text(messages::REPLAN_OUTLINE), can_ai_replan,
-                        ).on_click(cx.listener(|this, _, _, cx| {
-                            this.active_dialog = Some(DialogState::ConfirmWikiReplan);
-                            cx.notify();
-                        })))
-                    })
-                    .when(is_narrow && active_job.is_none() && has_exportable_docs, |this| {
-                        this.child(icon_button(
-                            "wiki-export-md".into(), ToolbarIcon::Download,
-                            khaslana::ui_i18n::text(messages::EXPORT_MARKDOWN), true,
-                        ).on_click(cx.listener(|this, _, _, cx| {
-                            this.wiki_export_markdown();
-                            cx.notify();
-                        })))
-                    })
-                    .when(!is_narrow && active_job.is_none() && authorized, |this| {
-                        this.child(
-                            settings_command_button(
-                                "wiki-replan-outline",
-                                khaslana::ui_i18n::text(messages::REPLAN_OUTLINE),
-                                SettingsButtonTone::Secondary,
-                                can_ai_replan,
-                                cx,
-                            )
-                            .h(px(28.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_dialog = Some(DialogState::ConfirmWikiReplan);
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .when(!is_narrow && active_job.is_none() && has_exportable_docs, |this| {
-                        this.child(
-                            settings_command_button(
-                                "wiki-export-md",
-                                khaslana::ui_i18n::text(messages::EXPORT_MARKDOWN),
-                                SettingsButtonTone::Secondary,
-                                true,
-                                cx,
-                            )
-                            .h(px(28.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.wiki_export_markdown();
-                                cx.notify();
-                            })),
-                        )
-                    })
+                    .when_some(primary_action, |row, btn| row.child(btn))
                     .child(
                         icon_button(
                             "wiki-find-toggle".into(),
@@ -1459,29 +1548,74 @@ impl RepositoryView {
                             this.toggle_wiki_find(window, cx);
                         })),
                     )
-                    .when(is_narrow && can_clear && active_job.is_none(), |this| {
-                        this.child(icon_button(
-                            "wiki-clear-data".into(), ToolbarIcon::Trash,
-                            khaslana::ui_i18n::text(messages::CLEAR_WIKI), !self.wiki.loading,
-                        ).on_click(cx.listener(|this, _, _, cx| {
-                            this.active_dialog = Some(DialogState::ConfirmWikiClear);
-                            cx.notify();
-                        })))
-                    })
-                    .when(!is_narrow && can_clear && active_job.is_none(), |this| {
-                        this.child(
-                            settings_command_button(
-                                "wiki-clear-data",
-                                khaslana::ui_i18n::text(messages::CLEAR_WIKI),
-                                SettingsButtonTone::Quiet,
-                                !self.wiki.loading,
+                    .when(has_overflow_actions, |row| {
+                        row.child(
+                            settings_content_button(
+                                "wiki-more-actions",
+                                khaslana::ui_i18n::text(messages::MORE_ACTIONS),
+                                SettingsButtonTone::Secondary,
+                                true,
                                 cx,
                             )
-                            .h(px(28.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_dialog = Some(DialogState::ConfirmWikiClear);
-                                cx.notify();
-                            })),
+                            .size(px(28.0))
+                            .min_w(px(28.0))
+                            .px_0()
+                            .tooltip(khaslana::ui_i18n::text(messages::MORE_ACTIONS))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                                    .child("⋯"),
+                            )
+                            .dropdown_menu(move |mut menu, _, _| {
+                                if has_catalog {
+                                    let replan_view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(khaslana::ui_i18n::text(messages::REPLAN_OUTLINE))
+                                            .disabled(!can_ai_replan)
+                                            .on_click(move |_, _, app| {
+                                                let _ = replan_view.update(app, |this, cx| {
+                                                    if this.active_tab_id() != tab { return; }
+                                                    this.open_plan_settings();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                if has_exportable_docs {
+                                    let export_view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(khaslana::ui_i18n::text(messages::EXPORT_MARKDOWN))
+                                            .on_click(move |_, _, app| {
+                                                let _ = export_view.update(app, |this, cx| {
+                                                    if this.active_tab_id() != tab { return; }
+                                                    this.wiki_export_markdown();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                if can_clear {
+                                    if has_catalog || has_exportable_docs {
+                                        menu = menu.separator();
+                                    }
+                                    let clear_view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(khaslana::ui_i18n::text(messages::CLEAR_WIKI))
+                                            .disabled(loading)
+                                            .on_click(move |_, _, app| {
+                                                let _ = clear_view.update(app, |this, cx| {
+                                                    if this.active_tab_id() != tab { return; }
+                                                    this.active_dialog = Some(DialogState::ConfirmWikiClear);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
                         )
                     }),
             )
@@ -1495,6 +1629,13 @@ impl RepositoryView {
 
         if let Some(err) = &self.wiki.error {
             items.push(inline_error_bubble(khaslana::ui_i18n::resolve(err)).into_any_element());
+            if self.wiki.revision.is_none() && !self.wiki.loading && let Some(tab) = self.active_tab_id() {
+                items.push(settings_command_button("wiki-retry-entry", khaslana::ui_i18n::text(messages::RECHECK_INDEX),
+                    SettingsButtonTone::Secondary, true, cx).on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_enter_wiki(tab, WikiEnterTarget::Home);
+                        cx.notify();
+                    })).into_any_element());
+            }
         }
 
         if self.wiki.paused_for_git_op {
@@ -1569,7 +1710,7 @@ impl RepositoryView {
                             )
                             .h(px(24.0))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_dialog = Some(DialogState::ConfirmWikiReplan);
+                                this.open_plan_settings();
                                 cx.notify();
                             })),
                         ),
@@ -1617,25 +1758,87 @@ impl RepositoryView {
         }
 
         if let Some(job) = self.active_wiki_job() {
-            items.push(
-                floating_panel()
+            // 若当前浏览页并非正在生成的页面或符号，提供一键直达按钮以便直接观看流式输出。
+            let jump_target = if !job.current_target.is_empty() && !job.cancel_flag.load(Ordering::Acquire) {
+                match job.kind {
+                    WikiJobKind::Pages if self.wiki.active_view != WikiActiveView::Module(job.current_target.clone())
+                        && self.wiki.pages.iter().any(|p| p.slug == job.current_target) =>
+                    {
+                        Some((true, job.current_target.clone()))
+                    }
+                    WikiJobKind::Symbol if self.wiki.active_view != WikiActiveView::Symbol(job.current_target.clone()) => {
+                        Some((false, job.current_target.clone()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let trace_count = job.recent_queries.len();
+            let expanded = self.wiki.trace_expanded;
+            let mut card = floating_panel()
+                .flex()
+                .flex_col()
+                .child(job.progress_panel_ex(&self.wiki.pages, self.ui_language, self.progress_phase, expanded));
+            if trace_count > 1 || jump_target.is_some() {
+                let mut footer = div()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .px(px(12.0))
-                    .py(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(ui_theme::TYPE_BODY))
-                            .text_color(rgb(ui_theme::PRIMARY))
-                            .child(khaslana::ui_i18n::resolve(&job.phase_message)),
+                    .pb(px(8.0));
+                footer = if trace_count > 1 {
+                    let toggle_label = if expanded {
+                        khaslana::ui_i18n::text(messages::TRACE_TOGGLE_HIDE).to_string()
+                    } else {
+                        khaslana::ui_i18n::format(
+                            messages::TRACE_TOGGLE_SHOW,
+                            &[("count", &trace_count.to_string())],
+                        )
+                    };
+                    footer.child(
+                        settings_command_button(
+                            "wiki-job-toggle-trace",
+                            toggle_label,
+                            SettingsButtonTone::Quiet,
+                            true,
+                            cx,
+                        )
+                        .h(px(24.0))
+                        .min_w(px(0.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.wiki.trace_expanded = !this.wiki.trace_expanded;
+                            cx.notify();
+                        })),
                     )
-                    .child(linear_progress_bar(job.done.min(job.total.max(1)), job.total.max(1)))
-                    .into_any_element(),
-            );
+                } else {
+                    footer.child(div())
+                };
+                if let Some((is_page, target)) = jump_target {
+                    footer = footer.child(
+                        settings_command_button(
+                            "wiki-job-open-target",
+                            khaslana::ui_i18n::text(messages::JOB_OPEN_TARGET),
+                            SettingsButtonTone::Secondary,
+                            true,
+                            cx,
+                        )
+                        .h(px(24.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_page {
+                                this.wiki_open_module_page(target.clone(), true);
+                            } else {
+                                this.wiki_open_symbol_lens(target.clone(), true);
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                card = card.child(footer);
+            }
+            items.push(card.into_any_element());
         }
 
         if items.is_empty() {
@@ -1652,518 +1855,131 @@ impl RepositoryView {
         }
     }
 
-    /// 左栏：双视角导航（「架构目录」↔「类与方法」），基于 `uniform_list` 虚拟化且完整保留 Kit 按钮键盘语义。
-    /// `width` 为 `None` 表示窄窗全宽模式；为 `Some(w)` 表示三栏可拖拽定宽模式。
     fn render_wiki_left_pane(
         &self,
         width: Option<f32>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let stale_count = self.wiki.actionable_stale_count();
-        let rows = if self.wiki.left_tab == WikiLeftTab::Symbols {
-            Arc::clone(self.wiki.symbol_rows.get_or_init(|| Arc::new(self.build_wiki_left_virtual_rows())))
-        } else {
-            Arc::new(self.build_wiki_left_virtual_rows())
-        };
+        let project = self.wiki.left_tab == WikiLeftTab::Symbols;
+        let rows = if project { self.project_rows() } else { Arc::new(self.knowledge_rows()) };
+        let scroll = if project { project::SCROLL } else { "wiki-left-scroll" };
+        let handle = self.uniform_scroll_handle(scroll);
         let content_present = !rows.is_empty();
-        let row_count = rows.len().max(1);
-        let is_symbols_tab = self.wiki.left_tab == WikiLeftTab::Symbols;
-        let handle = self.uniform_scroll_handle("wiki-left-scroll");
-        let list_handle = handle.clone();
-        let rows_snapshot = Arc::clone(&rows);
-
-        let virtual_list = div()
-            .id("wiki-left-list-container")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .p(px(ui_theme::SPACE_2))
-            .child(
-                uniform_list(
-                    "wiki-left-uniform-list",
-                    row_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        range
-                            .map(|idx| {
-                                if rows_snapshot.is_empty() {
-                                    let msg = if is_symbols_tab {
-                                        khaslana::ui_i18n::text(messages::SYMBOL_TREE_EMPTY)
-                                    } else {
-                                        khaslana::ui_i18n::text(messages::OMNI_NO_RESULTS)
-                                    };
-                                    return div()
-                                        .h(px(32.0))
-                                        .px(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(ui_theme::TYPE_BODY))
-                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                        .child(msg)
-                                        .into_any_element();
-                                }
-                                rows_snapshot
-                                    .get(idx)
-                                    .cloned()
-                                    .map(|row| this.render_wiki_left_virtual_row(row, cx))
-                                    .unwrap_or_else(|| div().h(px(30.0)).into_any_element())
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&list_handle)
-                .with_sizing_behavior(ListSizingBehavior::Auto)
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0)),
-            )
-            .into_any_element();
-
-        let mut panel = floating_panel()
-            .flex()
-            .flex_col()
-            .min_h(px(0.0))
-            .overflow_hidden();
-        if let Some(w) = width {
-            panel = panel.flex_none().w(px(w)).min_w(px(w));
-        } else {
-            panel = panel.flex_1().min_w(px(0.0));
+        let list = uniform_list(
+            if project { "wiki-project-list" } else { "wiki-knowledge-list" }, rows.len().max(1),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                range.map(|idx| match rows.get(idx) {
+                    Some(WikiLeftVirtualRow::Knowledge(row)) => this.render_knowledge_row(row, cx).into_any_element(),
+                    Some(WikiLeftVirtualRow::Project(row)) => this.render_project_row(row, idx == 0, window, cx),
+                    None => div().h(px(30.0)).px_2().flex().items_center()
+                        .text_size(px(ui_theme::TYPE_BODY)).text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .child(khaslana::ui_i18n::text(messages::OMNI_NO_RESULTS)).into_any_element(),
+                }).collect::<Vec<_>>()
+            }),
+        ).track_scroll(&handle).with_sizing_behavior(ListSizingBehavior::Auto)
+            .flex_1().min_w(px(0.)).min_h(px(0.));
+        let mut panel = floating_panel().flex().flex_col().min_h(px(0.)).overflow_hidden();
+        panel = if let Some(w) = width { panel.flex_none().w(px(w)).min_w(px(w)) }
+            else { panel.flex_1().min_w(px(0.)) };
+        let mut tabs = div().flex().gap(px(ui_theme::SPACE_1));
+        for (tab, label, id) in [
+            (WikiLeftTab::Outline, project::msg::KNOWLEDGE, "wiki-left-tab-outline"),
+            (WikiLeftTab::Symbols, project::msg::PROJECT, "wiki-left-tab-project"),
+        ] {
+            tabs = tabs.child(segmented_button(id.into(), self.wiki.left_tab == tab, true)
+                .accessibility_label(khaslana::ui_i18n::text(label))
+                .flex_1().min_w(px(0.)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.wiki.left_tab = tab;
+                    this.save_wiki_project();
+                    cx.notify();
+                })).child(khaslana::ui_i18n::text(label)));
         }
-
-        panel
-            .child(
+        let controls = if project { self.render_project_controls(window, cx) }
+            else { self.render_knowledge_controls(cx).into_any_element() };
+        let body_area = if !project && !content_present {
+            let filtering = self.knowledge_is_filtering();
+            let can_plan = self.wiki.ready_to_write() && self.active_wiki_job().is_none();
+            let empty_box = if filtering {
                 div()
                     .flex()
-                    .flex_none()
                     .flex_col()
-                    .gap(px(ui_theme::SPACE_2))
-                    .p(px(ui_theme::SPACE_2))
-                    // 左侧头部作为悬浮面板首行：显式补齐顶部圆角，防止方角底色盖住面板上圆角。
-                    .rounded_t(px(ui_theme::RADIUS_PANEL))
-                    .bg(rgb(ui_theme::WB_SECTION_HEADER))
-                    .border_b_1()
-                    .border_color(rgb(ui_theme::BORDER_MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(ui_theme::SPACE_1))
-                            .child(
-                                segmented_button(
-                                    "wiki-left-tab-outline".into(),
-                                    self.wiki.left_tab == WikiLeftTab::Outline,
-                                    true,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.wiki.left_tab = WikiLeftTab::Outline;
-                                    cx.notify();
-                                }))
-                                .child(khaslana::ui_i18n::text(messages::TAB_OUTLINE)),
-                            )
-                            .child(
-                                segmented_button(
-                                    "wiki-left-tab-symbols".into(),
-                                    self.wiki.left_tab == WikiLeftTab::Symbols,
-                                    true,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.wiki.left_tab = WikiLeftTab::Symbols;
-                                    cx.notify();
-                                }))
-                                .child(khaslana::ui_i18n::text(messages::TAB_SYMBOLS)),
-                            ),
-                    )
-                    .when(
-                        self.wiki.left_tab == WikiLeftTab::Outline && !self.wiki.pages.is_empty(),
-                        |this| {
-                            let stale_label = khaslana::ui_i18n::format(
-                                messages::FILTER_STALE,
-                                &[("count", &stale_count.to_string())],
-                            );
-                            this.child(
-                                div()
-                                    .flex()
-                                    .gap(px(ui_theme::SPACE_1))
-                                    .child(
-                                        segmented_button(
-                                            "wiki-filter-all".into(),
-                                            !self.wiki.filter_stale_only,
-                                            true,
-                                        )
-                                        .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.wiki.filter_stale_only = false;
-                                            cx.notify();
-                                        }))
-                                        .child(khaslana::ui_i18n::text(messages::FILTER_ALL)),
-                                    )
-                                    .child(
-                                        segmented_button(
-                                            "wiki-filter-stale".into(),
-                                            self.wiki.filter_stale_only,
-                                            true,
-                                        )
-                                        .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.wiki.filter_stale_only = true;
-                                            cx.notify();
-                                        }))
-                                        .child(stale_label),
-                                    ),
-                            )
-                        },
-                    ),
-            )
-            // 直接将 scrollable_uniform_frame 作为有界外层 panel 的子元素，不插额外 flex 中间层。
-            .child(scrollable_uniform_frame(
-                "wiki-left-scroll",
-                ScrollbarMode::Vertical,
-                virtual_list,
-                handle,
-                content_present,
-                cx,
-            ))
-    }
-
-    fn build_wiki_left_virtual_rows(&self) -> Vec<WikiLeftVirtualRow> {
-        let mut rows = Vec::new();
-        match self.wiki.left_tab {
-            WikiLeftTab::Outline => {
-                if self.wiki.pages.is_empty() {
-                    if let Some(graph) = &self.wiki.cluster_graph {
-                        for cluster in &graph.clusters {
-                            rows.push(WikiLeftVirtualRow::ClusterPreview {
-                                id: cluster.id.clone(),
-                                name: cluster.suggested_name.clone(),
-                                file_count: cluster.file_count,
-                                symbol_count: cluster.symbol_count,
-                            });
-                        }
-                    }
-                    return rows;
-                }
-                let active_target = self.active_wiki_job().map(|j| j.current_target.as_str());
-                for page in &self.wiki.pages {
-                    let stale = self
-                        .wiki
-                        .staleness
-                        .get(&page.slug)
-                        .cloned()
-                        .unwrap_or(PageStaleness::Fresh);
-                    if self.wiki.filter_stale_only && !stale.is_actionable_stale() {
-                        continue;
-                    }
-                    let selected =
-                        matches!(&self.wiki.active_view, WikiActiveView::Module(s) if s == &page.slug);
-                    let is_running = active_target == Some(page.slug.as_str());
-                    let (badge_text, badge_bg, badge_fg) =
-                        wiki_page_status_badge(page.status, is_running, &stale);
-                    rows.push(WikiLeftVirtualRow::OutlinePage {
-                        slug: page.slug.clone(),
-                        title: page.title.clone(),
-                        indented: page.parent_slug.is_some(),
-                        selected,
-                        badge_text,
-                        badge_bg,
-                        badge_fg,
-                    });
-                }
-            }
-            WikiLeftTab::Symbols => {
-                for group in &self.wiki.symbol_tree {
-                    let collapsed = self.wiki.collapsed_symbol_files.contains(&group.file_path);
-                    rows.push(WikiLeftVirtualRow::SymbolFileHeader {
-                        file_path: group.file_path.clone(),
-                        symbol_count: group.symbols.len(),
-                        collapsed,
-                    });
-                    if !collapsed {
-                        for leaf in &group.symbols {
-                            rows.push(WikiLeftVirtualRow::SymbolLeaf {
-                                qualified_name: leaf.qualified_name.clone(),
-                                name: leaf.name.clone(),
-                                label: leaf.label.clone(),
-                                has_ai_note: leaf.has_ai_note,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        rows
-    }
-
-    fn render_wiki_left_virtual_row(
-        &self,
-        row: WikiLeftVirtualRow,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        match row {
-            WikiLeftVirtualRow::ClusterPreview {
-                id,
-                name,
-                file_count,
-                symbol_count,
-            } => {
-                let meta = khaslana::ui_i18n::format(
-                    messages::CLUSTER_FILE_SYM_SHORT,
-                    &[
-                        ("files", &file_count.to_string()),
-                        ("symbols", &symbol_count.to_string()),
-                    ],
-                );
-                div()
-                    .id(gpui::SharedString::from(format!("wiki-cluster-prev-{id}")))
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .flex()
+                    .flex_1()
                     .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .justify_center()
+                    .gap(px(ui_theme::SPACE_2))
+                    .p(px(ui_theme::SPACE_4))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .text_center()
                             .text_size(px(ui_theme::TYPE_BODY))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                            .child(khaslana::ui_i18n::text(messages::LEFT_TREE_FILTER_EMPTY)),
+                    )
+                    .child(
+                        settings_command_button(
+                            "wiki-left-clear-filter",
+                            khaslana::ui_i18n::text(messages::LEFT_TREE_CLEAR_FILTER),
+                            SettingsButtonTone::Secondary,
+                            true,
+                            cx,
+                        )
+                        .h(px(28.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_knowledge_filters(window, cx);
+                            cx.notify();
+                        })),
+                    )
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(ui_theme::SPACE_2))
+                    .p(px(ui_theme::SPACE_4))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(ui_theme::TYPE_BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                            .truncate()
-                            .child(name),
+                            .child(khaslana::ui_i18n::text(messages::LEFT_TREE_UNPLANNED_TITLE)),
                     )
                     .child(
                         div()
-                            .flex_none()
-                            .font_family("Consolas")
-                            .text_size(px(10.5))
-                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                            .child(meta),
+                            .text_center()
+                            .text_size(px(ui_theme::TYPE_META))
+                            .line_height(px(18.0))
+                            .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                            .child(khaslana::ui_i18n::text(messages::LEFT_TREE_UNPLANNED_DESC)),
                     )
-                    .into_any_element()
-            }
-            WikiLeftVirtualRow::OutlinePage {
-                slug,
-                title,
-                indented,
-                selected,
-                badge_text,
-                badge_bg,
-                badge_fg,
-            } => {
-                let tone = if selected {
-                    SettingsButtonTone::SelectedTab
-                } else {
-                    SettingsButtonTone::Quiet
-                };
-                let indent = if indented { 18.0 } else { 8.0 };
-                let target_slug = slug.clone();
-                settings_content_button(
-                    format!("wiki-page-row-{slug}"),
-                    format!("{title} ({badge_text})"),
-                    tone,
-                    true,
-                    cx,
-                )
-                .w_full()
-                .min_w(px(0.0))
-                .h(px(30.0))
-                .pl(px(indent))
-                .pr(px(8.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.wiki_open_module_page(target_slug.clone(), true);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(ui_theme::TYPE_BODY))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if selected {
-                                    ui_theme::CONTENT_PRIMARY
-                                } else {
-                                    ui_theme::CONTENT_SECONDARY
-                                }))
-                                .truncate()
-                                .child(title),
+                    .child(
+                        settings_command_button(
+                            "wiki-left-plan-cta",
+                            khaslana::ui_i18n::text(messages::ONBOARDING_CTA),
+                            SettingsButtonTone::Secondary,
+                            can_plan,
+                            cx,
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(ui_theme::RADIUS_PILL))
-                                .bg(rgb(badge_bg))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(badge_fg))
-                                .child(badge_text),
-                        ),
-                )
-                .into_any_element()
-            }
-            WikiLeftVirtualRow::SymbolFileHeader {
-                file_path,
-                symbol_count,
-                collapsed,
-            } => {
-                let arrow = if collapsed { "▸" } else { "▾" };
-                let count_label = khaslana::ui_i18n::format(
-                    messages::FILE_SYMBOL_COUNT,
-                    &[("count", &symbol_count.to_string())],
-                );
-                let toggle_path = file_path.clone();
-                settings_content_button(
-                    format!("wiki-sym-file-{file_path}"),
-                    format!("{file_path} ({count_label})"),
-                    SettingsButtonTone::Quiet,
-                    true,
-                    cx,
-                )
-                .w_full()
-                .min_w(px(0.0))
-                .h(px(30.0))
-                .px(px(6.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.wiki.symbol_rows.take();
-                    if !this.wiki.collapsed_symbol_files.remove(&toggle_path) {
-                        this.wiki.collapsed_symbol_files.insert(toggle_path.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                        .child(arrow),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .font_family("Consolas")
-                                        .text_size(px(ui_theme::TYPE_META))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                                        .truncate()
-                                        .child(file_path),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(10.0))
-                                .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                .child(symbol_count.to_string()),
-                        ),
-                )
-                .into_any_element()
-            }
-            WikiLeftVirtualRow::SymbolLeaf {
-                qualified_name,
-                name,
-                label,
-                has_ai_note,
-            } => {
-                let selected = matches!(&self.wiki.active_view, WikiActiveView::Symbol(qn) if qn == &qualified_name);
-                let (tag_bg, tag_fg) = symbol_kind_colors(&label);
-                let tone = if selected {
-                    SettingsButtonTone::SelectedTab
-                } else {
-                    SettingsButtonTone::Quiet
-                };
-                let target_qn = qualified_name.clone();
-                settings_content_button(
-                    format!("wiki-sym-row-{qualified_name}"),
-                    format!("{label} {name}"),
-                    tone,
-                    true,
-                    cx,
-                )
-                .w_full()
-                .min_w(px(0.0))
-                .h(px(30.0))
-                .pl(px(16.0))
-                .pr(px(8.0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.wiki_open_symbol_lens(target_qn.clone(), true);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(tag_bg))
-                                .font_family("Consolas")
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(tag_fg))
-                                .child(short_symbol_label(&label)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .font_family("Consolas")
-                                .text_size(px(ui_theme::TYPE_BODY))
-                                .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                                .truncate()
-                                .child(name),
-                        )
-                        .when(has_ai_note, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(ui_theme::PRIMARY_SUBTLE))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ui_theme::PRIMARY))
-                                    .child("AI"),
-                            )
-                        }),
-                )
-                .into_any_element()
-            }
-        }
+                        .h(px(28.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_plan_settings();
+                            cx.notify();
+                        })),
+                    )
+            };
+            empty_box.into_any_element()
+        } else {
+            scrollable_uniform_frame(scroll, ScrollbarMode::Vertical,
+                div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)).p(px(ui_theme::SPACE_2))
+                    .child(list).into_any_element(), handle, content_present, cx).into_any_element()
+        };
+        panel.child(div().flex().flex_none().flex_col().gap(px(ui_theme::SPACE_2)).p(px(ui_theme::SPACE_2))
+            .rounded_t(px(ui_theme::RADIUS_PANEL)).bg(rgb(ui_theme::WB_SECTION_HEADER))
+            .border_b_1().border_color(rgb(ui_theme::BORDER_MUTED)).child(tabs).child(controls))
+            .child(body_area)
     }
 
     /// 中间阅读区最大化 / 还原按钮（复用项目 `icon_button` 与 `Fullscreen` / `Restore` 图标）。
@@ -2193,6 +2009,7 @@ impl RepositoryView {
     /// 聚焦阅读模式顶部常驻条：滚动到长文档底部时依然可一键还原三栏布局。
     fn render_wiki_maximized_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current_title = match &self.wiki.active_view {
+            WikiActiveView::File(name) | WikiActiveView::Candidates(name) => name.clone(),
             WikiActiveView::Module(slug) => self
                 .wiki
                 .pages
@@ -2252,10 +2069,10 @@ impl RepositoryView {
             .child(self.wiki_reader_maximize_button("wiki-reader-restore-top", cx))
     }
 
-    /// 中栏主阅读画布（有界外层 → 可选聚焦条/页内查找条 → `scrollable_frame_when` → 带 `.overflow_y_scroll().track_scroll` 的内容 div）。
+    /// 工具条固定在滚动区外；模块正文按实际行高排版，其他视图沿用原有滚动容器。
     fn render_wiki_center_pane(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         is_narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2263,27 +2080,61 @@ impl RepositoryView {
             .wiki
             .reader_maximized
             .then(|| self.render_wiki_maximized_bar(cx).into_any_element());
+        let document = self.wiki_document();
+        if let Some(doc) = &document && self.wiki.find_open && !self.wiki_find.value.is_empty() {
+            let offsets = doc.offsets(&self.wiki_find.value, self.wiki.find_case_sensitive);
+            self.wiki.find_total = offsets.last().copied().unwrap_or(0);
+            if self.wiki.find_current >= self.wiki.find_total { self.wiki.find_current = 0; }
+        }
+        if self.wiki.find_scroll_pending {
+            // 先跳到命中分段，paint 后按真实换行位置微调。旧页面或前一次查找不得移动新页面。
+            let marker = Arc::new(Mutex::new(None));
+            self.wiki.find_active_screen_y = marker.clone();
+            let entity = cx.entity().downgrade();
+            let tab = self.active_tab_id();
+            let target = self.wiki.active_view.clone();
+            let current = document.clone();
+            window.on_next_frame(move |_, app| {
+                let _ = entity.update(app, |this, cx| {
+                    if this.active_tab_id() != tab || this.wiki.active_view != target || !this.wiki.find_open
+                        || this.wiki.find_scroll_pending || !Arc::ptr_eq(&marker, &this.wiki.find_active_screen_y)
+                        || current.as_ref().is_some_and(|doc| !this.wiki.reader.is_current(doc)) { return; }
+                    this.wiki_scroll_to_active_find_match();
+                    cx.notify();
+                });
+            });
+        }
         let find_bar_top_rounded = maximized_bar.is_none();
         let find_bar = self
             .wiki
             .find_open
             .then(|| self.render_wiki_find_bar(window, find_bar_top_rounded, cx).into_any_element());
         let show_maximize_btn = !is_narrow || self.wiki.reader_maximized;
+        let reading_max_w = if self.wiki.reader_maximized { 1080.0 } else { 760.0 };
+        let panel = floating_panel()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .when_some(maximized_bar, |this, bar| this.child(bar))
+            .when_some(find_bar, |this, bar| this.child(bar));
+        if let Some(doc) = document {
+            let content = self.render_wiki_document(doc, show_maximize_btn, reading_max_w, cx);
+            self.wiki.find_scroll_pending = false;
+            return panel.child(content);
+        }
+        self.wiki.find_scroll_pending = false;
         let body: gpui::AnyElement = match self.wiki.active_view.clone() {
+            WikiActiveView::File(path) => self.render_project_file(&path, show_maximize_btn, cx).into_any_element(),
+            WikiActiveView::Candidates(name) => self.render_project_candidates(&name, cx).into_any_element(),
             WikiActiveView::Symbol(qn) => {
                 self.render_symbol_lens_body(&qn, show_maximize_btn, cx).into_any_element()
             }
-            WikiActiveView::Module(slug) => {
-                let authorized = self.wiki.state.as_ref().is_some_and(|s| s.ai_authorized);
-                if !authorized || self.wiki.pages.is_empty() {
-                    self.render_wiki_onboarding_body(show_maximize_btn, cx).into_any_element()
-                } else {
-                    self.render_wiki_module_body(&slug, show_maximize_btn, cx).into_any_element()
-                }
-            }
+            WikiActiveView::Module(_) => self.render_wiki_onboarding_body(show_maximize_btn, cx).into_any_element(),
         };
 
-        let reading_max_w = if self.wiki.reader_maximized { 1120.0 } else { 780.0 };
         let content_handle = self.scroll_handle("wiki-content-scroll");
         let scroll_content = div()
             .id("wiki-content-scroll")
@@ -2306,15 +2157,7 @@ impl RepositoryView {
             )
             .into_any_element();
 
-        floating_panel()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .overflow_hidden()
-            .when_some(maximized_bar, |this, bar| this.child(bar))
-            .when_some(find_bar, |this, bar| this.child(bar))
+        panel
             .child(scrollable_frame_when(
                 "wiki-content-scroll",
                 ScrollbarMode::Vertical,
@@ -2368,7 +2211,7 @@ impl RepositoryView {
             .border_b_1()
             .border_color(rgb(ui_theme::BORDER_MUTED))
             .bg(rgb(ui_theme::SURFACE_RAISED))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let key = event.keystroke.key.as_str();
                 let control =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -2376,17 +2219,6 @@ impl RepositoryView {
                 let shift = event.keystroke.modifiers.shift;
                 if key == "escape" && !control && !alt {
                     this.close_wiki_find();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if key == "enter"
-                    && shift
-                    && !control
-                    && !alt
-                    && !this.kit_field_has_ime_composition(FieldId::WikiFind, window, cx)
-                {
-                    this.navigate_wiki_find(false);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -2529,7 +2361,7 @@ impl RepositoryView {
             )
     }
 
-    /// 首次进入：0 Token 本地聚类模块骨架 + 一次性外发轻确认卡。
+    /// 首次进入时展示本地模块骨架与知识目录规划入口。
     fn render_wiki_onboarding_body(
         &self,
         show_maximize_btn: bool,
@@ -2598,7 +2430,7 @@ impl RepositoryView {
                         .text_size(px(13.0))
                         .line_height(px(21.0))
                         .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                        .child(if ai_ready && (self.wiki.has_symbol_notes || self.wiki.state.as_ref().is_some_and(|s| s.ai_authorized)) {
+                        .child(if ai_ready && self.wiki.has_symbol_notes {
                             khaslana::ui_i18n::text(messages::ONBOARDING_WITH_NOTES)
                         } else if ai_ready {
                             khaslana::ui_i18n::text(messages::ONBOARDING_DESC)
@@ -2614,14 +2446,14 @@ impl RepositoryView {
                         .pt(px(4.0))
                         .child(if ai_ready {
                             settings_command_button(
-                                "wiki-authorize-start",
+                                "wiki-open-plan-settings",
                                 khaslana::ui_i18n::text(messages::ONBOARDING_CTA),
                                 SettingsButtonTone::Primary,
                                 !has_job && self.wiki.ready_to_write(),
                                 cx,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.wiki_start_outline_and_overview();
+                                this.open_plan_settings();
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -2653,24 +2485,19 @@ impl RepositoryView {
         root
     }
 
-    /// 模块/总览文档舒适阅读视图。
-    fn render_wiki_module_body(
-        &mut self,
-        slug: &str,
+    /// 预览仅供阅读和查找，不能复用正式正文的链接、引文或目录锚点。
+    fn render_wiki_stream(&mut self, preview: &str) -> gpui::Div {
+        let blocks = self.wiki.cached_blocks("wiki-stream", preview);
+        render_markdown_blocks_ex("wiki-stream", &blocks, None, None, None, self.wiki_markdown_search_highlight(), true)
+    }
+
+    /// 模块/总览首行：通透编辑级页头（目录面包屑 + 单主操作组 + 大标题 + 细底线），去重框嵌套噪声。
+    fn render_wiki_module_header(
+        &self,
+        page: &WikiPageRecord,
         show_maximize_btn: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let Some(page) = self
-            .wiki
-            .pages
-            .iter()
-            .find(|p| p.slug == slug)
-            .cloned()
-            .or_else(|| self.wiki.pages.first().cloned())
-        else {
-            return div();
-        };
-
         let stale = self
             .wiki
             .staleness
@@ -2678,13 +2505,10 @@ impl RepositoryView {
             .cloned()
             .unwrap_or(PageStaleness::Fresh);
         let is_base_lost = matches!(stale, PageStaleness::BaseUnavailable { .. });
-        let is_running = self
-            .active_wiki_job()
-            .is_some_and(|j| j.current_target == page.slug);
-        let streaming_preview = self
-            .active_wiki_job()
-            .filter(|j| j.current_target == page.slug && !j.streaming_preview.is_empty())
-            .map(|j| j.streaming_preview.clone());
+        let job = self.wiki_body_job(WikiJobKind::Pages, &page.slug);
+        let is_running = job.is_some();
+        let notice = job.map(|job| job.body_notice(!page.markdown.trim().is_empty()));
+        let streaming_preview = job.and_then(ActiveWikiJob::preview);
         let can_ai = self.ai_settings.is_usable()
             && self.wiki.ready_to_write()
             && self.wiki.branch_mismatch.is_none()
@@ -2700,174 +2524,195 @@ impl RepositoryView {
             .unwrap_or(&page.base_commit_oid)
             .to_string();
 
-        // Hero 速览带 + 操作按钮。
+        let segments = self.page_breadcrumb_segments(page);
+        let mut breadcrumb = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+        if !self.wiki.nav_history.is_empty() {
+            breadcrumb = breadcrumb.child(self.project_back_button(cx)).child(
+                div()
+                    .text_size(px(ui_theme::TYPE_META))
+                    .text_color(rgb(ui_theme::BORDER_STRONG))
+                    .child("|"),
+            );
+        }
+        if segments.len() <= 1 {
+            breadcrumb = breadcrumb
+                .child(
+                    div()
+                        .text_size(px(ui_theme::TYPE_META))
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .child(khaslana::ui_i18n::text(messages::BREADCRUMB_ROOT)),
+                )
+                .child(
+                    div()
+                        .text_size(px(ui_theme::TYPE_META))
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .text_size(px(ui_theme::TYPE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .truncate()
+                        .child(page.title.clone()),
+                );
+        } else {
+            let total_segs = segments.len();
+            for (idx, (link_slug, title)) in segments.into_iter().enumerate() {
+                if idx > 0 {
+                    breadcrumb = breadcrumb.child(
+                        div()
+                            .text_size(px(ui_theme::TYPE_META))
+                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                            .child("/"),
+                    );
+                }
+                let is_last = idx + 1 == total_segs;
+                if let Some(target_slug) = link_slug {
+                    breadcrumb = breadcrumb.child(
+                        settings_command_button(
+                            format!("wiki-crumb-{}-{idx}", page.slug),
+                            title,
+                            SettingsButtonTone::Quiet,
+                            true,
+                            cx,
+                        )
+                        .h(px(22.0))
+                        .min_w(px(0.0))
+                        .px(px(5.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.wiki_open_module_page(target_slug.clone(), true);
+                            cx.notify();
+                        })),
+                    );
+                } else {
+                    breadcrumb = breadcrumb.child(
+                        div()
+                            .text_size(px(ui_theme::TYPE_META))
+                            .when(is_last, |el| el.font_weight(FontWeight::MEDIUM))
+                            .text_color(rgb(if is_last {
+                                ui_theme::CONTENT_SECONDARY
+                            } else {
+                                ui_theme::CONTENT_TERTIARY
+                            }))
+                            .truncate()
+                            .child(title),
+                    );
+                }
+            }
+        }
+
         let slug_inc = page.slug.clone();
         let slug_full = page.slug.clone();
-        let md_for_copy = page.markdown.clone();
-        let mut hero = div()
+        let actions = div()
             .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .p(px(16.0))
-            .rounded(px(ui_theme::RADIUS_PANEL))
-            .border_1()
-            .border_color(rgb(ui_theme::BORDER_MUTED))
-            .bg(rgb(ui_theme::WB_SECTION_HEADER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(ui_theme::PRIMARY_SUBTLE))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ui_theme::PRIMARY))
-                                    .child(kind_label),
-                            )
-                            .when(!short_commit.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(ui_theme::TYPE_META))
-                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                        .child(format!("@ {short_commit}")),
-                                )
-                            }),
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .when(
+                matches!(page.status, WikiPageStatus::Pending | WikiPageStatus::Failed)
+                    || (page.status == WikiPageStatus::Generating && !is_running),
+                |this| {
+                    let btn_label = if page.status == WikiPageStatus::Failed {
+                        khaslana::ui_i18n::text(messages::RETRY_PAGE)
+                    } else {
+                        khaslana::ui_i18n::text(messages::GENERATE_PAGE)
+                    };
+                    let s = slug_full.clone();
+                    this.child(
+                        settings_command_button(
+                            "wiki-page-gen",
+                            btn_label,
+                            SettingsButtonTone::Primary,
+                            can_ai,
+                            cx,
+                        )
+                        .h(px(26.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.wiki_start_single_page(s.clone(), false);
+                            cx.notify();
+                        })),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(
-                                matches!(
-                                    page.status,
-                                    WikiPageStatus::Pending | WikiPageStatus::Failed
-                                ) || (page.status == WikiPageStatus::Generating && !is_running),
-                                |this| {
-                                    let btn_label = if page.status == WikiPageStatus::Failed {
-                                        khaslana::ui_i18n::text(messages::RETRY_PAGE)
-                                    } else {
-                                        khaslana::ui_i18n::text(messages::GENERATE_PAGE)
-                                    };
-                                    let s = slug_full.clone();
-                                    this.child(
-                                        settings_command_button(
-                                            "wiki-page-gen",
-                                            btn_label,
-                                            SettingsButtonTone::Primary,
-                                            can_ai,
-                                            cx,
-                                        )
-                                        .h(px(28.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.wiki_start_single_page(s.clone(), false);
-                                            cx.notify();
-                                        })),
-                                    )
-                                },
-                            )
-                            .when(
-                                page.status == WikiPageStatus::Ready
-                                    && matches!(
-                                        stale,
-                                        PageStaleness::Direct { .. }
-                                            | PageStaleness::Indirect { .. }
-                                    ),
-                                |this| {
-                                    let s = slug_inc.clone();
-                                    this.child(
-                                        settings_command_button(
-                                            "wiki-page-inc-update",
-                                            khaslana::ui_i18n::text(messages::INCREMENTAL_UPDATE),
-                                            SettingsButtonTone::Primary,
-                                            can_ai,
-                                            cx,
-                                        )
-                                        .h(px(28.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.wiki_start_single_page(s.clone(), true);
-                                            cx.notify();
-                                        })),
-                                    )
-                                },
-                            )
-                            .when(page.status == WikiPageStatus::Ready, |this| {
-                                let s = slug_full.clone();
-                                let copy_text = md_for_copy.clone();
-                                this.child(
-                                    settings_command_button(
-                                        "wiki-page-copy",
-                                        khaslana::ui_i18n::text(messages::COPY_MARKDOWN),
-                                        SettingsButtonTone::Secondary,
-                                        !copy_text.is_empty(),
-                                        cx,
-                                    )
-                                    .h(px(28.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                        this.status = khaslana::ui_i18n::encode(
-                                            messages::COPIED_MARKDOWN,
-                                            &[],
-                                        );
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    settings_command_button(
-                                        "wiki-page-rewrite",
-                                        khaslana::ui_i18n::text(messages::FULL_REWRITE),
-                                        if is_base_lost {
-                                            SettingsButtonTone::Primary
-                                        } else {
-                                            SettingsButtonTone::Secondary
-                                        },
-                                        can_ai,
-                                        cx,
-                                    )
-                                    .h(px(28.0))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.wiki_start_single_page(s.clone(), false);
-                                        cx.notify();
-                                    })),
-                                )
-                            })
-                            .when(show_maximize_btn, |this| {
-                                this.child(self.wiki_reader_maximize_button(
-                                    "wiki-reader-maximize-module",
-                                    cx,
-                                ))
-                            }),
-                    ),
+                },
             )
-            .child(
-                div()
-                    .text_size(px(19.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                    .child(page.title.clone()),
+            .when(!page.markdown.trim().is_empty(), |row| row.children(self.wiki_split_button(page, cx)))
+            .when(
+                page.status == WikiPageStatus::Ready
+                    && matches!(stale, PageStaleness::Direct { .. } | PageStaleness::Indirect { .. }),
+                |this| {
+                    let s = slug_inc.clone();
+                    this.child(
+                        settings_command_button(
+                            "wiki-page-inc-update",
+                            khaslana::ui_i18n::text(messages::INCREMENTAL_UPDATE),
+                            SettingsButtonTone::Primary,
+                            can_ai,
+                            cx,
+                        )
+                        .h(px(26.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.wiki_start_single_page(s.clone(), true);
+                            cx.notify();
+                        })),
+                    )
+                },
             )
-            .when(!page.summary.is_empty(), |this| {
+            .when(page.status == WikiPageStatus::Ready && streaming_preview.is_none(), |this| {
+                let s = slug_full.clone();
+                let copy_slug = page.slug.clone();
                 this.child(
-                    div()
-                        .text_size(px(13.0))
-                        .line_height(px(21.0))
-                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                        .child(page.summary.clone()),
+                    settings_command_button(
+                        "wiki-page-copy",
+                        khaslana::ui_i18n::text(messages::COPY_MARKDOWN),
+                        SettingsButtonTone::Quiet,
+                        !page.markdown.is_empty(),
+                        cx,
+                    )
+                    .h(px(26.0))
+                    .min_w(px(0.0))
+                    .px(px(8.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(page) = this.wiki.pages.iter().find(|p| p.slug == copy_slug) else { return; };
+                        let markdown = this.wiki.catalog.reading_markdown(page, &this.wiki.pages);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(markdown.into_owned()));
+                        this.status = khaslana::ui_i18n::encode(
+                            messages::COPIED_MARKDOWN,
+                            &[],
+                        );
+                        cx.notify();
+                    })),
                 )
+                .child(
+                    settings_command_button(
+                        "wiki-page-rewrite",
+                        khaslana::ui_i18n::text(messages::FULL_REWRITE),
+                        if is_base_lost {
+                            SettingsButtonTone::Primary
+                        } else {
+                            SettingsButtonTone::Secondary
+                        },
+                        can_ai,
+                        cx,
+                    )
+                    .h(px(26.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wiki_start_single_page(s.clone(), false);
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(show_maximize_btn, |this| {
+                this.child(self.wiki_reader_maximize_button(
+                    "wiki-reader-maximize-module",
+                    cx,
+                ))
             });
 
         // 工作区未提交改动命中本页依赖文件时的弱提示。
@@ -2877,16 +2722,89 @@ impl RepositoryView {
                 page.owned_files.iter().any(|f| f == &p)
             })
         });
-        if worktree_dirty {
-            hero = hero.child(
-                div()
-                    .text_size(px(ui_theme::TYPE_META))
-                    .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                    .child(khaslana::ui_i18n::text(messages::WORKTREE_DIRTY_NOTE)),
-            );
-        }
 
-        let mut root = div().flex().flex_col().gap(px(14.0)).child(hero);
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .pb(px(16.0))
+            .border_b_1()
+            .border_color(rgb(ui_theme::BORDER_MUTED))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(breadcrumb)
+                    .child(actions),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(ui_theme::PRIMARY_SUBTLE))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ui_theme::PRIMARY))
+                            .child(kind_label),
+                    )
+                    .when(!short_commit.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgb(ui_theme::BORDER_MUTED))
+                                .bg(rgb(ui_theme::SURFACE_SUNKEN))
+                                .font_family("Consolas")
+                                .text_size(px(ui_theme::TYPE_META))
+                                .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                .child(format!("@ {short_commit}")),
+                        )
+                    })
+                    .when(worktree_dirty, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(ui_theme::TYPE_META))
+                                .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                .child(khaslana::ui_i18n::text(messages::WORKTREE_DIRTY_NOTE)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .line_height(px(30.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                    .child(page.title.clone()),
+            )
+            .when(!page.summary.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.5))
+                        .line_height(px(22.0))
+                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .child(page.summary.clone()),
+                )
+            });
+
+        let mut root = div().flex().flex_col().gap(px(14.0))
+            .child(header).when_some(notice, |body, message| body.child(wiki_body_notice(message)));
+        if streaming_preview.is_some() { return root; }
+        root = root.child(self.render_knowledge_evidence(page, cx));
 
         // 过期或错误详情条。
         match &stale {
@@ -2933,147 +2851,13 @@ impl RepositoryView {
         }
 
         // 模块上下游依赖区（图谱驱动，替代 Mermaid）。
-        if let Some(deps_card) = self.render_module_deps_card(&page, cx) {
+        if let Some(deps_card) = self.render_module_deps_card(page, cx) {
             root = root.child(deps_card);
         }
 
-        // 正文区：重生成期间保留旧正文可读；无旧正文且流式预览中时禁用链接点击。
-        if is_running {
-            root = root.child(wiki_banner(
-                ui_theme::PRIMARY_SUBTLE,
-                ui_theme::PRIMARY,
-                ui_theme::PRIMARY,
-                khaslana::ui_i18n::text(messages::STREAMING_PREVIEW_NOTE).to_string(),
-            ));
+        if page.markdown.trim().is_empty() {
+            root = root.child(self.render_pending_page_skeleton(page, cx));
         }
-
-        if !page.markdown.trim().is_empty() {
-            let blocks = self.wiki.cached_blocks(&page.slug, &page.markdown);
-            let link_handler: Option<MdLinkHandler> = (!is_running && !is_base_lost).then(|| {
-                let entity = cx.entity().downgrade();
-                Arc::new(move |uri: &str, _window: &mut Window, app: &mut gpui::App| {
-                    let uri = uri.to_string();
-                    let _ = entity.update(app, |this, cx| {
-                        this.wiki_handle_uri(&uri);
-                        cx.notify();
-                    });
-                }) as MdLinkHandler
-            });
-            let heading_map = Arc::clone(&self.wiki.heading_screen_y);
-            let tracker: MdHeadingBoundsTracker = Arc::new(move |block_idx, bounds| {
-                if let Ok(mut guard) = heading_map.lock() {
-                    guard.insert(block_idx, f32::from(bounds.origin.y));
-                }
-            });
-            let copy_handler = self.wiki_code_copy_handler(cx);
-            let search_highlight = self.wiki_markdown_search_highlight();
-            root = root.child(render_markdown_blocks_ex(
-                &format!("wiki-md-{}", page.slug),
-                &blocks,
-                link_handler,
-                Some(copy_handler),
-                Some(tracker),
-                search_highlight,
-                true,
-            ));
-        } else if let Some(preview) = streaming_preview {
-            let preview_blocks = parse_markdown_blocks(&preview);
-            root = root.child(render_markdown_blocks(
-                &format!("wiki-stream-{}", page.slug),
-                &preview_blocks,
-                None,
-                true,
-            ));
-        } else {
-            // Pending 页展示本地聚类骨架，零等待可读。
-            root = root.child(self.render_pending_page_skeleton(&page, cx));
-        }
-
-        // 页尾「源码证据（Verified Sources）」：标准 Kit Button，承担键盘等价路径。
-        if !page.verified_citations.is_empty() {
-            let mut sources_list = div().flex().flex_col().gap(px(6.0));
-            for (idx, cite) in page.verified_citations.iter().enumerate() {
-                let uri = cite.uri.clone();
-                let loc = match (cite.start_line, cite.end_line) {
-                    (Some(s), Some(e)) if e > s => format!("{}:L{s}-L{e}", cite.file_path),
-                    (Some(s), _) => format!("{}:L{s}", cite.file_path),
-                    _ => cite.file_path.clone(),
-                };
-                sources_list = sources_list.child(
-                    settings_content_button(
-                        format!("wiki-source-btn-{idx}"),
-                        format!("{} ({loc})", cite.label),
-                        SettingsButtonTone::Secondary,
-                        !is_base_lost,
-                        cx,
-                    )
-                    .w_full()
-                    .h_auto()
-                    .py(px(6.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.wiki_handle_uri(&uri);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        div()
-                                            .font_family("Consolas")
-                                            .text_size(px(ui_theme::TYPE_BODY))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(ui_theme::PRIMARY))
-                                            .truncate()
-                                            .child(cite.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("Consolas")
-                                            .text_size(px(ui_theme::TYPE_META))
-                                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                            .truncate()
-                                            .child(loc),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(ui_theme::TYPE_META))
-                                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                                    .child(khaslana::ui_i18n::text(messages::OPEN_SOURCE_BTN)),
-                            ),
-                    ),
-                );
-            }
-
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .pt(px(12.0))
-                    .border_t_1()
-                    .border_color(rgb(ui_theme::BORDER_MUTED))
-                    .child(
-                        div()
-                            .text_size(px(ui_theme::TYPE_META))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                            .child(khaslana::ui_i18n::text(messages::VERIFIED_SOURCES_TITLE)),
-                    )
-                    .child(sources_list),
-            );
-        }
-
         root
     }
 
@@ -3090,6 +2874,7 @@ impl RepositoryView {
                 .child(wiki_inline_loading_card(
                     khaslana::ui_i18n::text(messages::LOADING_SYMBOL_LENS),
                     None,
+                    self.progress_phase,
                 ));
         }
         let Some(lens) = self.wiki.symbol_lens.clone() else {
@@ -3222,35 +3007,41 @@ impl RepositoryView {
                     }),
             );
 
-        // Hero 身份与签名卡。
+        // 轻量化签名头（去大边框灰盒，统一编辑级页头节奏）。
         let hero = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(16.0))
-            .rounded(px(ui_theme::RADIUS_PANEL))
-            .border_1()
+            .pb(px(16.0))
+            .border_b_1()
             .border_color(rgb(ui_theme::BORDER_MUTED))
-            .bg(rgb(ui_theme::WB_SECTION_HEADER))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_none()
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(rgb(tag_bg))
                             .font_family("Consolas")
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(tag_fg))
                             .child(lens.label.clone()),
                     )
                     .child(
                         div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(ui_theme::BORDER_MUTED))
+                            .bg(rgb(ui_theme::SURFACE_SUNKEN))
                             .font_family("Consolas")
                             .text_size(px(ui_theme::TYPE_META))
                             .text_color(rgb(ui_theme::CONTENT_SECONDARY))
@@ -3261,20 +3052,22 @@ impl RepositoryView {
                     )
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(2.0))
+                            .flex_none()
+                            .px(px(7.0))
+                            .py(px(1.5))
                             .rounded(px(ui_theme::RADIUS_PILL))
-                            .bg(rgb(ui_theme::COLOR_SUCCESS))
+                            .bg(rgb(ui_theme::WIKI_STAGE_GREP_BG))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ui_theme::COLOR_SUCCESS_FOREGROUND))
+                            .text_color(rgb(ui_theme::WIKI_STAGE_GREP_FG))
                             .child(khaslana::ui_i18n::text(messages::SYMBOL_ZERO_TOKEN_BADGE)),
                     ),
             )
             .child(
                 div()
                     .font_family("Consolas")
-                    .text_size(px(18.0))
+                    .text_size(px(20.0))
+                    .line_height(px(28.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                     .child(lens.name.clone()),
@@ -3289,8 +3082,8 @@ impl RepositoryView {
             .when(!lens.docstring.trim().is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(13.0))
-                        .line_height(px(21.0))
+                        .text_size(px(13.5))
+                        .line_height(px(22.0))
                         .text_color(rgb(ui_theme::CONTENT_SECONDARY))
                         .child(lens.docstring.clone()),
                 )
@@ -3298,22 +3091,29 @@ impl RepositoryView {
             .when(!lens.signature.trim().is_empty(), |this| {
                 this.child(
                     div()
-                        .p(px(10.0))
-                        .rounded(px(ui_theme::RADIUS_SM))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(ui_theme::RADIUS_MD))
                         .border_1()
                         .border_color(rgb(ui_theme::BORDER_MUTED))
                         .bg(rgb(ui_theme::SURFACE_SUNKEN))
                         .font_family("Consolas")
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
                         .text_color(rgb(ui_theme::CONTENT_PRIMARY))
                         .child(lens.signature.clone()),
                 )
             });
 
-        let mut root = div().flex().flex_col().gap(px(14.0)).child(top_row).child(hero);
+        let mut root = div().flex().flex_col().gap(px(16.0)).child(top_row).child(hero)
+            .child(self.project_pages(&lens.file_path, Some(&lens.qualified_name), cx));
 
-        // AI 深度解读区（已缓存展示正文 + 懒标脏提示；未生成展示轻量引导条）。
-        if let Some(note) = &lens.ai_note
+        let job = self.wiki_body_job(WikiJobKind::Symbol, &lens.qualified_name);
+        let running = job.is_some();
+        if let Some(job) = job { root = root.child(wiki_body_notice(job.body_notice(has_ready_note))); }
+        if let Some(preview) = job.and_then(ActiveWikiJob::preview).map(str::to_owned) {
+            root = root.child(self.render_wiki_stream(&preview));
+        } else if let Some(note) = &lens.ai_note
             && !note.markdown.trim().is_empty()
         {
             let blocks = self
@@ -3329,55 +3129,70 @@ impl RepositoryView {
             });
             let copy_handler = self.wiki_code_copy_handler(cx);
             let search_highlight = self.wiki_markdown_search_highlight();
+            // 柔和外环 + 独立左缘 3px 主色强调条，与正文 Callout 保持统一视觉克制感。
             root = root.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(ui_theme::RADIUS_PANEL))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded(px(ui_theme::RADIUS_MD))
                     .border_1()
-                    .border_l(px(3.0))
-                    .border_color(rgb(ui_theme::PRIMARY))
+                    .border_color(rgb(ui_theme::BORDER_MUTED))
                     .bg(rgb(ui_theme::WB_PANEL))
+                    .overflow_hidden()
+                    .child(div().flex_none().w(px(3.0)).bg(rgb(ui_theme::PRIMARY)))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
                             .child(
                                 div()
-                                    .text_size(px(ui_theme::TYPE_BODY))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ui_theme::PRIMARY))
-                                    .child(khaslana::ui_i18n::text(messages::SYMBOL_AI_CARD_TITLE)),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .pb(px(8.0))
+                                    .border_b_1()
+                                    .border_color(rgb(ui_theme::BORDER_MUTED))
+                                    .child(
+                                        div()
+                                            .text_size(px(ui_theme::TYPE_BODY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ui_theme::PRIMARY))
+                                            .child(khaslana::ui_i18n::text(messages::SYMBOL_AI_CARD_TITLE)),
+                                    )
+                                    .when(lens.ai_note_staleness.is_actionable_stale(), |this| {
+                                        this.child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded(px(ui_theme::RADIUS_PILL))
+                                                .bg(rgb(ui_theme::FEEDBACK_WARNING_BG))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ui_theme::FEEDBACK_WARNING_TEXT))
+                                                .child(khaslana::ui_i18n::text(if matches!(lens.ai_note_staleness, PageStaleness::BaseUnavailable { .. }) {
+                                                    messages::STALE_BASE_UNAVAILABLE
+                                                } else { messages::STALE_DIRECT })),
+                                        )
+                                    }),
                             )
-                            .when(lens.ai_note_staleness.is_actionable_stale(), |this| {
-                                this.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(ui_theme::RADIUS_PILL))
-                                        .bg(rgb(ui_theme::FEEDBACK_WARNING_BG))
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(ui_theme::FEEDBACK_WARNING_TEXT))
-                                        .child(khaslana::ui_i18n::text(if matches!(lens.ai_note_staleness, PageStaleness::BaseUnavailable { .. }) {
-                                            messages::STALE_BASE_UNAVAILABLE
-                                        } else { messages::STALE_DIRECT })),
-                                )
-                            }),
-                    )
-                    .child(render_markdown_blocks_ex(
-                        &format!("wiki-sym-md-{}", note.symbol_name),
-                        &blocks,
-                        (!matches!(lens.ai_note_staleness, PageStaleness::BaseUnavailable { .. })).then_some(handler),
-                        Some(copy_handler),
-                        None,
-                        search_highlight,
-                        true,
-                    )),
+                            .child(render_markdown_blocks_ex(
+                                &format!("wiki-sym-md-{}", note.symbol_name),
+                                &blocks,
+                                (!matches!(lens.ai_note_staleness, PageStaleness::BaseUnavailable { .. })).then_some(handler),
+                                Some(copy_handler),
+                                None,
+                                search_highlight,
+                                true,
+                            )),
+                    ),
             );
-        } else {
+        } else if !running {
             root = root.child(
                 div()
                     .px(px(14.0))
@@ -3388,14 +3203,18 @@ impl RepositoryView {
                     .bg(rgb(ui_theme::WB_SECTION_HEADER))
                     .text_size(px(ui_theme::TYPE_BODY))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(khaslana::ui_i18n::text(messages::SYMBOL_AI_PROMPT_HINT)),
+                    .child(khaslana::ui_i18n::format(messages::SYMBOL_AI_PROMPT_HINT, &[
+                        ("rounds", &self.wiki_ai_preferences.symbol.max_rounds.to_string()),
+                        ("calls", &self.wiki_ai_preferences.symbol.max_calls.to_string()),
+                        ("chars", &self.wiki_ai_preferences.symbol.max_total_result_chars.to_string()),
+                    ])),
             );
         }
 
         // 交互式 1 跳调用拓扑泳道（Callers → Current → Callees，点击任意节点连续下钻）。
         root = root.child(self.render_symbol_call_swimlane(&lens, cx));
 
-        // 成员方法列表。
+        // 成员方法列表（Mintlify property-row 结构：类型微章 + 等宽签名 + 右对齐行号）。
         if !lens.members.is_empty() {
             let mut mlist = div()
                 .flex()
@@ -3403,24 +3222,33 @@ impl RepositoryView {
                 .rounded(px(ui_theme::RADIUS_MD))
                 .border_1()
                 .border_color(rgb(ui_theme::BORDER_MUTED))
+                .bg(rgb(ui_theme::WB_PANEL))
                 .overflow_hidden();
             for (idx, member) in lens.members.iter().enumerate() {
                 let mqn = member.qualified_name.clone();
+                let (m_bg, m_fg) = symbol_kind_colors("Method");
+                let sig_display = if member.signature.is_empty() {
+                    member.name.clone()
+                } else {
+                    member.signature.clone()
+                };
                 mlist = mlist.child(
                     settings_content_button(
                         format!("wiki-member-{idx}"),
-                        member.name.clone(),
+                        sig_display.clone(),
                         SettingsButtonTone::Quiet,
                         true,
                         cx,
                     )
                     .w_full()
-                    .h_auto()
+                    .min_w(px(0.0))
+                    .h(px(32.0))
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .rounded(px(0.0))
                     .when(idx > 0, |this| {
                         this.border_t_1().border_color(rgb(ui_theme::BORDER_MUTED))
                     })
+                    .tooltip(sig_display.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.wiki_open_symbol_lens(mqn.clone(), true);
                         cx.notify();
@@ -3429,21 +3257,41 @@ impl RepositoryView {
                         div()
                             .flex()
                             .w_full()
+                            .min_w(px(0.0))
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .font_family("Consolas")
-                                    .text_size(px(ui_theme::TYPE_BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui_theme::PRIMARY))
-                                    .truncate()
-                                    .child(if member.signature.is_empty() {
-                                        member.name.clone()
-                                    } else {
-                                        member.signature.clone()
-                                    }),
+                                    .flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(m_bg))
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(m_fg))
+                                            .child("fn"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .font_family("Consolas")
+                                            .text_size(px(ui_theme::TYPE_BODY))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(ui_theme::PRIMARY))
+                                            .truncate()
+                                            .child(sig_display),
+                                    ),
                             )
                             .child(
                                 div()
@@ -3463,10 +3311,27 @@ impl RepositoryView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(ui_theme::TYPE_TITLE))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                            .child(khaslana::ui_i18n::text(messages::SYMBOL_MEMBERS_TITLE)),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(ui_theme::TYPE_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                                    .child(khaslana::ui_i18n::text(messages::SYMBOL_MEMBERS_TITLE)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(ui_theme::RADIUS_PILL))
+                                    .bg(rgb(ui_theme::SURFACE_SUNKEN))
+                                    .font_family("Consolas")
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                    .child(lens.members.len().to_string()),
+                            ),
                     )
                     .child(mlist),
             );
@@ -3638,19 +3503,22 @@ impl RepositoryView {
         let center_col = div()
             .flex()
             .flex_none()
-            .w(px(176.0))
+            .w(px(164.0))
             .flex_col()
             .items_center()
             .justify_center()
-            .p(px(12.0))
+            .gap(px(2.0))
+            .px(px(12.0))
+            .py(px(10.0))
             .rounded(px(ui_theme::RADIUS_MD))
-            .border_2()
+            .border_1()
             .border_color(rgb(ui_theme::PRIMARY))
             .bg(rgb(ui_theme::PRIMARY_SUBTLE))
             .child(
                 div()
+                    .max_w_full()
                     .font_family("Consolas")
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(ui_theme::PRIMARY))
                     .truncate()
@@ -3658,6 +3526,7 @@ impl RepositoryView {
             )
             .child(
                 div()
+                    .max_w_full()
                     .font_family("Consolas")
                     .text_size(px(10.5))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
@@ -3728,185 +3597,269 @@ impl RepositoryView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(ui_theme::TYPE_TITLE))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                    .text_size(px(ui_theme::TYPE_META))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
                     .child(khaslana::ui_i18n::text(messages::SYMBOL_CALL_GRAPH_TITLE)),
             )
             .child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .p(px(12.0))
                     .rounded(px(ui_theme::RADIUS_MD))
                     .border_1()
                     .border_color(rgb(ui_theme::BORDER_MUTED))
                     .bg(rgb(ui_theme::WB_SECTION_HEADER))
                     .child(callers_col)
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(22.0))
+                            .text_size(px(ui_theme::TYPE_META))
+                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                            .child("→"),
+                    )
                     .child(center_col)
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(22.0))
+                            .text_size(px(ui_theme::TYPE_META))
+                            .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                            .child("→"),
+                    )
                     .child(callees_col),
             )
     }
 
-    /// 右栏轻锚点面板（宽窗模块文档专属：页内目录 TOC + 本页核心类/方法速查）。
+    /// 右栏轻锚点面板（单面板双分区：Nuxt 风格左轨 TOC + Mintlify 紧凑等宽核心符号）。
     /// 无 TOC 且无核心符号时返回 `None`，避免渲染空栏与多余的拖拽分割线。
     fn render_wiki_right_toc_pane(
         &mut self,
         width: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        let page = match &self.wiki.active_view {
-            WikiActiveView::Module(slug) => self
-                .wiki
-                .pages
-                .iter()
-                .find(|p| &p.slug == slug)
-                .cloned(),
-            WikiActiveView::Symbol(_) => None,
-        }?;
-
-        let toc = if !page.markdown.trim().is_empty() {
-            let blocks = self.wiki.cached_blocks(&page.slug, &page.markdown);
-            extract_markdown_toc(&blocks)
-        } else {
-            Vec::new()
-        };
-
-        // 本页核心符号：优先 focus_symbols，辅以 verified_citations 中的 Symbol 引文。
-        let mut key_syms: Vec<(String, String)> = Vec::new();
-        let mut seen = HashSet::new();
-        for qn in &page.focus_symbols {
-            if seen.insert(qn.clone()) {
-                let short = qn.rsplit([':', '.']).next().unwrap_or(qn).to_string();
-                key_syms.push((qn.clone(), short));
-            }
-        }
-        for c in &page.verified_citations {
-            if let Some(qn) = &c.qualified_name
-                && seen.insert(qn.clone())
-            {
-                key_syms.push((qn.clone(), c.label.clone()));
-            }
-        }
+        let doc = self.wiki_document()?;
+        let active_block = doc.active_toc_block();
+        let toc = doc.toc.clone();
+        let key_syms = doc.symbols.clone();
         if toc.is_empty() && key_syms.is_empty() {
             return None;
         }
+        let has_both = !toc.is_empty() && !key_syms.is_empty();
+        let toc_scroll = self.scroll_handle("wiki-toc-scroll");
+        let syms_scroll = self.scroll_handle("wiki-right-syms-scroll");
 
-        let mut rail = div()
+        let mut panel = floating_panel()
             .flex()
             .flex_none()
             .flex_col()
             .w(px(width))
             .min_w(px(width))
             .min_h(px(0.0))
-            .gap(px(ui_theme::SPACE_2));
+            .overflow_hidden();
 
         if !toc.is_empty() {
-            let mut toc_box = floating_panel()
+            let mut toc_list = div()
+                .id("wiki-toc-scroll")
                 .flex()
-                .flex_none()
                 .flex_col()
-                .gap(px(3.0))
-                .p(px(12.0))
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&toc_scroll)
+                .px(px(12.0))
+                .pb(px(10.0));
+            for (idx, item) in toc.iter().enumerate() {
+                let indent = f32::from(item.level.saturating_sub(1)) * 10.0;
+                let block_index = item.block_index;
+                let is_active = active_block == Some(block_index);
+                let title = item.text.clone();
+                let tip = title.clone();
+                toc_list = toc_list.child(
+                    KitBaseButton::new(format!("wiki-toc-btn-{idx}"))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(24.0))
+                        .pl(px(10.0 + indent))
+                        .pr(px(6.0))
+                        .py(px(4.0))
+                        .flex()
+                        .items_center()
+                        .border_l(px(2.0))
+                        .border_color(rgb(if is_active {
+                            ui_theme::PRIMARY
+                        } else {
+                            ui_theme::WIKI_TOC_RAIL
+                        }))
+                        .when(is_active, |btn| btn.bg(rgb(ui_theme::WB_ROW_HOVER)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(ui_theme::WB_ROW_HOVER)))
+                        .accessibility_label(title.clone())
+                        .tooltip(move |_, cx| tooltip_text(tip.clone(), cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(doc) = this.wiki.reader.document() {
+                                doc.jump_to_heading(block_index);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(ui_theme::TYPE_BODY))
+                                .when(is_active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgb(if is_active {
+                                    ui_theme::PRIMARY
+                                } else {
+                                    ui_theme::CONTENT_SECONDARY
+                                }))
+                                .child(title),
+                        ),
+                );
+            }
+            let toc_section = div()
+                .flex()
+                .flex_col()
+                .min_h(px(0.0))
+                .when(has_both, |sec| sec.flex_1())
+                .when(!has_both, |sec| sec.flex_1())
                 .child(
                     div()
+                        .flex_none()
+                        .px(px(12.0))
+                        .pt(px(12.0))
+                        .pb(px(6.0))
                         .text_size(px(ui_theme::TYPE_META))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(ui_theme::CONTENT_TERTIARY))
                         .child(khaslana::ui_i18n::text(messages::TOC_TITLE)),
-                );
-            for (idx, item) in toc.iter().take(12).enumerate() {
-                let indent = f32::from(item.level.saturating_sub(1)) * 8.0;
-                let block_index = item.block_index;
-                toc_box = toc_box.child(
-                    settings_command_button(
-                        format!("wiki-toc-btn-{idx}"),
-                        item.text.clone(),
+                )
+                .child(scrollable_frame_when(
+                    "wiki-toc-scroll",
+                    ScrollbarMode::Vertical,
+                    toc_list.into_any_element(),
+                    toc_scroll,
+                    true,
+                    cx,
+                ));
+            panel = panel.child(toc_section);
+        }
+
+        if !key_syms.is_empty() {
+            let can_open = self.wiki.snapshot.is_some();
+            let mut sym_list = div()
+                .id("wiki-right-syms-scroll")
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(2.0))
+                .overflow_y_scroll()
+                .track_scroll(&syms_scroll)
+                .px(px(8.0))
+                .pb(px(10.0));
+            for (idx, (qn, short)) in key_syms.iter().take(30).cloned().enumerate() {
+                let tip = qn.clone();
+                sym_list = sym_list.child(
+                    settings_content_button(
+                        format!("wiki-right-sym-{idx}"),
+                        short.clone(),
                         SettingsButtonTone::Quiet,
-                        true,
+                        can_open,
                         cx,
                     )
                     .w_full()
                     .min_w(px(0.0))
                     .h(px(26.0))
-                    .pl(px(6.0 + indent))
-                    .pr(px(6.0))
+                    .px(px(6.0))
                     .justify_start()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.wiki_scroll_to_heading_block(block_index);
-                        cx.notify();
-                    })),
-                );
-            }
-            rail = rail.child(toc_box);
-        }
-
-        if !key_syms.is_empty() {
-            let mut sym_box = floating_panel()
-                .flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex_col()
-                .gap(px(6.0))
-                .p(px(12.0))
-                .child(
-                    div()
-                        .text_size(px(ui_theme::TYPE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                        .child(khaslana::ui_i18n::text(messages::KEY_SYMBOLS_TITLE)),
-                );
-            for (idx, (qn, short)) in key_syms.into_iter().take(12).enumerate() {
-                sym_box = sym_box.child(
-                    settings_command_button(
-                        format!("wiki-right-sym-{idx}"),
-                        short,
-                        SettingsButtonTone::Secondary,
-                        self.wiki.snapshot.is_some(),
-                        cx,
-                    )
-                    .w_full()
-                    .h(px(28.0))
-                    .justify_start()
+                    .tooltip(tip)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.wiki_open_symbol_lens(qn.clone(), true);
                         cx.notify();
-                    })),
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(ui_theme::PRIMARY)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_family("Consolas")
+                                    .text_size(px(ui_theme::TYPE_META))
+                                    .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                                    .child(short),
+                            ),
+                    ),
                 );
             }
-            rail = rail.child(sym_box);
+            let sym_section = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .when(has_both, |sec| {
+                    sec.border_t_1().border_color(rgb(ui_theme::BORDER_MUTED))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .pb(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(ui_theme::TYPE_META))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                .child(khaslana::ui_i18n::text(messages::KEY_SYMBOLS_TITLE)),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.0))
+                                .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                .child(key_syms.len().to_string()),
+                        ),
+                )
+                .child(scrollable_frame_when(
+                    "wiki-right-syms-scroll",
+                    ScrollbarMode::Vertical,
+                    sym_list.into_any_element(),
+                    syms_scroll,
+                    true,
+                    cx,
+                ));
+            panel = panel.child(sym_section);
         }
 
-        Some(rail)
-    }
-
-    /// 点击右侧页内目录 TOC 时，按标题块最近一帧记录的布局坐标精准滚动主阅读画布。
-    fn wiki_scroll_to_heading_block(&self, block_index: usize) {
-        let heading_y = self
-            .wiki
-            .heading_screen_y
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&block_index).copied());
-        let Some(screen_y) = heading_y else {
-            return;
-        };
-        let handle = self.scroll_handle("wiki-content-scroll");
-        let viewport_top: f32 = handle.bounds().origin.y.into();
-        let cur_offset_y: f32 = handle.offset().y.into();
-        let max_offset_y: f32 = handle.max_offset().y.into();
-        // `cur_offset_y <= 0`，标题在滚动内容中的静态偏移 = screen_y - viewport_top - cur_offset_y。
-        let content_y = (screen_y - viewport_top - cur_offset_y - 12.0).max(0.0);
-        let target = content_y.min(max_offset_y.max(0.0));
-        handle.set_offset(point(px(0.0), px(-target)));
+        Some(panel)
     }
 
     /// 顶部全维本地搜索下拉浮层（支持 ↑/↓/Enter 键盘选择、Tab 聚焦、外部点击关闭与窄窗自适应宽度）。
     fn render_wiki_omni_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let request_id = self.wiki.omni_request_id;
+        let tab = self.active_tab_id();
         let res = &self.wiki.omni_results;
         let is_empty = res.symbols.is_empty() && res.pages.is_empty() && res.files.is_empty();
         let selected_flat = self.wiki.omni_selected_index;
@@ -3936,16 +3889,142 @@ impl RepositoryView {
                     } else { messages::OMNI_NO_RESULTS })),
             );
         } else {
+            if !res.pages.is_empty() {
+                content = content.child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(ui_theme::TYPE_META))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .child(khaslana::ui_i18n::text(project::msg::KNOWLEDGE)),
+                );
+                for p in &res.pages {
+                    let index = flat_cursor;
+                    let is_sel = index == selected_flat;
+                    flat_cursor += 1;
+                    let slug = p.slug.clone();
+                    content = content.child(
+                        settings_content_button(
+                            format!("wiki-omni-{tab:?}-page-{slug}"),
+                            p.title.clone(),
+                            if is_sel {
+                                SettingsButtonTone::SelectedTab
+                            } else {
+                                SettingsButtonTone::Quiet
+                            },
+                            true,
+                            cx,
+                        )
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h_auto()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.active_tab_id() == tab { this.activate_omni_result(request_id, index); }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(ui_theme::TYPE_BODY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                                        .truncate()
+                                        .child(p.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(ui_theme::TYPE_META))
+                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                        .truncate()
+                                        .child(p.summary.clone()),
+                                ),
+                        ),
+                    );
+                }
+            }
+            if !res.files.is_empty() {
+                content = content.child(
+                    div()
+                        .pt(px(4.0))
+                        .text_size(px(ui_theme::TYPE_META))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                        .child(khaslana::ui_i18n::text(messages::OMNI_GROUP_FILES)),
+                );
+                for f in &res.files {
+                    let index = flat_cursor;
+                    let is_sel = index == selected_flat;
+                    flat_cursor += 1;
+                    let sym_count_label = khaslana::ui_i18n::format(
+                        messages::FILE_SYMBOL_COUNT,
+                        &[("count", &f.symbol_count.to_string())],
+                    );
+                    content = content.child(
+                        settings_content_button(
+                            format!("wiki-omni-{tab:?}-file-{}", f.file_path),
+                            format!("{} ({sym_count_label})", f.file_path),
+                            if is_sel {
+                                SettingsButtonTone::SelectedTab
+                            } else {
+                                SettingsButtonTone::Quiet
+                            },
+                            true,
+                            cx,
+                        )
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h_auto()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.active_tab_id() == tab { this.activate_omni_result(request_id, index); }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(ui_theme::TYPE_BODY))
+                                        .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                                        .truncate()
+                                        .child(f.file_path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(ui_theme::TYPE_META))
+                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+                                        .child(sym_count_label),
+                                ),
+                        ),
+                    );
+                }
+            }
             if !res.symbols.is_empty() {
                 content = content.child(
                     div()
                         .text_size(px(ui_theme::TYPE_META))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                        .child(khaslana::ui_i18n::text(messages::OMNI_GROUP_SYMBOLS)),
+                        .child(khaslana::ui_i18n::text(project::msg::SYMBOLS)),
                 );
-                for (idx, item) in res.symbols.iter().enumerate() {
-                    let is_sel = flat_cursor == selected_flat;
+                for item in &res.symbols {
+                    let index = flat_cursor;
+                    let is_sel = index == selected_flat;
                     flat_cursor += 1;
                     let qn = item.hit.qualified_name.clone();
                     let sub = item
@@ -3955,7 +4034,7 @@ impl RepositoryView {
                         .unwrap_or_else(|| format!("{}:{}", item.hit.file_path, item.hit.start_line));
                     content = content.child(
                         settings_content_button(
-                            format!("wiki-omni-sym-{idx}"),
+                            format!("wiki-omni-{tab:?}-sym-{qn}"),
                             format!("{} ({sub})", item.hit.name),
                             if is_sel {
                                 SettingsButtonTone::SelectedTab
@@ -3971,7 +4050,7 @@ impl RepositoryView {
                         .px(px(8.0))
                         .py(px(6.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.wiki_open_symbol_lens(qn.clone(), true);
+                            if this.active_tab_id() == tab { this.activate_omni_result(request_id, index); }
                             cx.notify();
                         }))
                         .child(
@@ -4012,135 +4091,6 @@ impl RepositoryView {
                                         .text_size(px(10.0))
                                         .text_color(rgb(ui_theme::PRIMARY))
                                         .child(item.hit.label.clone()),
-                                ),
-                        ),
-                    );
-                }
-            }
-            if !res.pages.is_empty() {
-                content = content.child(
-                    div()
-                        .pt(px(4.0))
-                        .text_size(px(ui_theme::TYPE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                        .child(khaslana::ui_i18n::text(messages::OMNI_GROUP_PAGES)),
-                );
-                for (idx, p) in res.pages.iter().enumerate() {
-                    let is_sel = flat_cursor == selected_flat;
-                    flat_cursor += 1;
-                    let slug = p.slug.clone();
-                    content = content.child(
-                        settings_content_button(
-                            format!("wiki-omni-page-{idx}"),
-                            p.title.clone(),
-                            if is_sel {
-                                SettingsButtonTone::SelectedTab
-                            } else {
-                                SettingsButtonTone::Quiet
-                            },
-                            true,
-                            cx,
-                        )
-                        .w_full()
-                        .min_w(px(0.0))
-                        .h_auto()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.wiki_open_module_page(slug.clone(), true);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_size(px(ui_theme::TYPE_BODY))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                                        .truncate()
-                                        .child(p.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(ui_theme::TYPE_META))
-                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                        .truncate()
-                                        .child(p.summary.clone()),
-                                ),
-                        ),
-                    );
-                }
-            }
-            if !res.files.is_empty() {
-                content = content.child(
-                    div()
-                        .pt(px(4.0))
-                        .text_size(px(ui_theme::TYPE_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                        .child(khaslana::ui_i18n::text(messages::OMNI_GROUP_FILES)),
-                );
-                for (idx, f) in res.files.iter().enumerate() {
-                    let is_sel = flat_cursor == selected_flat;
-                    flat_cursor += 1;
-                    let sym = f.first_symbol_qn.clone();
-                    let mod_slug = f.module_slug.clone();
-                    let sym_count_label = khaslana::ui_i18n::format(
-                        messages::FILE_SYMBOL_COUNT,
-                        &[("count", &f.symbol_count.to_string())],
-                    );
-                    content = content.child(
-                        settings_content_button(
-                            format!("wiki-omni-file-{idx}"),
-                            format!("{} ({sym_count_label})", f.file_path),
-                            if is_sel {
-                                SettingsButtonTone::SelectedTab
-                            } else {
-                                SettingsButtonTone::Quiet
-                            },
-                            true,
-                            cx,
-                        )
-                        .w_full()
-                        .min_w(px(0.0))
-                        .h_auto()
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(qn) = sym.clone() {
-                                this.wiki_open_symbol_lens(qn, true);
-                            } else if let Some(slug) = mod_slug.clone() {
-                                this.wiki_open_module_page(slug, true);
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(ui_theme::TYPE_BODY))
-                                        .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                                        .truncate()
-                                        .child(f.file_path.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(ui_theme::TYPE_META))
-                                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
-                                        .child(sym_count_label),
                                 ),
                         ),
                     );
@@ -4299,16 +4249,17 @@ impl RepositoryView {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .p(px(12.0))
+                .px(px(12.0))
+                .py(px(9.0))
                 .rounded(px(ui_theme::RADIUS_MD))
                 .border_1()
                 .border_color(rgb(ui_theme::BORDER_MUTED))
                 .bg(rgb(ui_theme::WB_SECTION_HEADER))
                 .child(
                     div()
-                        .text_size(px(ui_theme::TYPE_META))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui_theme::CONTENT_SECONDARY))
+                        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
                         .child(khaslana::ui_i18n::text(messages::DEPS_SECTION_TITLE)),
                 )
                 .child(row),
@@ -4316,6 +4267,31 @@ impl RepositoryView {
     }
 
     fn render_pending_page_skeleton(&self, page: &WikiPageRecord, cx: &mut Context<Self>) -> gpui::Div {
+        // 合并页面归属文件与目录规划候选文件（新规划页的证据保存在 catalog.specs.evidence 中），去重展示。
+        let mut combined_files: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for f in &page.owned_files {
+            if seen.insert(f.as_str()) {
+                combined_files.push(f.clone());
+            }
+        }
+        let has_spec_evidence = self.wiki.catalog.specs.get(&page.slug).is_some_and(|spec| {
+            let mut added = false;
+            for f in &spec.evidence {
+                if seen.insert(f.as_str()) {
+                    combined_files.push(f.clone());
+                    added = true;
+                }
+            }
+            added
+        });
+        let hint_msg = if !page.owned_files.is_empty() || !page.focus_symbols.is_empty() {
+            messages::PENDING_SKELETON_HINT
+        } else if has_spec_evidence {
+            messages::PENDING_CANDIDATE_FILES
+        } else {
+            messages::PENDING_EMPTY_ACTION_HINT
+        };
         let mut box_div = div()
             .flex()
             .flex_col()
@@ -4329,18 +4305,50 @@ impl RepositoryView {
                 div()
                     .text_size(px(ui_theme::TYPE_BODY))
                     .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(khaslana::ui_i18n::text(messages::PENDING_SKELETON_HINT)),
+                    .child(khaslana::ui_i18n::text(hint_msg)),
             );
-        if !page.owned_files.is_empty() {
-            let mut files = div().flex().flex_col().gap(px(2.0));
-            for f in page.owned_files.iter().take(15) {
-                files = files.child(
-                    div()
-                        .font_family("Consolas")
-                        .text_size(px(ui_theme::TYPE_META))
-                        .text_color(rgb(ui_theme::CONTENT_PRIMARY))
-                        .child(format!("• {f}")),
-                );
+        if !combined_files.is_empty() {
+            let mut files = div().flex().flex_col().gap(px(4.0));
+            for (idx, f) in combined_files.iter().take(20).enumerate() {
+                let in_tree = self.wiki.project.data.files.contains_key(f);
+                if in_tree {
+                    let path = f.clone();
+                    files = files.child(
+                        settings_content_button(
+                            format!("wiki-pending-file-{}-{idx}", page.slug),
+                            f.clone(),
+                            SettingsButtonTone::Quiet,
+                            true,
+                            cx,
+                        )
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.wiki_open_file(path.clone(), true);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_family("Consolas")
+                                .text_size(px(ui_theme::TYPE_META))
+                                .text_color(rgb(ui_theme::PRIMARY))
+                                .child(format!("• {f}")),
+                        ),
+                    );
+                } else {
+                    files = files.child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(ui_theme::TYPE_META))
+                            .text_color(rgb(ui_theme::CONTENT_PRIMARY))
+                            .child(format!("• {f}")),
+                    );
+                }
             }
             box_div = box_div.child(files);
         }
@@ -4368,6 +4376,36 @@ impl RepositoryView {
             }
             box_div = box_div.child(syms);
         }
+        // 正文区直接提供生成入口，不必回到顶部工具栏寻找按钮。
+        let is_running = self.wiki_body_job(WikiJobKind::Pages, &page.slug).is_some();
+        if !is_running {
+            let can_ai = self.ai_settings.is_usable()
+                && self.wiki.ready_to_write()
+                && self.wiki.branch_mismatch.is_none()
+                && self.active_wiki_job().is_none();
+            let slug = page.slug.clone();
+            let btn_label = if page.status == WikiPageStatus::Failed {
+                messages::RETRY_PAGE
+            } else {
+                messages::GENERATE_PAGE
+            };
+            box_div = box_div.child(
+                div().flex().flex_wrap().items_center().gap_2().pt(px(4.0)).child(
+                    settings_command_button(
+                        format!("wiki-pending-gen-{}", page.slug),
+                        khaslana::ui_i18n::text(btn_label),
+                        SettingsButtonTone::Primary,
+                        can_ai,
+                        cx,
+                    )
+                    .h(px(30.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wiki_start_single_page(slug.clone(), false);
+                        cx.notify();
+                    })),
+                ).children(self.wiki_split_button(page, cx)),
+            );
+        }
         box_div
     }
 
@@ -4375,13 +4413,20 @@ impl RepositoryView {
 
     pub(crate) fn render_confirm_wiki_batch_dialog(
         &self,
-        count: usize,
-        stale_only: bool,
+        tab: RepoTabId,
+        revision: WikiRevision,
+        targets: Vec<(String, bool)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let count = targets.len();
         let desc = khaslana::ui_i18n::format(
             messages::DIALOG_BATCH_DESC,
-            &[("count", &count.to_string())],
+            &[
+                ("count", &count.to_string()),
+                ("rounds", &self.wiki_ai_preferences.page.max_rounds.to_string()),
+                ("calls", &self.wiki_ai_preferences.page.max_calls.to_string()),
+                ("chars", &self.wiki_ai_preferences.page.max_total_result_chars.to_string()),
+            ],
         );
         self.dialog_panel(khaslana::ui_i18n::text(messages::DIALOG_BATCH_TITLE), cx)
             .child(
@@ -4416,51 +4461,7 @@ impl RepositoryView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.close_dialog();
-                            this.wiki_start_batch_queue(stale_only);
-                            cx.notify();
-                        })),
-                    ),
-            )
-    }
-
-    pub(crate) fn render_confirm_wiki_replan_dialog(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        self.dialog_panel(khaslana::ui_i18n::text(messages::DIALOG_REPLAN_TITLE), cx)
-            .child(
-                div()
-                    .text_size(px(ui_theme::TYPE_BODY))
-                    .line_height(px(20.0))
-                    .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                    .child(khaslana::ui_i18n::text(messages::DIALOG_REPLAN_DESC)),
-            )
-            .child(
-                dialog_actions()
-                    .child(
-                        settings_command_button(
-                            "wiki-replan-cancel",
-                            khaslana::ui_i18n::text(messages::DIALOG_CANCEL),
-                            SettingsButtonTone::Secondary,
-                            true,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_dialog();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        settings_command_button(
-                            "wiki-replan-confirm",
-                            khaslana::ui_i18n::text(messages::DIALOG_CONFIRM),
-                            SettingsButtonTone::Primary,
-                            true,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_dialog();
-                            this.wiki_start_outline_and_overview();
+                            this.wiki_start_batch_queue(tab, &revision, &targets);
                             cx.notify();
                         })),
                     ),
@@ -4506,59 +4507,44 @@ impl RepositoryView {
             )
     }
 
-    pub(crate) fn render_confirm_wiki_symbol_dive_dialog(
-        &self,
-        symbol_name: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let desc = khaslana::ui_i18n::format(
-            messages::DIALOG_AUTHORIZE_SYMBOL_DESC,
-            &[("symbol", symbol_name)],
-        );
-        self.dialog_panel(
-            khaslana::ui_i18n::text(messages::DIALOG_AUTHORIZE_SYMBOL_TITLE),
-            cx,
-        )
-        .child(
-            div()
-                .text_size(px(ui_theme::TYPE_BODY))
-                .line_height(px(20.0))
-                .text_color(rgb(ui_theme::CONTENT_SECONDARY))
-                .child(desc),
-        )
-        .child(
-            dialog_actions()
-                .child(
-                    settings_command_button(
-                        "wiki-sym-auth-cancel",
-                        khaslana::ui_i18n::text(messages::DIALOG_CANCEL),
-                        SettingsButtonTone::Secondary,
-                        true,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_dialog();
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    settings_command_button(
-                        "wiki-sym-auth-confirm",
-                        khaslana::ui_i18n::text(messages::DIALOG_CONFIRM),
-                        SettingsButtonTone::Primary,
-                        true,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_dialog();
-                        if let Some(lens) = this.wiki.symbol_lens.clone() {
-                            this.wiki_start_symbol_ai_dive(lens);
-                        }
-                        cx.notify();
-                    })),
-                ),
-        )
+
+}
+
+fn wiki_kbd_cap(keys: &'static str) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgb(ui_theme::WIKI_KBD_BORDER))
+        .bg(rgb(ui_theme::WIKI_KBD_BG))
+        .font_family("Consolas")
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(ui_theme::CONTENT_TERTIARY))
+        .child(keys)
+}
+
+/// 根据工具查询摘要关键词映射 Cursor 风格微型动作胶囊（读取 / 检索 / 符号 / 结构 / 查证）。
+pub(in crate::wiki_view) fn classify_query_stage(query: &str) -> (khaslana::ui_i18n::UiMessage, u32, u32) {
+    let lower = query.to_ascii_lowercase();
+    if lower.contains("read_lines") || lower.contains("read_file") || lower.contains("context") {
+        (messages::STAGE_ACTION_READ, ui_theme::WIKI_STAGE_READ_BG, ui_theme::WIKI_STAGE_READ_FG)
+    } else if lower.contains("search_code") || lower.contains("search_text") || lower.contains("grep") || lower.contains("search_document") || lower.contains("query_") {
+        (messages::STAGE_ACTION_GREP, ui_theme::WIKI_STAGE_GREP_BG, ui_theme::WIKI_STAGE_GREP_FG)
+    } else if lower.contains("symbol") || lower.contains("trace_path") || lower.contains("find_references") {
+        (messages::STAGE_ACTION_SYMBOL, ui_theme::WIKI_STAGE_EDIT_BG, ui_theme::WIKI_STAGE_EDIT_FG)
+    } else if lower.contains("file_tree") || lower.contains("search_files") || lower.contains("coverage") {
+        (messages::STAGE_ACTION_TREE, ui_theme::WIKI_STAGE_THINKING_BG, ui_theme::WIKI_STAGE_THINKING_FG)
+    } else {
+        (messages::STAGE_ACTION_TOOL, ui_theme::SURFACE_SUNKEN, ui_theme::CONTENT_SECONDARY)
     }
+}
+
+fn wiki_body_notice(message: khaslana::ui_i18n::UiMessage) -> gpui::Div {
+    wiki_banner(ui_theme::PRIMARY_SUBTLE, ui_theme::PRIMARY, ui_theme::PRIMARY,
+        khaslana::ui_i18n::text(message).to_string())
 }
 
 fn wiki_banner(bg: u32, border: u32, fg: u32, text: String) -> gpui::Div {
@@ -4730,39 +4716,28 @@ fn short_symbol_label(label: &str) -> &'static str {
 /// 左栏 `uniform_list` 虚拟化列表行模型。
 #[derive(Clone, Debug)]
 enum WikiLeftVirtualRow {
-    ClusterPreview {
-        id: String,
-        name: String,
-        file_count: usize,
-        symbol_count: usize,
-    },
-    OutlinePage {
-        slug: String,
-        title: String,
-        indented: bool,
-        selected: bool,
-        badge_text: &'static str,
-        badge_bg: u32,
-        badge_fg: u32,
-    },
-    SymbolFileHeader {
-        file_path: String,
-        symbol_count: usize,
-        collapsed: bool,
-    },
-    SymbolLeaf {
-        qualified_name: String,
-        name: String,
-        label: String,
-        has_ai_note: bool,
-    },
+    Knowledge(knowledge::KnowledgeRow),
+    Project(project::Row),
 }
 
-/// 文档流内联加载提示卡（支持可选 `(done, total)` 建库进度条，替代绝对定位避免飞出滚动容器）。
+/// 文档流内联加载提示卡（支持确定态进度条与无确定总数时的流动进度条，避免界面像卡死一样静止）。
 fn wiki_inline_loading_card(
     message: impl Into<gpui::SharedString>,
     progress: Option<(usize, usize)>,
+    phase: u64,
 ) -> gpui::Div {
+    let bar = if let Some((done, total)) = progress {
+        linear_progress_bar(done.min(total.max(1)), total.max(1))
+    } else {
+        div()
+            .relative()
+            .h(px(3.0))
+            .w_full()
+            .rounded(px(ui_theme::RADIUS_XS))
+            .overflow_hidden()
+            .child(crate::bottom_progress_bar(phase))
+            .into_any_element()
+    };
     div()
         .flex()
         .flex_col()
@@ -4791,9 +4766,7 @@ fn wiki_inline_loading_card(
                 )
                 .child(div().min_w(px(0.0)).truncate().child(message.into())),
         )
-        .when_some(progress, |this, (done, total)| {
-            this.child(linear_progress_bar(done.min(total.max(1)), total.max(1)))
-        })
+        .child(bar)
 }
 
 

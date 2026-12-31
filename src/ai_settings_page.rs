@@ -8,7 +8,7 @@
 
 use khaslana::ui_i18n::{text, format as message, encode, resolve};
 #[path = "ai_settings_ui_resources.rs"]
-mod messages;
+pub(crate) mod messages;
 
 use gpui::{Context, Div, FontWeight, IntoElement, Window, div, prelude::*, px};
 use gpui_kit::assets::IconName;
@@ -17,6 +17,7 @@ use gpui_kit::component::{
     Icon, Size, Sizable, h_flex, v_flex,
 };
 pub(crate) mod state;
+pub(crate) mod wiki;
 
 #[cfg(test)]
 #[path = "tests/ai_settings_page.rs"]
@@ -29,6 +30,17 @@ use crate::{DialogState, FieldId, RepositoryView, ScrollbarMode,
 
 /// AI 页内容区的滚动 id。与其它页面的滚动容器同名空间隔离。
 const AI_SETTINGS_PAGE_SCROLL_ID: &str = "ai-settings-page-scroll";
+
+fn tab_navigation_target(index: usize, count: usize, key: &str) -> Option<usize> {
+    if index >= count { return None; }
+    Some(match key {
+        "left" => (index + count - 1) % count,
+        "right" => (index + 1) % count,
+        "home" => 0,
+        "end" => count - 1,
+        _ => return None,
+    })
+}
 
 /// 开关与运行环境使用无底色图标。
 fn card_icon(icon: IconName) -> impl IntoElement {
@@ -150,8 +162,9 @@ impl RepositoryView {
     /// 页头、页签和保存栏固定；只有页签主体滚动。
     fn render_ai_settings_body(&self, window: &Window, compact: bool,
         cx: &mut Context<Self>) -> impl IntoElement {
-        let handle = self.scroll_handle(AI_SETTINGS_PAGE_SCROLL_ID);
-        let content = div().id(AI_SETTINGS_PAGE_SCROLL_ID).size_full()
+        let scroll_id = AI_SETTINGS_PAGE_SCROLL_ID;
+        let handle = self.scroll_handle(scroll_id);
+        let content = div().id(scroll_id).size_full()
             .overflow_y_scroll().track_scroll(&handle)
             .child(v_flex().w_full().min_w(px(0.0)).px(px(8.0)).py_2()
                 // 页面解锁跟「表单开关值」（编辑会话所见即所得）：拨动开关立即
@@ -175,7 +188,7 @@ impl RepositoryView {
                 .child(self.render_ai_page_tabs(cx)))
             // 有界外层直接包滚动 helper，内容 div 不设置 flex_1 / min_h。
             .child(v_flex().flex_1().min_h(px(0.0)).w_full().overflow_hidden()
-                .child(scrollable_frame_when(AI_SETTINGS_PAGE_SCROLL_ID, ScrollbarMode::Vertical,
+                .child(scrollable_frame_when(scroll_id, ScrollbarMode::Vertical,
                     content.into_any_element(), handle, true, cx)))
             .child(self.render_ai_save_bar(cx))
     }
@@ -220,43 +233,46 @@ impl RepositoryView {
     }
 
     fn render_ai_page_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity();
-        // Kit 0.6.4 的 Tab 会覆盖调用方的底色、圆角与边框，无法表现稿中的
-        // 淡色选中块。这里复用 Kit Button，补齐页签方向键与焦点切换。
-        h_flex().id("ai-settings-tabs").w_full().flex_wrap().gap_1()
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if !this.ai_enabled_form { return; }
-                let current = this.ai_extensions.tab.index();
-                let index = match event.keystroke.key.as_str() {
-                    "left" => (current + 3) % 4,
-                    "right" => (current + 1) % 4,
-                    "home" => 0,
-                    "end" => 3,
-                    _ => return,
-                };
-                this.select_ai_settings_tab(AiSettingsTab::from_index(index));
-                let focus = window.use_keyed_state(format!("ai-settings-tab-{index}"), cx,
-                    |_, cx| cx.focus_handle()).read(cx).clone();
-                focus.focus(window, cx);
-                cx.stop_propagation();
-                cx.notify();
+        let tabs = AiSettingsTab::ALL.map(|tab| (tab, match tab {
+            AiSettingsTab::Connection => text(messages::CONNECTION),
+            AiSettingsTab::Skill => "Skill",
+            AiSettingsTab::Mcp => "MCP",
+            AiSettingsTab::Runtime => text(messages::RUNTIME),
+        }));
+        self.settings_page_tabs("ai-settings-tab", tabs, self.ai_extensions.tab,
+            self.ai_enabled_form, Self::select_ai_settings_tab, cx)
+    }
+
+    // Kit 0.6.4 的 Tab 覆盖底色、圆角与边框。两个设置分类共用淡色按钮和键盘语义，
+    // 页签顺序、当前选择与回调仍由各自的页面提供。
+    fn settings_page_tabs<T: Copy + Eq + 'static, const N: usize>(&self, id: &'static str,
+        tabs: [(T, &'static str); N], current: T, enabled: bool, select: fn(&mut Self, T),
+        cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().id(format!("{id}s")).w_full().flex_wrap().gap_1()
+            .children(tabs.into_iter().enumerate().map(|(index, (tab, label))| {
+                let selected = current == tab;
+                settings_command_button(format!("{id}-{index}"), label,
+                    if selected { SettingsButtonTone::SelectedTab } else { SettingsButtonTone::Quiet }, enabled, cx)
+                    .accessibility_label(message(messages::TAB_LABEL, &[("label", label)])).toggled(selected)
+                    .h(px(36.0)).min_w(px(0.0))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if !enabled { return; }
+                        let Some(next) = tab_navigation_target(index, N, &event.keystroke.key) else { return };
+                        // Kit 按钮是连续的 Tab 停靠点。按实际焦点移动，不能在事件阶段创建渲染状态。
+                        for _ in index..next { window.focus_next(cx); }
+                        for _ in next..index { window.focus_prev(cx); }
+                        select(this, tabs[next].0);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !selected && this.kit_field_focused(window, cx) {
+                            window.focus(&this.settings_center_focus, cx);
+                        }
+                        select(this, tab);
+                        cx.notify();
+                    }))
             }))
-            .children([text(messages::CONNECTION), "Skill", "MCP", text(messages::RUNTIME)].into_iter().enumerate()
-                .map(|(index, label)| {
-                    let selected = self.ai_extensions.tab.index() == index;
-                    let view = view.clone();
-                    settings_command_button(format!("ai-settings-tab-{index}"), label,
-                        if selected { SettingsButtonTone::SelectedTab } else { SettingsButtonTone::Quiet },
-                        self.ai_enabled_form, cx)
-                        .accessibility_label(message(messages::TAB_LABEL, &[("label", label)])).toggled(selected)
-                        .h(px(36.0)).min_w(px(0.0))
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.select_ai_settings_tab(AiSettingsTab::from_index(index));
-                                cx.notify();
-                            });
-                        })
-                }))
     }
 
     fn render_ai_locked_content(&self, cx: &mut Context<Self>) -> Div {

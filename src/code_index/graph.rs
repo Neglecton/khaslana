@@ -14,7 +14,7 @@ use super::LangId;
 pub type NodeId = u32;
 
 /// 节点标签。字符串值与参考项目的 label 集合保持一致。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NodeLabel {
     Project,
     Branch,
@@ -282,14 +282,6 @@ impl GraphBuffer {
         before - self.nodes.len()
     }
 
-    pub(super) fn remove_call_edges_for(&mut self, paths: Option<&HashSet<String>>) {
-        let nodes = &self.nodes;
-        let keep = |source: NodeId, kind: EdgeType| kind != EdgeType::Calls
-            || paths.is_some_and(|paths| !paths.contains(nodes[source as usize].file_path.as_ref()));
-        self.edges.retain(|edge| keep(edge.source, edge.etype));
-        self.edge_keys.retain(|(source, _, kind)| keep(*source, *kind));
-    }
-
     /// 清扫孤儿 Module 节点：没有任何 IMPORTS 入边的 Module（删除导入语句后
     /// 残留的幽灵模块；Module 的 file_path 为空串，purge_files 清不到它们）。
     /// 返回被删节点数。
@@ -305,26 +297,6 @@ impl GraphBuffer {
             .retain(|n| n.label != NodeLabel::Module || imported.contains(&n.id));
         self.rebuild_after_removal();
         before - self.nodes.len()
-    }
-
-    /// 工作区图只保留当前分支与仍包含已发现文件的目录链。
-    pub(super) fn prune_stale_structure(&mut self, project: &str, branch: &str) {
-        let mut dirs = HashSet::new();
-        for node in self.nodes.iter().filter(|node| node.label == NodeLabel::File) {
-            let mut path = node.file_path.as_ref();
-            while let Some((parent, _)) = path.rsplit_once('/') {
-                if !dirs.insert(parent) { break; }
-                path = parent;
-            }
-        }
-        let live: HashSet<_> = dirs.into_iter().map(|path| folder_qualified_name(project, path)).collect();
-        let branch_qn = format!("{project}.branch.{branch}");
-        self.nodes.retain(|node| match node.label {
-            NodeLabel::Folder => live.contains(node.qualified_name.as_ref()),
-            NodeLabel::Branch => node.qualified_name.as_ref() == branch_qn,
-            _ => true,
-        });
-        self.rebuild_after_removal();
     }
 
     /// 删除节点后重建索引：id 重排维持「id == nodes 下标」不变量，

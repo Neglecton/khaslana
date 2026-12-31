@@ -151,6 +151,9 @@ fn index_tools_and_lens_guard_roots_neighbors_call_sites_members_and_outline_sym
             1
         );
     }
+    // 手工增边必须同步 edges、CALLS 计数，否则快照完整性校验会重建并丢弃夹具中的边。
+    conn.execute("UPDATE meta SET value=json_set(value, '$[2]', (SELECT count(*) FROM edges),
+        '$[3]', (SELECT count(*) FROM edges WHERE type='CALLS')) WHERE key='counts'", []).unwrap();
     drop(conn);
     let run = |block, name, args: Value| {
         tools(dir.path(), &oid, Some(&db), data.path(), block).dispatch_in(
@@ -174,6 +177,15 @@ fn index_tools_and_lens_guard_roots_neighbors_call_sites_members_and_outline_sym
     assert_eq!(safe["callees_total"], 1);
     assert_eq!(safe["callees"][0]["name"], "visible");
     assert_eq!(safe["callees"][0]["call_sites"]["lines"], json!([37]));
+    // get_symbol_detail 补回 1 跳上下游调用后，同样必须严格过滤敏感邻居与敏感调用点。
+    let safe_detail = run(true, "get_symbol_detail", json!({"name":"entry"})).unwrap();
+    for forbidden in ["hiddenmarker", ".env.hidden", "private.pem", "nested"] {
+        assert!(!safe_detail.contains(forbidden), "{safe_detail}");
+    }
+    let safe_detail: Value = serde_json::from_str(&safe_detail).unwrap();
+    assert_eq!(safe_detail["callers_total"], 0);
+    assert_eq!(safe_detail["callees_total"], 1);
+    assert_eq!(safe_detail["callees"][0]["name"], "visible");
     for (tool, args) in [
         ("get_symbol_detail", json!({"name":"hiddenmarker"})),
         (
@@ -449,6 +461,96 @@ fn sparse_cluster_merges_preserve_ties_and_reassign_neighbors() {
 }
 
 #[test]
+fn parent_generation_skips_downstream_evidence_and_still_verifies_source_citations() {
+    use crate::ai::agent_loop::wiki_runtime::{answer, mock};
+    use crate::wiki::agent::{WikiGenerationOptions, generate_wiki_page_with_options};
+    use crate::wiki::{WIKI_PROMPT_VERSION, WikiPageKind};
+
+    let (dir, repo, service) = init_repo();
+    let data = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "src/shared.rs", "pub fn entry() { export_impl(); }\npub fn export_impl() {}\n");
+    let oid = commit_all(&repo, "chapter").to_string();
+    let db = commit_index_path(data.path(), dir.path(), &oid).unwrap();
+    let cancelled = AtomicBool::new(false);
+    assert!(ensure_commit_index(dir.path(), &oid, &db, &cancelled).unwrap());
+    let graph = build_directory_fallback_graph(&repo, &oid, None).unwrap();
+    let page = super::sample_page("wiki", WikiPageKind::Module, &oid, &["src/shared.rs"]);
+    let unrelated = super::sample_page("unmounted-page", WikiPageKind::Module, &oid, &[]);
+    let tree = crate::wiki::downstream::build_page_downstream_summary(&db, &page, &graph);
+    assert!(tree.formatted_markdown.contains("export_impl"));
+    let mut options = WikiGenerationOptions::default();
+    options.chapter.is_parent = true;
+    options.chapter.children.push(("export".into(), "Export topic".into()));
+    let (client, server) = mock(vec![answer("[Entry](klado-src://src/shared.rs#L1) to [Export](klado-wiki://export)")]);
+    let generated = generate_wiki_page_with_options(&options, dir.path(), &oid, Some(&db), Some(data.path()),
+        &page, &[], &[unrelated], &graph, "", None, &service, &client, "mock",
+        TaskLanguages { system: Language::En, output: Language::En }, &cancelled, |_| {}).unwrap().unwrap();
+    let sent = server.join().unwrap();
+    let request = sent[0]["messages"].to_string();
+    assert!(request.contains("Parent chapter") && request.contains("klado-wiki://export"));
+    for excluded in ["unmounted-page", "export_impl", "Downstream Call Tree"] {
+        assert!(!request.contains(excluded), "{excluded}");
+    }
+    assert_eq!(generated.page.prompt_version, WIKI_PROMPT_VERSION);
+    assert_eq!(generated.page.verified_citations.len(), 1);
+    assert!(generated.page.markdown.contains("klado-wiki://export"));
+    assert_eq!(options.policy.evidence(), vec![("src/shared.rs".to_string(), 1, 1)]);
+}
+
+#[test]
+fn restricted_or_incompatible_chapters_keep_the_role_without_replaying_old_page_data() {
+    use crate::ai::agent_loop::wiki_runtime::{answer, mock};
+    use crate::wiki::access::WikiAccessPolicy;
+    use crate::wiki::agent::{WikiGenerationOptions, generate_wiki_page_with_options};
+    use crate::wiki::{WikiDepKind, WikiPageDep, WikiPageKind};
+    use std::sync::Arc;
+
+    let (dir, repo, service) = init_repo();
+    write_file(dir.path(), "web/main.rs", "fn old_implementation() {}\n");
+    let base = commit_all(&repo, "old").to_string();
+    write_file(dir.path(), "web/main.rs", "fn entry() {}\n");
+    let oid = commit_all(&repo, "new").to_string();
+    let mut graph = build_directory_fallback_graph(&repo, &oid, None).unwrap();
+    let mut page = super::sample_page("wiki", WikiPageKind::Module, &base, &["web/main.rs"]);
+    page.summary = "LEGACY_SUMMARY".into();
+    page.focus_symbols.push("LEGACY_SYMBOL".into());
+    page.markdown = "LEGACY_BODY".into();
+    page.cluster_ids = vec![graph.clusters[0].id.clone()];
+    graph.clusters[0].coverage_note = "LEGACY_SKELETON".into();
+    let other = super::sample_page("legacy-page", WikiPageKind::Module, &base, &[]);
+    let dep = WikiPageDep {
+        page_slug: page.slug.clone(), dep_kind: WikiDepKind::CitedFile, dep_key: "keys/private.pem".into(),
+        file_path: "keys/private.pem".into(), start_line: 1, end_line: 1, blob_oid: String::new(),
+    };
+    for restricted in [true, false] {
+        for is_parent in [true, false] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut options = WikiGenerationOptions::default();
+            let deps = if restricted {
+                options.policy = WikiAccessPolicy::new(vec!["web".into()], cancelled.clone());
+                &[][..]
+            } else { std::slice::from_ref(&dep) };
+            options.chapter.is_parent = is_parent;
+            options.chapter.parent = Some(("old-parent".into(), "LEGACY_PARENT".into()));
+            options.chapter.siblings.push(("old-peer".into(), "LEGACY_PEER".into()));
+            options.chapter.children.push(("old-child".into(), "LEGACY_CHILD".into()));
+            let (client, server) = mock(vec![answer("[Entry](klado-src://web/main.rs#L1)")]);
+            let result = generate_wiki_page_with_options(&options, dir.path(), &oid, None, None, &page, deps,
+                std::slice::from_ref(&other), &graph, "LEGACY_GLOSSARY", Some(&base), &service, &client, "mock",
+                TaskLanguages { system: Language::ZhCn, output: Language::En }, &cancelled, |_| {}).unwrap().unwrap();
+            assert_eq!(result.page.verified_citations.len(), 1);
+            let sent = server.join().unwrap();
+            let request = sent[0]["messages"].to_string();
+            assert!(request.contains(if is_parent { "父页只写整体机制" } else { "叶子页深入解释本功能" }));
+            assert!(request.contains("web/main.rs"));
+            for excluded in ["LEGACY_", "legacy-page", "private.pem", "old_implementation", "klado-wiki://old-"] {
+                assert!(!request.contains(excluded), "{excluded}");
+            }
+        }
+    }
+}
+
+#[test]
 fn cancel_during_glossary_discards_an_already_generated_overview() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -511,7 +613,7 @@ fn cancel_during_glossary_discards_an_already_generated_overview() {
                 reader.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 if index == 0 {
-                    assert_eq!(request["tools"].as_array().unwrap().len(), 3);
+                    assert_eq!(request["tools"].as_array().unwrap().len(), 9);
                 } else {
                     assert!(request["tools"].is_null());
                     cancelled.store(true, Ordering::Release);

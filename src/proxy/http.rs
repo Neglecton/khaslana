@@ -30,6 +30,18 @@ impl AgentBuilder {
             None => config.proxy(None).build().new_agent(),
         }
     }
+
+    /// 需主动中止阻塞读写的请求在直连时也由隧道连接器接管，沿用已选线路和目标 TLS。
+    pub(crate) fn build_watched(
+        self, idle: Duration, stopped: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ureq::Agent {
+        let (proxy, marker) = self.route.unzip();
+        // ureq 3.4 在读响应体时仍检查 recv_response 的截止时间。首包和后续读写统一由
+        // 套接字空闲上限兜底，跨多次读写的有效进展由 stopped 检查，避免截断正常长流。
+        let config = ureq::Agent::config_builder().max_redirects(0).proxy(marker)
+            .timeout_connect(Some(idle.min(Duration::from_secs(30)))).build();
+        connector::tunnel_agent(proxy, config, Some(Arc::new(stopped)), Some(idle), true)
+    }
 }
 
 pub type HttpResponse = Response<ureq::Body>;

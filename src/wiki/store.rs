@@ -25,7 +25,11 @@ use super::{
 };
 
 /// 当前 Wiki SQLite schema 版本号（存在 `PRAGMA user_version`）。
-pub const WIKI_SCHEMA_VERSION: u32 = 2;
+pub const WIKI_SCHEMA_VERSION: u32 = 3;
+
+mod schema;
+mod publication;
+mod evidence;
 
 /// Wiki 章节全文搜索命中结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +60,7 @@ fn map_file_err(err: std::io::Error) -> crate::types::GitError {
 }
 
 /// 限定数据根下的目录和文件类型，包括 Windows 目录联接。不存在与无法检查必须分开处理。
-fn check_entry(path: &Path, directory: bool) -> Result<bool> {
+pub(super) fn check_entry(path: &Path, directory: bool) -> Result<bool> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -129,7 +133,10 @@ pub fn acquire_wiki_process_lock(db_path: &Path) -> Result<File> {
 pub struct WikiStore {
     conn: Connection,
     db_path: PathBuf,
+    repo_path: PathBuf,
     expected_repo_key_path: String,
+    observed_version: std::cell::Cell<u64>,
+    expected_index: Option<(PathBuf, String)>,
 }
 
 impl WikiStore {
@@ -179,9 +186,7 @@ impl WikiStore {
                 )
             })?;
 
-        // 连接级强约束：WAL + 外键级联 + 10 秒忙等待。
-        conn.pragma_update(None, "journal_mode", "WAL").ok();
-        conn.pragma_update(None, "synchronous", "NORMAL").ok();
+        // 先检查格式和身份，再变更持久日志模式，避免触碰未知版本。
         conn.pragma_update(None, "foreign_keys", "ON").map_err(|err| {
             wiki_error(
                 domain_ui_resources::WIKI_DB_OPEN_FAILED,
@@ -193,10 +198,16 @@ impl WikiStore {
         let store = Self {
             conn,
             db_path: db_path.to_path_buf(),
+            repo_path: repo_path.to_path_buf(),
             expected_repo_key_path: normalize_repo_path_key(repo_path),
+            observed_version: std::cell::Cell::new(0),
+            expected_index: None,
         };
         store.ensure_schema(repo_path)?;
         verify_repo_identity(&store.conn, &store.expected_repo_key_path, false)?;
+        store.conn.pragma_update(None, "journal_mode", "WAL").map_err(map_db_err)?;
+        store.conn.pragma_update(None, "synchronous", "NORMAL").map_err(map_db_err)?;
+        store.observed_version.set(store.data_version()?);
         Ok(store)
     }
 
@@ -211,140 +222,6 @@ impl WikiStore {
                 row.get::<_, i64>(0).map(|version| version as u64)
             })
             .map_err(map_db_err)
-    }
-
-    /// 只在首次创建或升级时进入写事务，等待并行迁移完成后再检查一次版本。
-    fn ensure_schema(&self, repo_path: &Path) -> Result<()> {
-        if schema_version(&self.conn)? >= WIKI_SCHEMA_VERSION {
-            return Ok(());
-        }
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
-            .map_err(map_db_err)?;
-        let version = schema_version(&tx)?;
-        if version >= WIKI_SCHEMA_VERSION {
-            return tx.commit().map_err(map_db_err);
-        }
-        if version == 0 {
-            tx.execute_batch(
-                r#"
-                    CREATE TABLE IF NOT EXISTS wiki_state (
-                        id                 INTEGER PRIMARY KEY CHECK (id = 1),
-                        repo_path          TEXT NOT NULL,
-                        branch_name        TEXT NOT NULL,
-                        outline_commit_oid TEXT NOT NULL,
-                        language           TEXT NOT NULL,
-                        ai_authorized      INTEGER NOT NULL DEFAULT 0,
-                        model              TEXT NOT NULL DEFAULT '',
-                        glossary_summary   TEXT NOT NULL DEFAULT '',
-                        cluster_json       TEXT NOT NULL DEFAULT '{}',
-                        outline_json       TEXT NOT NULL DEFAULT '{}',
-                        updated_at_millis  INTEGER NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS wiki_pages (
-                        slug                    TEXT PRIMARY KEY,
-                        parent_slug             TEXT,
-                        order_index             INTEGER NOT NULL,
-                        title                   TEXT NOT NULL,
-                        kind                    TEXT NOT NULL,
-                        summary                 TEXT NOT NULL DEFAULT '',
-                        cluster_ids_json        TEXT NOT NULL DEFAULT '[]',
-                        owned_files_json        TEXT NOT NULL DEFAULT '[]',
-                        focus_symbols_json      TEXT NOT NULL DEFAULT '[]',
-                        status                  TEXT NOT NULL,
-                        base_commit_oid         TEXT NOT NULL DEFAULT '',
-                        language                TEXT NOT NULL DEFAULT '',
-                        model                   TEXT NOT NULL DEFAULT '',
-                        prompt_version          INTEGER NOT NULL DEFAULT 1,
-                        markdown                TEXT NOT NULL DEFAULT '',
-                        verified_citations_json TEXT NOT NULL DEFAULT '[]',
-                        invalid_citations_json  TEXT NOT NULL DEFAULT '[]',
-                        error_message           TEXT NOT NULL DEFAULT '',
-                        generated_at_millis     INTEGER NOT NULL DEFAULT 0,
-                        updated_at_millis       INTEGER NOT NULL
-                    );
-
-                    CREATE TABLE IF NOT EXISTS wiki_page_deps (
-                        page_slug  TEXT NOT NULL REFERENCES wiki_pages(slug) ON DELETE CASCADE,
-                        dep_kind   TEXT NOT NULL,
-                        dep_key    TEXT NOT NULL,
-                        file_path  TEXT NOT NULL DEFAULT '',
-                        start_line INTEGER NOT NULL DEFAULT 0,
-                        end_line   INTEGER NOT NULL DEFAULT 0,
-                        blob_oid   TEXT NOT NULL DEFAULT '',
-                        PRIMARY KEY (page_slug, dep_kind, dep_key, start_line, end_line)
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_wiki_deps_lookup
-                        ON wiki_page_deps (dep_kind, dep_key);
-                    CREATE INDEX IF NOT EXISTS idx_wiki_deps_file
-                        ON wiki_page_deps (file_path);
-
-                    CREATE TABLE IF NOT EXISTS wiki_symbol_notes (
-                        qualified_name          TEXT PRIMARY KEY,
-                        symbol_name             TEXT NOT NULL,
-                        symbol_kind             TEXT NOT NULL,
-                        file_path               TEXT NOT NULL,
-                        start_line              INTEGER NOT NULL DEFAULT 0,
-                        end_line                INTEGER NOT NULL DEFAULT 0,
-                        blob_oid                TEXT NOT NULL DEFAULT '',
-                        module_slug             TEXT NOT NULL DEFAULT '',
-                        base_commit_oid         TEXT NOT NULL DEFAULT '',
-                        language                TEXT NOT NULL DEFAULT '',
-                        model                   TEXT NOT NULL DEFAULT '',
-                        prompt_version          INTEGER NOT NULL DEFAULT 1,
-                        status                  TEXT NOT NULL,
-                        markdown                TEXT NOT NULL DEFAULT '',
-                        verified_citations_json TEXT NOT NULL DEFAULT '[]',
-                        invalid_citations_json  TEXT NOT NULL DEFAULT '[]',
-                        error_message           TEXT NOT NULL DEFAULT '',
-                        generated_at_millis     INTEGER NOT NULL DEFAULT 0,
-                        updated_at_millis       INTEGER NOT NULL
-                    );
-
-                    CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
-                        slug UNINDEXED,
-                        title,
-                        summary,
-                        markdown,
-                        tokenize='unicode61 remove_diacritics 2'
-                    );
-                "#,
-            )
-            .map_err(map_db_err)?;
-        }
-
-        // 旧版首次生成符号笔记可能没有写入 wiki_state。只绑定已核对的仓库，不补写 AI 授权。
-        if !verify_repo_identity(&tx, &self.expected_repo_key_path, false)? {
-            verify_unbound_data(&tx, repo_path)?;
-        }
-        tx.execute_batch(
-            "CREATE TABLE wiki_meta (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                repo_path TEXT NOT NULL,
-                data_version INTEGER NOT NULL
-             );",
-        )
-        .map_err(map_db_err)?;
-        // 重建同路径数据库时避免复用旧版本，保留整数高位供后续递增。
-        tx.execute(
-            "INSERT INTO wiki_meta (id, repo_path, data_version)
-             VALUES (1, ?1, 1 + (random() & 0x3fffffffffffffff))",
-            params![self.expected_repo_key_path],
-        )
-        .map_err(map_db_err)?;
-        // PRAGMA data_version 只能在同一连接内比较。持久触发器也覆盖旧写者、级联删除和自愈。
-        for table in ["wiki_state", "wiki_pages", "wiki_page_deps", "wiki_symbol_notes"] {
-            for action in ["INSERT", "UPDATE", "DELETE"] {
-                tx.execute_batch(&format!(
-                    "CREATE TRIGGER {table}_version_{action} AFTER {action} ON {table}
-                     BEGIN UPDATE wiki_meta SET data_version = data_version + 1 WHERE id = 1; END;"
-                ))
-                .map_err(map_db_err)?;
-            }
-        }
-        tx.pragma_update(None, "user_version", WIKI_SCHEMA_VERSION).map_err(map_db_err)?;
-        tx.commit().map_err(map_db_err)
     }
 
     /// 读取当前仓库的 `wiki_state`。
@@ -376,16 +253,15 @@ impl WikiStore {
 
     /// 写入或更新 `wiki_state`（单行 UPSERT）。
     pub fn save_state(&self, state: &WikiStateRecord) -> Result<()> {
-        let tx = self.conn.unchecked_transaction().map_err(map_db_err)?;
+        let tx = self.begin_write()?;
         Self::write_state(&tx, &self.expected_repo_key_path, state)?;
-        tx.commit().map_err(map_db_err)
+        self.commit_write(tx)
     }
 
     fn write_state(conn: &Connection, expected: &str, state: &WikiStateRecord) -> Result<()> {
         if normalize_repo_path_key(Path::new(&state.repo_path)) != expected {
             return Err(identity_error());
         }
-        verify_repo_identity(conn, expected, false)?;
         conn
             .execute(
                 "INSERT INTO wiki_state (
@@ -434,10 +310,10 @@ impl WikiStore {
             return Ok(0);
         };
         let now = now_unix_millis() as i64;
-        let tx = self.conn.transaction().map_err(map_db_err)?;
+        let tx = self.begin_write()?;
         let pages_ready = tx
             .execute(
-                "UPDATE wiki_pages
+                "UPDATE wiki_documents
                  SET status = 'ready', updated_at_millis = ?1
                  WHERE status = 'generating' AND trim(markdown) != ''",
                 params![now],
@@ -445,7 +321,7 @@ impl WikiStore {
             .map_err(map_db_err)?;
         let pages_pending = tx
             .execute(
-                "UPDATE wiki_pages
+                "UPDATE wiki_documents
                  SET status = 'pending', updated_at_millis = ?1
                  WHERE status = 'generating' AND trim(markdown) = ''",
                 params![now],
@@ -467,111 +343,8 @@ impl WikiStore {
                 params![now],
             )
             .map_err(map_db_err)?;
-        tx.commit().map_err(map_db_err)?;
+        self.commit_write(tx)?;
         Ok(pages_ready + pages_pending + sym_ready + sym_failed)
-    }
-
-    /// 重新规划大纲时，在单事务内替换全部 `wiki_pages`、初始 `owned_file` 依赖及 FTS5 索引。
-    pub fn replace_outline_pages(
-        &mut self,
-        state: &WikiStateRecord,
-        pages: &[WikiPageRecord],
-        initial_deps: &[WikiPageDep],
-    ) -> Result<()> {
-        let tx = self.conn.transaction().map_err(map_db_err)?;
-        Self::write_state(&tx, &self.expected_repo_key_path, state)?;
-
-        // 外键 ON DELETE CASCADE 会同步清除旧 `wiki_page_deps`。
-        tx.execute("DELETE FROM wiki_pages", []).map_err(map_db_err)?;
-        tx.execute("DELETE FROM wiki_pages_fts", [])
-            .map_err(map_db_err)?;
-
-        for page in pages {
-            insert_page_row(&tx, page)?;
-            insert_page_fts(&tx, page)?;
-        }
-        for dep in initial_deps {
-            insert_dep_row(&tx, dep)?;
-        }
-
-        tx.commit().map_err(map_db_err)?;
-        Ok(())
-    }
-
-    /// 单事务保存页面生成结果（更新页面正文、引文、依赖倒排表与 FTS5 索引）。
-    pub fn save_page_result(&mut self, page: &WikiPageRecord, deps: &[WikiPageDep]) -> Result<()> {
-        let tx = self.conn.transaction().map_err(map_db_err)?;
-        tx.execute(
-            "INSERT INTO wiki_pages (
-                slug, parent_slug, order_index, title, kind, summary,
-                cluster_ids_json, owned_files_json, focus_symbols_json,
-                status, base_commit_oid, language, model, prompt_version,
-                markdown, verified_citations_json, invalid_citations_json,
-                error_message, generated_at_millis, updated_at_millis
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(slug) DO UPDATE SET
-                parent_slug = excluded.parent_slug,
-                order_index = excluded.order_index,
-                title = excluded.title,
-                kind = excluded.kind,
-                summary = excluded.summary,
-                cluster_ids_json = excluded.cluster_ids_json,
-                owned_files_json = excluded.owned_files_json,
-                focus_symbols_json = excluded.focus_symbols_json,
-                status = excluded.status,
-                base_commit_oid = excluded.base_commit_oid,
-                language = excluded.language,
-                model = excluded.model,
-                prompt_version = excluded.prompt_version,
-                markdown = excluded.markdown,
-                verified_citations_json = excluded.verified_citations_json,
-                invalid_citations_json = excluded.invalid_citations_json,
-                error_message = excluded.error_message,
-                generated_at_millis = excluded.generated_at_millis,
-                updated_at_millis = excluded.updated_at_millis",
-            params![
-                page.slug,
-                page.parent_slug,
-                page.order_index as i64,
-                page.title,
-                page.kind.as_str(),
-                page.summary,
-                serde_json::to_string(&page.cluster_ids).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&page.owned_files).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&page.focus_symbols).unwrap_or_else(|_| "[]".into()),
-                page.status.as_str(),
-                page.base_commit_oid,
-                page.language,
-                page.model,
-                i64::from(page.prompt_version),
-                page.markdown,
-                serde_json::to_string(&page.verified_citations).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&page.invalid_citations).unwrap_or_else(|_| "[]".into()),
-                page.error_message,
-                page.generated_at_millis as i64,
-                page.updated_at_millis as i64,
-            ],
-        )
-        .map_err(map_db_err)?;
-
-        tx.execute(
-            "DELETE FROM wiki_page_deps WHERE page_slug = ?1",
-            params![page.slug],
-        )
-        .map_err(map_db_err)?;
-        for dep in deps {
-            insert_dep_row(&tx, dep)?;
-        }
-
-        tx.execute(
-            "DELETE FROM wiki_pages_fts WHERE slug = ?1",
-            params![page.slug],
-        )
-        .map_err(map_db_err)?;
-        insert_page_fts(&tx, page)?;
-
-        tx.commit().map_err(map_db_err)?;
-        Ok(())
     }
 
     /// 仅更新页面状态与错误信息（保留已有正文与引文，便于重生成期间继续展示旧正文）。
@@ -581,9 +354,9 @@ impl WikiStore {
         status: WikiPageStatus,
         error_message: &str,
     ) -> Result<()> {
-        self.conn
-            .execute(
-                "UPDATE wiki_pages
+        let tx = self.begin_write()?;
+        tx.execute(
+                "UPDATE wiki_documents
                  SET status = ?1, error_message = ?2, updated_at_millis = ?3
                  WHERE slug = ?4",
                 params![
@@ -594,7 +367,7 @@ impl WikiStore {
                 ],
             )
             .map_err(map_db_err)?;
-        Ok(())
+        self.commit_write(tx)
     }
 
     /// 按顺序加载全部 Wiki 页面。
@@ -623,7 +396,7 @@ impl WikiStore {
                     serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_default();
                 let invalid_citations: Vec<InvalidCitation> =
                     serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_default();
-                Ok(WikiPageRecord {
+                let mut page = WikiPageRecord {
                     slug: row.get(0)?,
                     parent_slug: row.get(1)?,
                     order_index: row.get::<_, i64>(2)?.max(0) as usize,
@@ -644,7 +417,16 @@ impl WikiStore {
                     error_message: row.get(17)?,
                     generated_at_millis: row.get::<_, i64>(18)?.max(0) as u64,
                     updated_at_millis: row.get::<_, i64>(19)?.max(0) as u64,
-                })
+                };
+                // 老版本可能将上游的停机通知保存成 Ready。仅隔离内存中的异常正文，重写成功前不改用户库。
+                if super::agent::guard::provider_stop(&page.markdown) {
+                    page.markdown.clear();
+                    if page.status != WikiPageStatus::Generating { page.status = WikiPageStatus::Failed; }
+                    if page.error_message.is_empty() {
+                        page.error_message = crate::ui_i18n::encode(super::agent::guard::PROVIDER_STOP, &[]);
+                    }
+                }
+                Ok(page)
             })
             .map_err(map_db_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -689,53 +471,51 @@ impl WikiStore {
         qualified_name: &str,
         file_path: &str,
     ) -> Result<Option<String>> {
-        if !qualified_name.is_empty() {
-            let hit: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT d.page_slug
-                     FROM wiki_page_deps d
-                     JOIN wiki_pages p ON p.slug = d.page_slug
-                     WHERE d.dep_kind = 'cited_symbol' AND d.dep_key = ?1
-                     ORDER BY CASE WHEN p.kind = 'module' THEN 0 ELSE 1 END, p.order_index ASC
-                     LIMIT 1",
-                    params![qualified_name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(map_db_err)?;
-            if hit.is_some() {
-                return Ok(hit);
+        Ok(self.find_page_slugs_for_symbol_or_file(qualified_name, file_path)?.into_iter().next())
+    }
+
+    /// 精确符号、实际取证和文件归属依次降序；同页只返回一次，不把旧索引的关系当作已核实。
+    pub fn find_page_slugs_for_symbol_or_file(
+        &self, qualified_name: &str, file_path: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.slug, p.base_commit_oid, p.index_generation FROM wiki_dependencies d
+             JOIN wiki_documents p USING(page_id) LEFT JOIN wiki_nodes n USING(page_id)
+             WHERE (?1 != '' AND d.dep_kind = 'cited_symbol' AND d.dep_key = ?1 AND (?2 = '' OR d.file_path = ?2))
+                OR (?2 != '' AND d.file_path = ?2)
+             GROUP BY p.page_id
+             ORDER BY min(CASE WHEN d.dep_kind = 'cited_symbol' AND d.dep_key = ?1 THEN 0
+                           WHEN d.observed = 1 OR d.dep_kind != 'owned_file' THEN 1 ELSE 2 END),
+                      p.kind != 'module', n.position IS NULL, n.position, p.order_index, p.slug",
+        ).map_err(map_db_err)?;
+        let mut rows = stmt.query(params![qualified_name, file_path]).map_err(map_db_err)?;
+        let mut versions = HashMap::new();
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next().map_err(map_db_err)? {
+            let generation: String = row.get(2).map_err(map_db_err)?;
+            let commit: String = row.get(1).map_err(map_db_err)?;
+            if generation.is_empty() || self.generation_matches(&mut versions, &commit, &generation) {
+                hits.push(row.get(0).map_err(map_db_err)?);
             }
         }
-        if !file_path.is_empty() {
-            let hit: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT d.page_slug
-                     FROM wiki_page_deps d
-                     JOIN wiki_pages p ON p.slug = d.page_slug
-                     WHERE d.file_path = ?1
-                     ORDER BY CASE WHEN p.kind = 'module' THEN 0 ELSE 1 END,
-                              CASE WHEN d.dep_kind = 'owned_file' THEN 0 ELSE 1 END,
-                              p.order_index ASC
-                     LIMIT 1",
-                    params![file_path],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(map_db_err)?;
-            if hit.is_some() {
-                return Ok(hit);
-            }
-        }
-        Ok(None)
+        Ok(hits)
     }
 
     /// 保存或更新单符号 AI 深度解读缓存。
     pub fn save_symbol_note(&self, note: &WikiSymbolNoteRecord) -> Result<()> {
-        self.conn
-            .execute(
+        if !super::catalog::safe_path(&note.file_path) {
+            return Err(super::catalog::invalid_evidence());
+        }
+        self.check_generation()?;
+        let tx = self.begin_write()?;
+        if self.observed_version.get() != self.data_version()? {
+            return Err(super::workspace::workspace_changed());
+        }
+        let markdown = &note.markdown;
+        if note.status == WikiPageStatus::Ready && (markdown.trim().is_empty() || super::agent::guard::provider_stop(markdown)) {
+            return Err(super::catalog::invalid_evidence());
+        }
+        tx.execute(
                 "INSERT INTO wiki_symbol_notes (
                     qualified_name, symbol_name, symbol_kind, file_path,
                     start_line, end_line, blob_oid, module_slug,
@@ -743,7 +523,7 @@ impl WikiStore {
                     status, markdown, verified_citations_json, invalid_citations_json,
                     error_message, generated_at_millis, updated_at_millis
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                 ON CONFLICT(qualified_name) DO UPDATE SET
+                 ON CONFLICT(qualified_name, file_path, symbol_kind, start_line, end_line, blob_oid) DO UPDATE SET
                     symbol_name = excluded.symbol_name,
                     symbol_kind = excluded.symbol_kind,
                     file_path = excluded.file_path,
@@ -776,7 +556,7 @@ impl WikiStore {
                     note.model,
                     i64::from(note.prompt_version),
                     note.status.as_str(),
-                    note.markdown,
+                    markdown,
                     serde_json::to_string(&note.verified_citations).unwrap_or_else(|_| "[]".into()),
                     serde_json::to_string(&note.invalid_citations).unwrap_or_else(|_| "[]".into()),
                     note.error_message,
@@ -785,7 +565,8 @@ impl WikiStore {
                 ],
             )
             .map_err(map_db_err)?;
-        Ok(())
+        self.check_generation()?;
+        self.commit_write(tx)
     }
 
     /// 读取指定符号的 AI 深度解读缓存。
@@ -797,45 +578,52 @@ impl WikiStore {
                         base_commit_oid, language, model, prompt_version,
                         status, markdown, verified_citations_json, invalid_citations_json,
                         error_message, generated_at_millis, updated_at_millis
-                 FROM wiki_symbol_notes WHERE qualified_name = ?1",
+                 FROM wiki_symbol_notes WHERE qualified_name = ?1
+                   AND (SELECT count(*) FROM wiki_symbol_notes WHERE qualified_name = ?1) = 1",
                 params![qualified_name],
-                |row| {
-                    let verified_citations: Vec<VerifiedCitation> =
-                        serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default();
-                    let invalid_citations: Vec<InvalidCitation> =
-                        serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_default();
-                    Ok(WikiSymbolNoteRecord {
-                        qualified_name: row.get(0)?,
-                        symbol_name: row.get(1)?,
-                        symbol_kind: row.get(2)?,
-                        file_path: row.get(3)?,
-                        start_line: row.get::<_, i64>(4)?.max(0) as u32,
-                        end_line: row.get::<_, i64>(5)?.max(0) as u32,
-                        blob_oid: row.get(6)?,
-                        module_slug: row.get(7)?,
-                        base_commit_oid: row.get(8)?,
-                        language: row.get(9)?,
-                        model: row.get(10)?,
-                        prompt_version: row.get::<_, i64>(11)?.max(1) as u32,
-                        status: WikiPageStatus::from_str_lossy(&row.get::<_, String>(12)?),
-                        markdown: row.get(13)?,
-                        verified_citations,
-                        invalid_citations,
-                        error_message: row.get(16)?,
-                        generated_at_millis: row.get::<_, i64>(17)?.max(0) as u64,
-                        updated_at_millis: row.get::<_, i64>(18)?.max(0) as u64,
-                    })
-                },
+                read_symbol_note,
             )
             .optional()
             .map_err(map_db_err)
+    }
+
+    /// 先查定义位置和提交。同名笔记跨提交仅在目标文件的 Blob 也完全一致时复用。
+    pub fn load_symbol_note_for_definition(
+        &self, qualified_name: &str, file_path: &str, symbol_kind: &str,
+        start_line: u32, end_line: u32, commit: &str,
+    ) -> Result<Option<WikiSymbolNoteRecord>> {
+        if !super::catalog::safe_path(file_path) || commit.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT qualified_name, symbol_name, symbol_kind, file_path, start_line, end_line,
+                 blob_oid, module_slug, base_commit_oid, language, model, prompt_version,
+                 status, markdown, verified_citations_json, invalid_citations_json,
+                 error_message, generated_at_millis, updated_at_millis
+             FROM wiki_symbol_notes WHERE qualified_name = ?1 AND file_path = ?2 AND symbol_kind = ?3
+             AND start_line = ?4 AND end_line = ?5",
+        ).map_err(map_db_err)?;
+        let notes = stmt.query_map(params![qualified_name, file_path, symbol_kind, start_line, end_line], read_symbol_note)
+            .map_err(map_db_err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(map_db_err)?;
+        if notes.is_empty() { return Ok(None); }
+        let blob = crate::GitService::open_repository(&self.repo_path).ok().and_then(|repo| {
+            let id = crate::git::object_id::full_oid(repo.object_format(), commit).ok()?;
+            let entry = repo.find_commit(id).ok()?.tree().ok()?.get_path(Path::new(file_path)).ok()?;
+            matches!(entry.filemode(), 0o100644 | 0o100755).then(|| entry.id().to_string())
+        });
+        let mut matches = notes.into_iter().filter(|n| {
+            if n.blob_oid.is_empty() { n.base_commit_oid == commit }
+            else { blob.as_ref() == Some(&n.blob_oid) }
+        });
+        let first = matches.next();
+        Ok(if matches.next().is_some() { None } else { first })
     }
 
     /// 返回当前已缓存 AI 深度解读的符号限定名集合（供左侧符号树显示 `AI` 微标）。
     pub fn list_ready_symbol_note_names(&self) -> Result<HashSet<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT qualified_name FROM wiki_symbol_notes WHERE status = 'ready'")
+            .prepare("SELECT qualified_name FROM wiki_symbol_notes GROUP BY qualified_name HAVING count(*) = 1 AND status = 'ready'")
             .map_err(map_db_err)?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -863,33 +651,7 @@ impl WikiStore {
             )
             .map_err(map_db_err)?;
         let rows = stmt
-            .query_map([], |row| {
-                let verified_citations: Vec<VerifiedCitation> =
-                    serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default();
-                let invalid_citations: Vec<InvalidCitation> =
-                    serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_default();
-                Ok(WikiSymbolNoteRecord {
-                    qualified_name: row.get(0)?,
-                    symbol_name: row.get(1)?,
-                    symbol_kind: row.get(2)?,
-                    file_path: row.get(3)?,
-                    start_line: row.get::<_, i64>(4)?.max(0) as u32,
-                    end_line: row.get::<_, i64>(5)?.max(0) as u32,
-                    blob_oid: row.get(6)?,
-                    module_slug: row.get(7)?,
-                    base_commit_oid: row.get(8)?,
-                    language: row.get(9)?,
-                    model: row.get(10)?,
-                    prompt_version: row.get::<_, i64>(11)?.max(1) as u32,
-                    status: WikiPageStatus::from_str_lossy(&row.get::<_, String>(12)?),
-                    markdown: row.get(13)?,
-                    verified_citations,
-                    invalid_citations,
-                    error_message: row.get(16)?,
-                    generated_at_millis: row.get::<_, i64>(17)?.max(0) as u64,
-                    updated_at_millis: row.get::<_, i64>(18)?.max(0) as u64,
-                })
-            })
+            .query_map([], read_symbol_note)
             .map_err(map_db_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_db_err)
@@ -956,10 +718,10 @@ impl WikiStore {
         if !fts_expr.is_empty() {
             if let Ok(mut stmt) = self.conn.prepare(
                 "SELECT p.slug, p.title, p.summary, p.status
-                 FROM wiki_pages_fts f
-                 JOIN wiki_pages p ON p.slug = f.slug
-                 WHERE wiki_pages_fts MATCH ?1
-                 ORDER BY bm25(wiki_pages_fts, 4.0, 2.0, 1.0), p.order_index ASC
+                 FROM wiki_documents_fts f
+                 JOIN wiki_documents p ON p.page_id = f.page_id
+                 WHERE wiki_documents_fts MATCH ?1
+                 ORDER BY bm25(wiki_documents_fts, 0.0, 4.0, 2.0, 1.0), p.order_index ASC
                  LIMIT ?2",
             ) {
                 if let Ok(rows) = stmt.query_map(params![fts_expr, limit as i64], |row| {
@@ -985,9 +747,11 @@ impl WikiStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT slug, title, summary, status FROM wiki_pages
-                     WHERE lower(title) LIKE ?1 ESCAPE '\\'
-                        OR lower(summary) LIKE ?1 ESCAPE '\\'
+                    "SELECT p.slug, p.title, p.summary, p.status FROM wiki_documents p
+                     LEFT JOIN wiki_nodes n ON n.page_id = p.page_id
+                     WHERE lower(p.title) LIKE ?1 ESCAPE '\\'
+                        OR lower(n.title) LIKE ?1 ESCAPE '\\'
+                        OR lower(p.summary) LIKE ?1 ESCAPE '\\'
                         OR lower(markdown) LIKE ?1 ESCAPE '\\'
                      ORDER BY order_index ASC LIMIT ?2",
                 )
@@ -1028,7 +792,8 @@ impl WikiStore {
         }
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT base_commit_oid FROM wiki_pages WHERE base_commit_oid != ''")
+            .prepare("SELECT base_commit_oid FROM wiki_pages WHERE base_commit_oid != ''
+                      UNION SELECT planned_commit_oid FROM wiki_catalog WHERE planned_commit_oid != ''")
             .map_err(map_db_err)?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -1038,6 +803,34 @@ impl WikiStore {
         }
         Ok(protected)
     }
+}
+
+fn read_symbol_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<WikiSymbolNoteRecord> {
+    let verified_citations: Vec<VerifiedCitation> =
+        serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default();
+    let invalid_citations: Vec<InvalidCitation> =
+        serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_default();
+    Ok(WikiSymbolNoteRecord {
+        qualified_name: row.get(0)?,
+        symbol_name: row.get(1)?,
+        symbol_kind: row.get(2)?,
+        file_path: row.get(3)?,
+        start_line: row.get::<_, i64>(4)?.max(0) as u32,
+        end_line: row.get::<_, i64>(5)?.max(0) as u32,
+        blob_oid: row.get(6)?,
+        module_slug: row.get(7)?,
+        base_commit_oid: row.get(8)?,
+        language: row.get(9)?,
+        model: row.get(10)?,
+        prompt_version: row.get::<_, i64>(11)?.max(1) as u32,
+        status: WikiPageStatus::from_str_lossy(&row.get::<_, String>(12)?),
+        markdown: row.get(13)?,
+        verified_citations,
+        invalid_citations,
+        error_message: row.get(16)?,
+        generated_at_millis: row.get::<_, i64>(17)?.max(0) as u64,
+        updated_at_millis: row.get::<_, i64>(18)?.max(0) as u64,
+    })
 }
 
 fn schema_version(conn: &Connection) -> Result<u32> {
@@ -1084,7 +877,7 @@ fn verify_unbound_data(conn: &Connection, repo_path: &Path) -> Result<()> {
 /// 返回是否存在匹配的业务状态；v2 另在元数据中固定身份，覆盖首个状态写入前的窗口。
 fn verify_repo_identity(conn: &Connection, expected: &str, clearing: bool) -> Result<bool> {
     let version = schema_version(conn)?;
-    if expected.is_empty() || (clearing && !(1..=WIKI_SCHEMA_VERSION).contains(&version)) {
+    if version > WIKI_SCHEMA_VERSION || expected.is_empty() || (clearing && !(1..=WIKI_SCHEMA_VERSION).contains(&version)) {
         return Err(identity_error());
     }
     let stored: Option<String> = conn
@@ -1104,7 +897,12 @@ fn verify_repo_identity(conn: &Connection, expected: &str, clearing: bool) -> Re
                 |row| row.get(0),
             )
             .map_err(map_db_err)?;
-        if version < 2 || !notes_only {
+        // 只保存规划偏好也会创建库。仍须有独立仓库身份，不能误删空库或缺状态的正文库。
+        let config_only = version == WIKI_SCHEMA_VERSION && conn.query_row(
+            "SELECT plan_config IS NOT NULL AND NOT EXISTS(SELECT 1 FROM wiki_pages)
+             FROM wiki_catalog WHERE id = 1", [], |row| row.get::<_, bool>(0),
+        ).map_err(map_db_err)?;
+        if version < 2 || (!notes_only && !config_only) {
             return Err(identity_error());
         }
     }
@@ -1167,13 +965,13 @@ pub fn clear_repo_wiki_data(
 
 fn insert_page_row(tx: &rusqlite::Transaction<'_>, page: &WikiPageRecord) -> Result<()> {
     tx.execute(
-        "INSERT INTO wiki_pages (
-            slug, parent_slug, order_index, title, kind, summary,
+        "INSERT INTO wiki_documents (
+            page_id, slug, parent_slug, order_index, title, kind, summary,
             cluster_ids_json, owned_files_json, focus_symbols_json,
             status, base_commit_oid, language, model, prompt_version,
             markdown, verified_citations_json, invalid_citations_json,
             error_message, generated_at_millis, updated_at_millis
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+         ) VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             page.slug,
             page.parent_slug,
@@ -1201,20 +999,12 @@ fn insert_page_row(tx: &rusqlite::Transaction<'_>, page: &WikiPageRecord) -> Res
     Ok(())
 }
 
-fn insert_page_fts(tx: &rusqlite::Transaction<'_>, page: &WikiPageRecord) -> Result<()> {
-    tx.execute(
-        "INSERT INTO wiki_pages_fts (slug, title, summary, markdown) VALUES (?1, ?2, ?3, ?4)",
-        params![page.slug, page.title, page.summary, page.markdown],
-    )
-    .map_err(map_db_err)?;
-    Ok(())
-}
-
-fn insert_dep_row(tx: &rusqlite::Transaction<'_>, dep: &WikiPageDep) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO wiki_page_deps (
-            page_slug, dep_kind, dep_key, file_path, start_line, end_line, blob_oid
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+fn insert_dep_row(tx: &rusqlite::Transaction<'_>, dep: &WikiPageDep, observed: bool) -> Result<()> {
+    let written = tx.execute(
+        "INSERT INTO wiki_dependencies (
+            page_id, content_version, dep_kind, dep_key, file_path, start_line, end_line, blob_oid, observed
+         ) SELECT page_id, content_version, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM wiki_documents WHERE slug = ?1
+         ON CONFLICT DO UPDATE SET observed = max(observed, excluded.observed), blob_oid = excluded.blob_oid",
         params![
             dep.page_slug,
             dep.dep_kind.as_str(),
@@ -1223,9 +1013,11 @@ fn insert_dep_row(tx: &rusqlite::Transaction<'_>, dep: &WikiPageDep) -> Result<(
             i64::from(dep.start_line),
             i64::from(dep.end_line),
             dep.blob_oid,
+            observed,
         ],
     )
     .map_err(map_db_err)?;
+    if written != 1 { return Err(super::catalog::invalid_catalog()); }
     Ok(())
 }
 
