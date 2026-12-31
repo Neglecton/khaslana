@@ -9,7 +9,7 @@ fn current_version_is_valid_semver() {
     assert_eq!(v.major, 3);
     assert_eq!(v.minor, 0);
     assert_eq!(v.patch, 3);
-    assert_eq!(v.pre.as_str(), "beta.1");
+    assert_eq!(v.pre.as_str(), "beta.2");
 }
 
 #[test]
